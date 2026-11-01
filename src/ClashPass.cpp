@@ -629,8 +629,9 @@ namespace Crossfire
 				if (cfg.debugLog) {
 					const char* who = shooterRef ? shooterRef->GetDisplayFullName() : nullptr;
 					const char* spell = rd.spell ? rd.spell->GetName() : nullptr;
-					SKSE::log::info("launched: {:08X} {} by {:08X} {} with {:08X} {}", base->GetFormID(), Core::ElementName(info.element),
-						shooterRef ? shooterRef->GetFormID() : 0, who ? who : "", rd.spell ? rd.spell->GetFormID() : 0, spell ? spell : "");
+					SKSE::log::info("launched: {:08X} {} by {:08X} {} with {:08X} {}; design {}", base->GetFormID(), Core::ElementName(info.element),
+						shooterRef ? shooterRef->GetFormID() : 0, who ? who : "", rd.spell ? rd.spell->GetFormID() : 0, spell ? spell : "",
+						Core::LookName(info.look));
 				}
 				LockAtLaunch(p, info, actor, cfg);  // auto lock (ClashAim.cpp): before the way it came is worked out below
 			}
