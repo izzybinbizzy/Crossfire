@@ -180,16 +180,21 @@ namespace Plugin
 			return back;
 		}
 
-		// a keyboard key's own state, for a release the key event never brought (an alt-tab); other devices are trusted
+		// a keyboard key's or mouse button's own state, for a release the key event never brought (an alt-tab); a gamepad's is trusted
 		bool KeyStillDown(int a_code)
 		{
-			if (a_code < 0 || a_code >= 256) {
-				return true;
-			}
 			auto* input = RE::BSInputDeviceManager::GetSingleton();
-			auto* keyboard = input ? input->GetKeyboard() : nullptr;
-			// the bytes IsPressed reads; IsPressed itself links device code CommonLib does not have
-			return !keyboard || (keyboard->GetRuntimeData().curState[static_cast<std::size_t>(a_code)] & 0x80) != 0;
+			if (a_code >= 0 && a_code < 256) {
+				auto* keyboard = input ? input->GetKeyboard() : nullptr;
+				// the bytes IsPressed reads; IsPressed itself links device code CommonLib does not have
+				return !keyboard || (keyboard->GetRuntimeData().curState[static_cast<std::size_t>(a_code)] & 0x80) != 0;
+			}
+			// mouse buttons are 256 + their DirectInput button (the wheel is never a key)
+			if (const int button = a_code - 256; button >= 0 && button < 8) {
+				auto* mouse = input ? input->GetMouse() : nullptr;
+				return !mouse || (mouse->GetRuntimeData().dInputNextState.rgbButtons[static_cast<std::size_t>(button)] & 0x80) != 0;
+			}
+			return true;
 		}
 
 		// a misfire with Backlash on: a stagger, and a bite out of the magicka pool
@@ -201,10 +206,14 @@ namespace Plugin
 			if (bite > 0.0f) {
 				owner->DamageActorValue(RE::ActorValue::kMagicka, bite);
 			}
-			a_player->SetGraphVariableFloat("staggerMagnitude", kStagger);
-			a_player->NotifyAnimationGraph("staggerStart");
+			// no stagger on a horse, in a kill move or while ragdolled: those animation graphs do not take one
+			const bool stagger = !a_player->IsOnMount() && !a_player->IsInKillMove() && !a_player->IsInRagdollState();
+			if (stagger) {
+				a_player->SetGraphVariableFloat("staggerMagnitude", kStagger);
+				a_player->NotifyAnimationGraph("staggerStart");
+			}
 			if (a_log) {
-				SKSE::log::info("misfire backlash: a stagger, {:.0f} magicka", bite);
+				SKSE::log::info("misfire backlash: {}, {:.0f} magicka", stagger ? "a stagger" : "no stagger (mounted, a kill move or ragdolled)", bite);
 			}
 		}
 	}
