@@ -99,7 +99,10 @@ namespace Crossfire
 			for (const auto& ref : a_config.exclude) {
 				RE::TESForm* form = nullptr;
 				if (!ref.file.empty()) {
-					form = data ? data->LookupForm(ref.id & 0x00FFFFFF, ref.file) : nullptr;
+					// a light plugin's records are numbered within 0xFFF: the game adds the file's own index above that
+					const auto* file = data ? data->LookupModByName(ref.file) : nullptr;
+					const bool  light = file && file->IsLight() && file->compileIndex == 0xFE;
+					form = data ? data->LookupForm(ref.id & (light ? 0xFFFu : 0xFFFFFFu), ref.file) : nullptr;
 				} else {
 					form = RE::TESForm::LookupByEditorID(ref.editorID);
 				}
@@ -136,7 +139,12 @@ namespace Crossfire
 			std::string   out;
 			std::string   line;
 			bool          keep = false;
+			bool          first = true;
 			while (std::getline(in, line)) {
+				// a hand-saved file may start with a UTF-8 byte order mark: the header behind it is still a header
+				if (std::exchange(first, false) && line.starts_with("\xEF\xBB\xBF")) {
+					line.erase(0, 3);
+				}
 				const auto start = line.find_first_not_of(" \t");
 				if (start != std::string::npos && line[start] == '[') {
 					const auto        end = line.find(']', start);
