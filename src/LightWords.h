@@ -46,7 +46,8 @@ namespace LightWords
 		static RE::NiPointer<RE::NiPointLight> master;
 		if (!master) {
 			const RE::NiPointer<RE::NiPointLight> fresh(RE::NiPointLight::Create());
-			auto*                                 clone = fresh ? netimmerse_cast<RE::NiPointLight*>(fresh->Clone()) : nullptr;
+			const RE::NiPointer<RE::NiObject>     made(fresh ? fresh->Clone() : nullptr);  // owned: freed if it is not a light
+			auto*                                 clone = netimmerse_cast<RE::NiPointLight*>(made.get());
 			if (!clone) {
 				return nullptr;
 			}

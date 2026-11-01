@@ -101,6 +101,7 @@ namespace Crossfire
 			if (gLit.size() >= kMostLights) {
 				return;
 			}
+			gLit.reserve(kMostLights);  // before the light goes into the scene: the push_back below then cannot fail and leave it unowned
 			auto* light = LightWords::Clone();
 			if (!light) {
 				return;
