@@ -7,6 +7,7 @@
 // charge, colored by the Heat's stage, flashed when Overdrive is ready and at a misfire. TrueHUD lets one mod own its
 // special bar at a time: when another holds it, Arcane says so in its log and on the Debug page, and leaves it be.
 
+#include "Guarded.h"
 #include "Plugin.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -72,7 +73,10 @@ namespace Plugin
 		}
 
 		// TrueHUD asks these on its own thread for each actor whose bar it draws
-		float Current(RE::Actor* a_actor) { return ChargeOf(a_actor); }
+		float Current(RE::Actor* a_actor)
+		{
+			return Safe::Guarded("TrueHUD's bar", 0.0f, [a_actor] { return ChargeOf(a_actor); });
+		}
 		float Most(RE::Actor*) { return Heat::kFull; }
 
 		void Take()
@@ -132,6 +136,9 @@ namespace Plugin
 		}
 		if (!gOwned) {
 			gState = static_cast<int>(want ? TrueHudState::kTaken : TrueHudState::kOff);
+			// followed while the bar is not ours too, so taking it back flashes nothing that happened meanwhile
+			gWasReady = a_v.ready;
+			gMisfires = a_v.misfires;
 			return;
 		}
 		gState = static_cast<int>(TrueHudState::kOurs);
