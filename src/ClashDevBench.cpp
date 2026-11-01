@@ -115,7 +115,10 @@ namespace Crossfire
 			try {
 				DevBenchGlue::Reply(a_sink, a_write, CountersNow());
 			} catch (...) {
-				DevBenchGlue::Reply(a_sink, a_write, DevBenchGlue::Refusal("Arcane Overdrive's clashes could not build their report"));
+				// a fixed reply: building one could throw again, past this noexcept function
+				if (a_write) {
+					a_write(a_sink, R"json({"ok":false,"error":"Arcane Overdrive's clashes could not build their report"})json");
+				}
 			}
 		}
 
@@ -124,7 +127,9 @@ namespace Crossfire
 			try {
 				DevBenchGlue::Reply(a_sink, a_write, Act(DevBenchGlue::Args(a_args)));
 			} catch (...) {
-				DevBenchGlue::Reply(a_sink, a_write, DevBenchGlue::Refusal("Arcane Overdrive's clashes could not handle that"));
+				if (a_write) {
+					a_write(a_sink, R"json({"ok":false,"error":"Arcane Overdrive's clashes could not handle that"})json");
+				}
 			}
 		}
 	}
