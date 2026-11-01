@@ -958,7 +958,7 @@ namespace Crossfire::Core
 		constexpr float kMaxLevel = 300.0f;
 		constexpr float kMaxCost = 1.0e5f;
 		constexpr float kMinMult = 0.01f, kMaxMult = 100.0f;
-		constexpr float kMaxStep = 0.25f;                              // the longest frame Advance takes, as Clash.cpp caps it
+		constexpr float kMaxStep = 0.25f;                              // the longest frame Advance takes, as the pass caps it (ClashPass.cpp)
 		constexpr float kNever = 1.0e6f;                               // SecondsToWin when it never comes
 		constexpr float kNowhere = std::numeric_limits<float>::max();  // how far off the axis a point that is not finite is
 		constexpr float kWorld = 1.0e7f;                               // well beyond any worldspace, as in Valid()
@@ -1811,7 +1811,7 @@ namespace Crossfire::Core
 			return !a_left.empty() && !a_right.empty() && a_right.find_first_of(".:,") == std::string_view::npos;
 		}
 
-		[[nodiscard]] bool ElementsOf(std::string_view a_side, std::vector<Element>& a_out) noexcept
+		[[nodiscard]] bool ElementsOf(std::string_view a_side, std::vector<Element>& a_out)
 		{
 			a_out.clear();
 			if (a_side == "*") {
