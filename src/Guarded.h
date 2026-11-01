@@ -10,23 +10,31 @@
 
 namespace Safe
 {
-	inline void Told(std::atomic<bool>& a_told, const char* a_where, const char* a_what) noexcept
+	// a_where is a string literal naming the place: its first error is logged, later ones there are skipped quietly
+	inline void Told(const char* a_where, const char* a_what) noexcept
 	{
-		if (!a_told.exchange(true)) {
-			SKSE::log::error("{}: stopped by an error ({}); later ones here are skipped quietly", a_where, a_what);
+		static std::mutex                      lock;
+		static std::unordered_set<const char*> told;
+		try {
+			std::scoped_lock held(lock);
+			if (!told.insert(a_where).second) {
+				return;
+			}
+		} catch (...) {
+			return;
 		}
+		SKSE::log::error("{}: stopped by an error ({}); later ones here are skipped quietly", a_where, a_what);
 	}
 
 	template <class F>
 	inline void Guarded(const char* a_where, F&& a_work) noexcept
 	{
-		static std::atomic<bool> told{ false };
 		try {
 			std::forward<F>(a_work)();
 		} catch (const std::exception& e) {
-			Told(told, a_where, e.what());
+			Told(a_where, e.what());
 		} catch (...) {
-			Told(told, a_where, "unknown");
+			Told(a_where, "unknown");
 		}
 	}
 
@@ -34,13 +42,12 @@ namespace Safe
 	template <class R, class F>
 	[[nodiscard]] inline R Guarded(const char* a_where, R a_fallback, F&& a_work) noexcept
 	{
-		static std::atomic<bool> told{ false };
 		try {
 			return std::forward<F>(a_work)();
 		} catch (const std::exception& e) {
-			Told(told, a_where, e.what());
+			Told(a_where, e.what());
 		} catch (...) {
-			Told(told, a_where, "unknown");
+			Told(a_where, "unknown");
 		}
 		return a_fallback;
 	}

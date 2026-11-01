@@ -94,10 +94,12 @@ namespace Crossfire
 			Edit() = default;
 			Edit(const Edit&) = delete;
 			Edit& operator=(const Edit&) = delete;
+			// a destructor that throws ends the game, past the page's own Guarded
 			~Edit()
 			{
 				if (changed) {
-					(void)SubmitIf(cfg, save, gen);  // stale: this frame's click is dropped, the next frame draws the newer copy
+					// stale: this frame's click is dropped, the next frame draws the newer copy
+					Safe::Guarded("the clash settings handed over", [this] { (void)SubmitIf(cfg, save, gen); });
 				}
 			}
 		};
