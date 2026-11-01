@@ -65,6 +65,7 @@ namespace Plugin
 		bool          handEmbers{ true };         // after heavy casting embers / frost / sparks keep falling off the hands a while (Overload.cpp)
 		bool          handAfterglow{ true };      // ... and the hand's light fades out slowly instead of going off
 		bool          hitAfterglow{ true };       // where a spell hits, its light fades out slowly
+		float         hitGlowStrength{ 1.0f };    // ... this bright, 1 = as designed
 		bool          smoulder{ true };           // whoever a spell hits smoulders a moment (smoke, frost, sparks)
 		bool          arcHeat{ false };           // both bars as Reticle Arcs arcs too (Arcs.cpp)
 		bool          marks{ true };              // Overheating fire / frost spells leave scorch / frost marks (Marks.cpp)
@@ -209,6 +210,8 @@ namespace Plugin
 
 			{ "LightPerStage", [](const Settings& s) { return ToPct(s.lightPerStage); }, [](Settings& s, int v) { s.lightPerStage = Pct(v, 0, 100); }, "Display",
 				"with light growth on: how much brighter and wider the hand lights grow a stage, percent (0 to 100)" },
+			{ "HitAfterglowStrength", [](const Settings& s) { return ToPct(s.hitGlowStrength); }, [](Settings& s, int v) { s.hitGlowStrength = Pct(v, 25, 400); },
+				"Display", "with the hit afterglow on: how bright the light your spells leave where they hit, percent (25 to 400)" },
 
 			{ "GrowthMax", [](const Settings& s) { return ToPct(s.growthMax); }, [](Settings& s, int v) { s.growthMax = Pct(v, 0, 200); }, "Growth",
 				"with spells growing on: how much bigger they are with a full Overdrive bar and through Overdrive, percent (100 = double, 0 to 200)" },

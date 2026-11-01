@@ -297,7 +297,8 @@ namespace Plugin
 				gRecentHits.push_back({ h.target, gTime });
 				const auto look = LookOfSpell(spell);
 				if (auto* node = a_s.hitAfterglow ? at->AsNode() : nullptr) {
-					Crossfire::LightAfterglow(node, ColorOf(spell, look), 160.0f + 120.0f * k, 0.7f + 0.8f * k, 1.0f + 1.5f * k);
+					// it hangs at the chest, higher than a hand: brighter and wider than the hand's to reach the ground round them
+					Crossfire::LightAfterglow(node, ColorOf(spell, look), 240.0f + 120.0f * k, (1.4f + 1.0f * k) * a_s.hitGlowStrength, 1.2f + 1.5f * k);
 					++gHitGlows;
 				}
 				if (a_s.smoulder && gLingering.size() < kMostLingering) {
