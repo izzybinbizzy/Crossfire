@@ -17,8 +17,9 @@ namespace Crossfire
 	// ------------------------------------------------------------------ ClashSettings.cpp: the files
 	//
 	// Read in this order, each on top of the last: SpellMasteryHeat Clash Rules.ini (shipped: elements, reactions,
-	// exclusions), every SpellMasteryHeat Clash\*.ini (patches, alphabetical), SpellMasteryHeat Clashes.ini (the menu's). Live() is the game's main thread's own copy;
-	// the menu works on a copy of its own (MenuCopy/Submit), handed over as a task on the main thread.
+	// exclusions), every SpellMasteryHeat Clash\*.ini (patches, alphabetical), SpellMasteryHeat Clashes.ini (the menu's).
+	// Live() is the game's main thread's own copy; the menu works on a copy of its own (MenuCopy/Submit), handed over as a
+	// task on the main thread.
 	void                              LoadSettings();                                     // main thread: at data load, and "Reload" in the menu
 	[[nodiscard]] const Core::Config& Live();                                             // main thread only
 	[[nodiscard]] Core::Config        MenuCopy();                                         // any thread
@@ -80,14 +81,18 @@ namespace Crossfire
 		std::atomic<std::uint64_t> struggles{ 0 }, overwhelms{ 0 }, won{ 0 }, lost{ 0 }, gaveWay{ 0 }, draws{ 0 }, cut{ 0 };
 		std::atomic<std::uint64_t> locked{ 0 }, steered{ 0 };  // auto lock: bolts turned at launch; bolts that steered
 		std::atomic<std::uint64_t> pairs{ 0 }, tinted{ 0 };    // a special pair's design shown; a design tinted with its spell's light
+		// spray hits the game reported off the main thread: the impact lists the pass walks on the main thread could change
+		// under it then (0 = never seen)
+		std::atomic<std::uint64_t> impactsOffThread{ 0 };
 	};
 	[[nodiscard]] Stats& Counters();
 
 	// ------------------------------------------------------------------ ClashAim.cpp: auto lock (main thread)
-	void FindTdm();                                                                                               // at post load: True Directional Movement's interface
-	void TurnProjectile(RE::Projectile* a_p, Core::Vec3 a_dir);                                                   // its velocity, angles and model together
-	bool LockAtLaunch(RE::Projectile* a_p, const Info& a_info, RE::Actor* a_shooter, const Core::Config& a_cfg);  // a bolt the pass first sees
-	void LockBeam(RE::Projectile* a_p);                                                                           // a one-shot bolt, as it picks its target
+	void               FindTdm();                                                                                               // at post load: True Directional Movement's interface
+	void               TurnProjectile(RE::Projectile* a_p, Core::Vec3 a_dir);                                                   // its velocity, angles and model together
+	bool               LockAtLaunch(RE::Projectile* a_p, const Info& a_info, RE::Actor* a_shooter, const Core::Config& a_cfg);  // a bolt the pass first sees
+	void               LockBeam(RE::Projectile* a_p);                                                                           // a one-shot bolt, as it picks its target
+	[[nodiscard]] bool OnMainThread();                                                                                          // the game's main thread (the one SKSE's post-load ran on)
 
 	// one stream projectile of this frame's pass, for ClashStruggle.cpp; `entry` stays valid until the end of the pass
 	struct StreamRef

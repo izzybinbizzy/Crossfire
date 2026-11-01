@@ -17,7 +17,7 @@
 //                   Overdrive key, and the order things start in
 //   Heat.h          the two bars as plain numbers: the charge, the heat, its stages and gate, misfires, Overdrive, the
 //                   cooldown, penalties, which spells count - tests/test_heat.cpp
-//   Scaled.h        the light scaler of the fading module Illuminated and RELight - Spell Addon share (FadeGlow.h
+//   Scaled.h        the light scaler of the fading module Illuminated and RELight - Spell Lighting NG share (FadeGlow.h
 //                   Glow::Scaled), copied unchanged - tests/test_heat.cpp
 //   IniText.h       a settings file's lines as plain text (the same file in each of these plugins) - tests/test_heat.cpp
 //   SettingsText.h  the settings, their keys in the two files, the three presets, and key names - tests/test_heat.cpp
@@ -256,7 +256,12 @@ namespace
 		static void thunk(RE::FlameProjectile* a_this, RE::TESObjectREFR* a_ref, const RE::NiPoint3& a_at, const RE::NiPoint3& a_velocity,
 			RE::hkpCollidable* a_collidable, std::int32_t a_arg6, std::uint32_t a_arg7)
 		{
-			if (Guarded("a spray's hit", false, [&] { return Crossfire::Struggles::FlameHitPastFront(a_this, a_at); })) {
+			if (Guarded("a spray's hit", false, [&] {
+					if (!Crossfire::OnMainThread()) {
+						Crossfire::Counters().impactsOffThread.fetch_add(1, std::memory_order_relaxed);
+					}
+					return Crossfire::Struggles::FlameHitPastFront(a_this, a_at);
+				})) {
 				return;
 			}
 			func(a_this, a_ref, a_at, a_velocity, a_collidable, a_arg6, a_arg7);

@@ -188,9 +188,11 @@ namespace Crossfire
 		return true;
 	}
 
+	bool OnMainThread() { return std::this_thread::get_id() == gMainThread; }
+
 	void LockBeam(RE::Projectile* a_p)
 	{
-		if (std::this_thread::get_id() != gMainThread) {
+		if (!OnMainThread()) {
 			if (!gToldOffThread.exchange(true)) {
 				SKSE::log::info("auto lock: a lightning bolt picked its target off the main thread - such bolts are not aimed");
 			}
