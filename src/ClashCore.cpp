@@ -2042,12 +2042,12 @@ namespace Crossfire::Core
 				}
 				out += "; ";
 				out += s.note;
-				out += "\n";
+				out += '\n';
 				out += s.key;
-				out += "=";
+				out += '=';
 				const float v = s.get(a_config);
 				out += s.type == Type::kFloat ? FormatNumber(v) : std::to_string(static_cast<int>(std::lround(v)));
-				out += "\n";
+				out += '\n';
 			}
 		}
 		return out;

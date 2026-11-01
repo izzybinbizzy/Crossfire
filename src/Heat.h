@@ -70,14 +70,14 @@ namespace Heat
 		return kNames[std::min<std::size_t>(static_cast<std::size_t>(a_stage), 4)];
 	}
 
-	enum class OverdriveMode : int
+	enum class OverdriveMode : std::uint8_t
 	{
 		kAutomatic = 0,  // it goes by itself when the charge is full and the gate lets it
 		kKey = 1,        // it waits, full, for the key
 		kOff = 2
 	};
 
-	enum class Gate : int
+	enum class Gate : std::uint8_t
 	{
 		kSweetSpot = 0,
 		kVent = 1,
@@ -105,7 +105,7 @@ namespace Heat
 		kFocus  // the focus gate: holding is what counts
 	};
 
-	enum class Boost : int
+	enum class Boost : std::uint8_t
 	{
 		kDamage = 0,  // only effects that damage
 		kAll = 1      // every hostile effect's magnitude

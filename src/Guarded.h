@@ -13,17 +13,19 @@ namespace Safe
 	// a_where is a string literal naming the place: its first error is logged, later ones there are skipped quietly
 	inline void Told(const char* a_where, const char* a_what) noexcept
 	{
-		static std::mutex                      lock;
-		static std::unordered_set<const char*> told;
 		try {
-			std::scoped_lock held(lock);
-			if (!told.insert(a_where).second) {
-				return;
+			static std::mutex                      lock;
+			static std::unordered_set<const char*> told;
+			{
+				std::scoped_lock held(lock);
+				if (!told.insert(a_where).second) {
+					return;
+				}
 			}
+			SKSE::log::error("{}: stopped by an error ({}); later ones here are skipped quietly", a_where, a_what);
 		} catch (...) {
-			return;
+			return;  // a log line that cannot be made is dropped: it must not end the game
 		}
-		SKSE::log::error("{}: stopped by an error ({}); later ones here are skipped quietly", a_where, a_what);
 	}
 
 	template <class F>

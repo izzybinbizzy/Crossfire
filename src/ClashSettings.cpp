@@ -66,7 +66,7 @@ namespace Crossfire
 			a_notes.push_back(std::move(note));
 			for (const auto& w : warnings) {
 				SKSE::log::warn("{}: {}", name, w);
-				a_notes.push_back("  " + name + ", " + w);
+				a_notes.push_back(std::format("  {}, {}", name, w));
 			}
 		}
 
