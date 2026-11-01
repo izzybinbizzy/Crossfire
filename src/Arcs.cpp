@@ -3,8 +3,9 @@
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
 // The two bars as add-on bars for Reticle Arcs, as its author allows: an add-on through its API, none of its code changed
-// or copied in; per-bar color waits for the author's release of it. Only Reticle Arcs' published interface is used - ReticleArcsAPI.h, Reticle Arcs by Chiktabba
-// (https://codeberg.org/chiktabba/ReticleArcs), MIT, copied unchanged; Reticle Arcs draws the bars in the player's own look.
+// or copied in; per-bar color waits for the author's release of it. Only Reticle Arcs' published interface is used -
+// ReticleArcsAPI.h, Reticle Arcs by Chiktabba (https://codeberg.org/chiktabba/ReticleArcs), MIT, copied unchanged; Reticle
+// Arcs draws the bars in the player's own look.
 //   the Overdrive bar   the charge; a rim when it is full and the gate is open, the warning colour while the gate holds a
 //                       full bar back; then Overdrive counting down with an alarm, and the burnout draining
 //   the Heat bar        the heat in four pieces (Warm, Hot, Overheating at the default stages), a soft flow at Warm and Hot, a
@@ -17,6 +18,7 @@
 #ifndef NOMINMAX
 #	define NOMINMAX
 #endif
+#include "Guarded.h"
 #include "Plugin.h"
 
 // Reticle Arcs' own header (theirs, MIT) needs GetModuleHandleW / GetProcAddress; its warnings are not ours
@@ -44,7 +46,7 @@ namespace Plugin
 
 		[[nodiscard]] float Part(float a_left, float a_of) { return std::clamp(a_left / std::max(a_of, 0.1f), 0.0f, 1.0f); }
 
-		void ChargeBar(float, BarState& a_state)
+		void ChargeNow(BarState& a_state)
 		{
 			const auto s = Config();
 			if (!s.enabled || !s.arcHeat) {
@@ -76,7 +78,7 @@ namespace Plugin
 			}
 		}
 
-		void HeatBar(float, BarState& a_state)
+		void HeatNow(BarState& a_state)
 		{
 			const auto s = Config();
 			if (!s.enabled || !s.arcHeat) {
@@ -95,6 +97,16 @@ namespace Plugin
 			a_state.motion = v.stage == Heat::Stage::kOverheating                          ? Motion::kPulse :
 			                 v.stage == Heat::Stage::kWarm || v.stage == Heat::Stage::kHot ? Motion::kFlow :
 			                                                                                 Motion::kNone;
+		}
+
+		// Reticle Arcs calls these each frame as it draws: an error in them must not reach it
+		void ChargeBar(float, BarState& a_state)
+		{
+			Safe::Guarded("the Reticle Arcs Overdrive bar", [&a_state] { ChargeNow(a_state); });
+		}
+		void HeatBar(float, BarState& a_state)
+		{
+			Safe::Guarded("the Reticle Arcs Heat bar", [&a_state] { HeatNow(a_state); });
 		}
 
 		// Reticle Arcs' settings page: the charge filling, Overdrive counting down, the burnout draining
