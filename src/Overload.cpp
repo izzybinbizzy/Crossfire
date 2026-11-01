@@ -748,7 +748,12 @@ namespace Plugin
 		gHazards = 0;
 		gFlares = 0;
 		gSparks = 0;
+		gEmbers = 0;
+		gAfterglows = 0;
+		gHitGlows = 0;
+		gSmoulders = 0;
 		gSparkAt[0] = gSparkAt[1] = -10.0f;
+		gSparkTick[0] = gSparkTick[1] = 0;
 		// the clock starts again with every load: a float clock run for days loses its fraction
 		gTime = 0.0f;
 		gFocusFrom = -1.0f;
