@@ -2,16 +2,16 @@
 // Copyright (C) 2026 izzydoingit
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
-// The scorch and frost marks (Marks.h has his words and the numbers). Once a frame, on the main thread (Meters.cpp's Frame):
+// The scorch and frost marks (Marks.h has the numbers). Once a frame, on the main thread (Meters.cpp's Frame):
 //   - WHERE: while the player's meter is Overheating or in Overdrive, every impact of the player's own fire or frost spell
 //     projectile leaves a mark at its point - read off each projectile's own impact list (no hook): an impact not seen
 //     before is a new one. A mark near a live one of the same element refreshes it; the pool is capped, the oldest ends first.
-//   - THE LOOK: the game's own temporary effect at the point, for the mark's lifetime, with a vanilla hazard's model - the
-//     small burning ground of the fire hazards (Effects\FXFire02New.nif), the ice of the frost hazard (Magic\IceHazard01.nif).
+//   - THE LOOK: the game's own temporary effect at the point, kept to the mark's own lifetime, with a vanilla hazard's model -
+//     the small burning ground of the fire hazards (Effects\FXFire02New.nif), the ice of the frost hazard (Magic\IceHazard01.nif).
 //     Nothing new is made - no form, no plugin file.
-//   - THE HURT (his answer 2026-10-18, "Marks hurt", on by default): every tick each mark hurts every actor in its reach who
-//     is not the player, not on the player's side (Meters.cpp's rule), not the player's summon and not dead - its fire or frost
-//     resistance taken off.
+//   - THE HURT ("Marks hurt", on by default): every tick each mark hurts every actor in its reach who is hostile to the player,
+//     not her teammate or summon and not dead - as her damage (the kill and the hit are hers), its fire or frost resistance
+//     taken off.
 
 #include "Marks.h"
 #include "Plugin.h"
@@ -69,10 +69,7 @@ namespace Plugin
 			if (a_added.ended) {
 				EndLook(a_added.ended);
 			}
-			if (!a_added.fresh) {  // a live mark refreshed: its look lasts a whole life again
-				if (const auto it = gLooks.find(a_added.id); it != gLooks.end() && it->second) {
-					it->second->lifetime = it->second->age + a_life;
-				}
+			if (!a_added.fresh) {  // a live mark refreshed: its look follows it (UpdateMarks keeps the two lifetimes together)
 				return;
 			}
 			++gMade;
@@ -203,7 +200,13 @@ namespace Plugin
 		}
 		gPool.Advance(a_dt, r, ended, ticked);
 		for (const auto id : ended) {
-			gLooks.erase(id);  // its look ends on its own (same lifetime)
+			EndLook(id);
+		}
+		// each look ends when its mark does, also when MarkSeconds changes while marks live
+		for (const auto& m : gPool.All()) {
+			if (const auto it = gLooks.find(m.id); it != gLooks.end() && it->second) {
+				it->second->lifetime = it->second->age + std::max(r.life - m.age, 0.0f);
+			}
 		}
 		if (a_s.markHurt) {
 			HurtAround(ticked, r, a_s, overdrive, player);
