@@ -33,9 +33,10 @@ namespace Plugin
 			RE::TESObjectCELL*   cell{ nullptr };
 		};
 		std::mutex                 gNotedLock;
-		std::vector<NotedImpact>   gNoted;              // gNotedLock
-		std::atomic<bool>          gOpen{ false };      // Overheating or in Overdrive, marks on: the hook hears only then
-		std::atomic<std::uint32_t> gPlayerNative{ 0 };  // her handle, for the hook's thread
+		std::vector<NotedImpact>   gNoted;                 // gNotedLock
+		const void*                gLastNoted{ nullptr };  // gNotedLock: compared only, never followed
+		std::atomic<bool>          gOpen{ false };         // Overheating or in Overdrive, marks on: the hook hears only then
+		std::atomic<std::uint32_t> gPlayerNative{ 0 };     // her handle, for the hook's thread
 		std::atomic<std::uint32_t> gMade{ 0 }, gHurt{ 0 }, gAlive{ 0 };
 
 		Marks::Rules RulesOf(const Settings& a_s)
@@ -118,6 +119,7 @@ namespace Plugin
 			gOpen = false;
 			std::scoped_lock lock(gNotedLock);
 			gNoted.clear();
+			gLastNoted = nullptr;
 		}
 
 		// an actor a mark may hurt: an enemy of the player's (the page's word), alive - never a guard, a bystander or her horse
@@ -199,9 +201,11 @@ namespace Plugin
 			n.at.z = hit->GetPositionZ();
 		}
 		std::scoped_lock lock(gNotedLock);
-		if (gNoted.size() < 64) {
+		// a spray still on the same ground is handed back the impact it already holds: that is no new impact
+		if (a_impact != gLastNoted && gNoted.size() < 64) {
 			gNoted.push_back(n);
 		}
+		gLastNoted = a_impact;
 	}
 
 	bool MarksAtRest() { return gPool.All().empty() && gLooks.empty() && !gOpen.load(std::memory_order_relaxed); }
@@ -217,6 +221,10 @@ namespace Plugin
 		const bool overdrive = a_v.state == Heat::Meter::State::kOverdrive;
 		if (overdrive || (a_v.state == Heat::Meter::State::kBuilding && a_v.stage >= Heat::Stage::kOverheating)) {
 			gPlayerNative = player->GetHandle().native_handle();
+			// opening: a hook that raced the last closing may have left an impact behind
+			if (!gOpen.load(std::memory_order_relaxed)) {
+				ForgetImpacts();
+			}
 			gOpen = true;
 			Capture(player, r);
 		} else {

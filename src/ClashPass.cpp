@@ -95,7 +95,7 @@ namespace Crossfire
 		double                            gClock = 0.0;  // the seconds the pass has run; never goes back, stands still while it sleeps
 
 		// a missile's first frame has not moved yet, so the pass looks on for a moment after the last thing it saw in flight; long
-		// enough too for the limits timed on gClock (a burst's, a skill reward's) to have run out before it stands still
+		// enough too for the limits timed on gClock (a skill reward's, and a burst's when its setting is longer) to run out first
 		constexpr float            kQuietSeconds = 1.0f;
 		std::atomic<bool>          gWoken{ true };     // a projectile loaded, a light or design was added, a setting changed, a game loaded
 		std::atomic<bool>          gRunning{ false };  // the pass has not come to rest yet
@@ -576,7 +576,7 @@ namespace Crossfire
 					return;
 				}
 				gQuietFor += dt;
-				if (gQuietFor >= kQuietSeconds) {
+				if (gQuietFor >= std::max(kQuietSeconds, Live().explosionCooldown)) {
 					gQuietFor = 0.0f;
 					gRunning = false;
 				}
