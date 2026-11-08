@@ -40,7 +40,7 @@
 //                   ClashMenu.cpp its two pages; ClashDevBench.cpp
 //   Plugin.h        what they share      PCH.h  what they all include
 //   MenuStyle.h     the menu look every plugin of ours shares (Dynamic Wards' copy is the master)
-//   RuntimeGuard.h, Translation.h  shared word for word too (Soul Gem Hub's copies are the masters)
+//   RuntimeGuard.h, Translation.h, FrameCost.h (what each pass costs)  shared word for word (Tools\Shared Plugin Code is the master)
 //   DevBenchAPI.*, SKSEMenuFramework.h, TrueDirectionalMovementAPI.h, TrueHUDAPI.h, ReticleArcsAPI.h  other authors'
 //                   headers, copied unchanged (their licenses beside them; TDM's and TrueHUD's are GPL-3.0, as this plugin)
 
@@ -62,7 +62,11 @@ namespace
 			func(a_this, a_delta);
 			const auto start = std::chrono::steady_clock::now();
 			Guarded("the meters", [&] { Plugin::Frame(a_delta); });
-			Guarded("the clashes", [&] { Crossfire::Update(a_delta); });  // the clashes and spell struggles (ClashPass.cpp)
+			{
+				// the clashes and spell struggles (ClashPass.cpp)
+				const ::FrameCost::Scope cost{ 5, "the clashes and spell struggles" };
+				Guarded("the clashes", [&] { Crossfire::Update(a_delta); });
+			}
 			Plugin::NoteFrameCost(std::chrono::duration<float, std::micro>(std::chrono::steady_clock::now() - start).count());
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -135,6 +139,7 @@ namespace
 		{
 			const bool started = func(a_this);
 			if (started) {
+				const ::FrameCost::Scope cost{ 6, "an art effect starts (each, after it)" };
 				Guarded("an art effect started", [&] { Plugin::NoteHitArt(a_this); });
 			}
 			return started;
@@ -413,6 +418,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 				Plugin::ReleaseAll();
 				Plugin::ForgetTrueHud();
 				Plugin::ResetFrameCost();
+				::FrameCost::Reset();  // each pass's worst time starts again with each game
 				break;
 			default:
 				break;

@@ -166,7 +166,8 @@ namespace Plugin
 					CaptureKey(true);
 				}
 				Tip("Click, then tap the key you want. Any key, mouse button or gamepad button.");
-				// the fallback, should the menu keep the tapped key from reaching the game: a short list
+				// the fallback, should the menu keep the tapped key from reaching the game: a short list, on the key's own line
+				ImGuiMCP::SameLine();
 				static const int         kCodes[] = { 34, 47, 19, 33, 35, 44, 45, 46, 48, 58, 256 + 2, 256 + 3 };
 				static const char* const kNames[] = { "G", "V", "R", "F", "H", "Z", "X", "C", "B", "Caps Lock", "Mouse button 3", "Mouse button 4" };
 				static_assert(std::size(kCodes) == std::size(kNames));
@@ -213,9 +214,12 @@ namespace Plugin
 
 			Heading(Icon::kTemp, "Bonus");
 			Toggle("Damage bonus", t.bonusOn, "Your spells grow stronger as your Heat climbs (Warm, Hot, Overheating) and strongest in Overdrive.", save);
+			// its own choice on its line, to the right
+			ImGuiMCP::SameLine(column);
 			ImGuiMCP::BeginDisabled(!t.bonusOn);
 			{
 				static const char* const kBoost[] = { "Damage only", "All harmful spell effects" };
+				ImGuiMCP::SetNextItemWidth(column * 0.55f);
 				Choice("What is boosted", s.boost, kBoost, 2,
 					"Damage only: spells that hurt. All harmful spell effects: every harmful effect's strength (drains, slows, "
 					"paralysis and so on); the highest level a fear, calm or frenzy spell works on stays the spell's own.",

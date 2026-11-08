@@ -297,7 +297,8 @@ namespace Plugin
 		bool                                                    backlash = false;
 		std::vector<std::pair<RE::NiPointer<RE::Actor>, float>> takeBack;  // slow magicka, taken after the lock
 		{
-			std::lock_guard lock(gLock);
+			const ::FrameCost::Scope cost{ 0, "the bars: casts, held spells, the key, the clocks" };
+			std::lock_guard          lock(gLock);
 			gCastsNow.clear();
 			gCastsNow.swap(gCasts);
 			for (const auto& c : gCastsNow) {
@@ -406,12 +407,26 @@ namespace Plugin
 			actor->AsActorValueOwner()->DamageActorValue(RE::ActorValue::kMagicka, back);
 		}
 		view.boosted = gBoosted.load();
-		UpdateOverload(view, s, dt);  // the spells grow with the charge, sputter in the cooldown and at a misfire - before the hand lights read it
-		UpdateHands(stage, stage, s);
-		UpdateMarks(view, s, dt);  // Overheating fire / frost spells leave scorch / frost marks that hurt
+		{
+			// the spells grow with the charge, sputter in the cooldown and at a misfire - before the hand lights read it
+			const ::FrameCost::Scope cost{ 1, "the spells' growth, red zone, focus and lingering effects" };
+			UpdateOverload(view, s, dt);
+		}
+		{
+			const ::FrameCost::Scope cost{ 2, "the hand lights" };
+			UpdateHands(stage, stage, s);
+		}
+		{
+			// Overheating fire / frost spells leave scorch / frost marks that hurt
+			const ::FrameCost::Scope cost{ 3, "the scorch and frost marks" };
+			UpdateMarks(view, s, dt);
+		}
 		ReleaseSpellsNow();
-		UpdateTrueHud(view, s);
-		UpdateArcColors(view, s);
+		{
+			const ::FrameCost::Scope cost{ 4, "TrueHUD's bar and Reticle Arcs' colors" };
+			UpdateTrueHud(view, s);
+			UpdateArcColors(view, s);
+		}
 		std::lock_guard lock(gViewLock);
 		gView = view;
 	}

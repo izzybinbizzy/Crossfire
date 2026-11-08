@@ -211,7 +211,8 @@ namespace Plugin
 		if (want == gColoring) {
 			return;
 		}
-		// one provider at a time in Reticle Arcs: ours is set only while wanted, and only ours is ever taken back
+		// one provider at a time in Reticle Arcs, the last set wins: ours is set only while wanted, and clearing it clears the
+		// slot (Reticle Arcs cannot say whose is current)
 		gColorArcs->SetColorProvider(want ? &SpellArcColor : nullptr);
 		gColoring = want;
 		SKSE::log::info("Reticle Arcs' spell arcs: {}", want ? "in the Heat's color" : "back in the player's own colors");

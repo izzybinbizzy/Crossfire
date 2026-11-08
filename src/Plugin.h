@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "FrameCost.h"
 #include "Heat.h"
 #include "Scaled.h"
 #include "SettingsText.h"

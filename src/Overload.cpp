@@ -32,6 +32,8 @@
 #include "Overload.h"
 #include "Plugin.h"
 
+#include <iterator>
+
 namespace Plugin
 {
 	namespace
@@ -525,18 +527,41 @@ namespace Plugin
 			return art ? !art->parent : ++a_art.waited > kWait3D;
 		}
 
+		// every entry let go, outside the lock (a game object whose last reference was ours is destroyed there)
+		void ClearHitArt()
+		{
+			std::vector<HitArt> all;
+			{
+				std::scoped_lock lock(gHitArtLock);
+				all.swap(gHitArt);
+			}
+		}
+
 		// the hit art runs as fiercely as the spells; at 1 the list is only kept tidy. -> how many were sped
 		std::size_t SpeedHits(float a_ferocity)
 		{
-			std::scoped_lock lock(gHitArtLock);
-			std::erase_if(gHitArt, Gone);
-			if (a_ferocity == 1.0f) {
-				return 0;
+			// taken out under the lock, walked and let go outside it: the Init hook never waits on a scene walk, and a game
+			// object whose last reference was ours is destroyed with no lock of ours held
+			static std::vector<HitArt>                        gone;
+			static std::vector<RE::NiPointer<RE::NiAVObject>> roots;
+			{
+				std::scoped_lock lock(gHitArtLock);
+				const auto       end = std::stable_partition(gHitArt.begin(), gHitArt.end(), [](HitArt& a) { return !Gone(a); });
+				std::move(end, gHitArt.end(), std::back_inserter(gone));
+				gHitArt.erase(end, gHitArt.end());
+				if (a_ferocity != 1.0f) {
+					for (const auto& a : gHitArt) {
+						roots.push_back(a.effect->artObject3D);
+					}
+				}
 			}
-			for (const auto& a : gHitArt) {
-				SpeedAll(a.effect->artObject3D.get(), a_ferocity);
+			gone.clear();
+			for (const auto& r : roots) {
+				SpeedAll(r.get(), a_ferocity);
 			}
-			return gHitArt.size();
+			const std::size_t sped = roots.size();
+			roots.clear();
+			return sped;
 		}
 	}
 
@@ -734,8 +759,7 @@ namespace Plugin
 		gNoteHitArt = impactsOn;
 		if (!impactsOn) {
 			gSpawned.clear();  // switched off: what was grown goes back (PutBack, below)
-			std::scoped_lock lock(gHitArtLock);
-			gHitArt.clear();
+			ClearHitArt();
 		}
 		impacts = GrowSpawned(player, impactsOn ? Overload::ImpactSize(gPower * pull, a_s.impactGrowth) : 1.0f);
 		PutBack();
@@ -758,10 +782,7 @@ namespace Plugin
 		}
 		gSpawned.clear();
 		gNoteHitArt = false;
-		{
-			std::scoped_lock lock(gHitArtLock);
-			gHitArt.clear();
-		}
+		ClearHitArt();
 		gRiding.clear();
 		gLingering.clear();
 		gRecentHits.clear();

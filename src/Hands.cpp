@@ -165,6 +165,7 @@ namespace Plugin
 			RE::NiAVObject*           root{ nullptr };
 			RE::NiPointer<RE::NiNode> node;
 			std::uint32_t             rebuilt{ 0 };
+			std::uint32_t             missed{ 0 };  // asks since a search found no node: a skeleton still being built is searched again
 		};
 		std::array<FoundNode, 4>   gFound{};  // per hand and skeleton; let go in ReleaseHands
 		std::atomic<std::uint32_t> gRebuilt{ 1 };
@@ -175,11 +176,14 @@ namespace Plugin
 			auto*                          root = a_player->Get3D(a_view == 0);
 			auto&                          f = gFound[a_hand * 2 + a_view];
 			const auto                     rebuilt = gRebuilt.load(std::memory_order_relaxed);
-			if (f.root != root || f.rebuilt != rebuilt || (f.node && !f.node->parent)) {
+			constexpr std::uint32_t        kMissedAgain = 60;
+			const bool                     stillMissing = root && !f.node && ++f.missed > kMissedAgain;
+			if (f.root != root || f.rebuilt != rebuilt || (f.node && !f.node->parent) || stillMissing) {
 				auto* obj = root ? root->GetObjectByName(kNames[a_hand]) : nullptr;
 				f.root = root;
 				f.node.reset(obj ? obj->AsNode() : nullptr);
 				f.rebuilt = rebuilt;
+				f.missed = 0;
 			}
 			return f.node.get();
 		}
