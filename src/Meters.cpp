@@ -280,7 +280,8 @@ namespace Plugin
 			ReleaseAll();
 		}
 		if (!on) {
-			UpdateTrueHud({}, s);  // switched off: TrueHUD's special bar is given back
+			UpdateTrueHud({}, s);    // switched off: TrueHUD's special bar is given back
+			UpdateArcColors({}, s);  // ... and Reticle Arcs' spell arcs their own colors
 			{
 				std::lock_guard lock(gLock);
 				PublishCharges(0.0f, EnemyTuning(s.tuning));  // the enemies were let go: their charges with them
@@ -410,6 +411,7 @@ namespace Plugin
 		UpdateMarks(view, s, dt);  // Overheating fire / frost spells leave scorch / frost marks that hurt
 		ReleaseSpellsNow();
 		UpdateTrueHud(view, s);
+		UpdateArcColors(view, s);
 		std::lock_guard lock(gViewLock);
 		gView = view;
 	}

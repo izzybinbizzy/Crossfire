@@ -68,6 +68,7 @@ namespace Plugin
 		float         hitGlowStrength{ 1.0f };    // ... this bright, 1 = as designed
 		bool          smoulder{ true };           // whoever a spell hits smoulders a moment (smoke, frost, sparks)
 		bool          arcHeat{ false };           // both bars as Reticle Arcs arcs too (Arcs.cpp)
+		bool          arcColors{ false };         // Reticle Arcs' own spell arcs in the Heat's color (Reticle Arcs 2.0+, Arcs.cpp)
 		bool          marks{ true };              // Overheating fire / frost spells leave scorch / frost marks (Marks.cpp)
 		bool          markHurt{ true };           // ... and they hurt who stands in them
 		int           markMax{ 6 };               // marks alive at once
@@ -128,6 +129,7 @@ namespace Plugin
 			{ "MarkHurt", [](const Settings& s) { return On(s.markHurt); }, [](Settings& s, int v) { s.markHurt = v != 0; } },
 			{ "Bar", [](const Settings& s) { return On(s.bar); }, [](Settings& s, int v) { s.bar = v != 0; } },
 			{ "ArcHeat", [](const Settings& s) { return On(s.arcHeat); }, [](Settings& s, int v) { s.arcHeat = v != 0; } },
+			{ "ArcColors", [](const Settings& s) { return On(s.arcColors); }, [](Settings& s, int v) { s.arcColors = v != 0; } },
 			{ "HealingAndWards", [](const Settings& s) { return On(s.counts.healingAndWards); }, [](Settings& s, int v) { s.counts.healingAndWards = v != 0; } },
 			{ "StavesAndScrolls", [](const Settings& s) { return On(s.counts.stavesAndScrolls); }, [](Settings& s, int v) { s.counts.stavesAndScrolls = v != 0; } },
 			{ "Enemies", [](const Settings& s) { return On(s.enemies); }, [](Settings& s, int v) { s.enemies = v != 0; } },

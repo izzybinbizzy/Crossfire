@@ -10,7 +10,10 @@
 //                       full bar back; then Overdrive counting down with an alarm, and the burnout draining
 //   the Heat bar        the heat in four pieces (Warm, Hot, Overheating at the default stages), a soft flow at Warm and Hot, a
 //                       pulse at Overheating, the warning colour and an alarm in the red zone; it drains with Overdrive
-// No color is sent: Reticle Arcs takes none from add-ons yet. A menu choice beside TrueHUD's special bar (TrueHud.cpp); off by default.
+// No color is sent for these two: Reticle Arcs takes none for an add-on's own bar. A menu choice beside TrueHUD's special bar
+// (TrueHud.cpp); off by default.
+//   Reticle Arcs' OWN spell arcs (its interface 2, Reticle Arcs 2.0+): with "Heat colors" on, they take the Heat's color - the
+//   TrueHUD bar's colors - wherever the player picked an Add-on color for them in Reticle Arcs' menu. Off by default.
 
 #ifndef WIN32_LEAN_AND_MEAN
 #	define WIN32_LEAN_AND_MEAN
@@ -43,6 +46,24 @@ namespace Plugin
 		using State = Heat::Meter::State;
 
 		std::atomic<bool> gTaken{ false }, gInstalled{ false };
+
+		ReticleArcsAPI::IReticleArcs* gColorArcs{ nullptr };  // interface 2 (set at post-load, main thread); null before Reticle Arcs 2.0
+		std::atomic<bool>             gOffered{ false };      // gColorArcs is set, for the menu's thread
+		std::atomic<std::uint32_t>    gHeatColor{ 0 };        // the Heat's color now, 0xRRGGBB
+		bool                          gColoring{ false };     // main thread: our color provider is Reticle Arcs' now
+
+		// Reticle Arcs asks this on the main thread for each of its own arcs drawn in an Add-on color: the two spell arcs take
+		// the Heat's; the shout and bow arcs keep the player's own
+		bool SpellArcColor(const ReticleArcsAPI::ColorQuery& a_query, std::uint32_t& a_rgb)
+		{
+			return Safe::Guarded("the Reticle Arcs spell color", false, [&a_query, &a_rgb] {
+				if (a_query.bar != ReticleArcsAPI::Bar::kLeftSpell && a_query.bar != ReticleArcsAPI::Bar::kRightSpell) {
+					return false;
+				}
+				a_rgb = gHeatColor.load(std::memory_order_relaxed);
+				return true;
+			});
+		}
 
 		[[nodiscard]] float Part(float a_left, float a_of) { return std::clamp(a_left / std::max(a_of, 0.1f), 0.0f, 1.0f); }
 
@@ -148,7 +169,11 @@ namespace Plugin
 			return;  // no Reticle Arcs: TrueHUD's bar only
 		}
 		gInstalled = true;
-		// the bars need only interface 1, so a Reticle Arcs older than 2.0 still takes them
+		// its spell arcs' colors need interface 2 (Reticle Arcs 2.0); the bars need only 1, so an older Reticle Arcs still takes them
+		gColorArcs = ReticleArcsAPI::Request(2);
+		gOffered = gColorArcs != nullptr;
+		SKSE::log::info("Reticle Arcs: its spell arcs {}", gColorArcs ? "can take the Heat's color (Heat colors on Reticle Arcs' spell arcs)" :
+																		"cannot take colors (older than 2.0)");
 		auto* arcs = ReticleArcsAPI::Request(1);
 		if (!arcs) {
 			SKSE::log::info("Reticle Arcs is too old for add-on bars; TrueHUD's bar only");
@@ -177,4 +202,18 @@ namespace Plugin
 
 	bool ArcBarTaken() noexcept { return gTaken.load(std::memory_order_relaxed); }
 	bool ArcsInstalled() noexcept { return gInstalled.load(std::memory_order_relaxed); }
+	bool ArcColorsOffered() noexcept { return gOffered.load(std::memory_order_relaxed); }
+
+	void UpdateArcColors(const MeterView& a_v, const Settings& a_s)
+	{
+		gHeatColor.store(HeatColor(a_v), std::memory_order_relaxed);
+		const bool want = gColorArcs && a_s.enabled && a_s.arcColors;
+		if (want == gColoring) {
+			return;
+		}
+		// one provider at a time in Reticle Arcs: ours is set only while wanted, and only ours is ever taken back
+		gColorArcs->SetColorProvider(want ? &SpellArcColor : nullptr);
+		gColoring = want;
+		SKSE::log::info("Reticle Arcs' spell arcs: {}", want ? "in the Heat's color" : "back in the player's own colors");
+	}
 }

@@ -702,6 +702,7 @@ namespace
 		s.handGlow = false;
 		s.bar = false;
 		s.arcHeat = true;
+		s.arcColors = true;
 		s.counts = { true, true };
 		s.enemies = true;
 		s.debugLog = true;

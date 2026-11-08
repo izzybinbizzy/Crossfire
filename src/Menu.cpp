@@ -303,6 +303,15 @@ namespace Plugin
 								  "Reticle Arcs draws these bars, and it is not installed.",
 				save);
 			ImGuiMCP::EndDisabled();
+			ImGuiMCP::BeginDisabled(!ArcColorsOffered());
+			Toggle("Heat colors on Reticle Arcs' spell arcs", s.arcColors,
+				ArcColorsOffered() ? "Reticle Arcs' own charge arcs, while you cast, take your Heat's color: tan when cold, amber at Warm, orange at "
+									 "Hot, flame at Overheating, red in the red zone, white-hot in Overdrive, grey in the burnout. In Reticle Arcs' "
+									 "menu, set the spell arcs to an Add-on color." :
+				ArcsInstalled()    ? "Needs Reticle Arcs 2.0 or newer." :
+									 "Reticle Arcs draws these arcs, and it is not installed.",
+				save);
+			ImGuiMCP::EndDisabled();
 
 			Heading(Icon::kWand, "Every number");
 			ImGuiMCP::TextWrapped(
@@ -376,6 +385,9 @@ namespace Plugin
 				                                    Config().arcHeat ? "took the bars, shown" :
 				                                                       "took the bars, hidden (Bars in Reticle Arcs is off)";
 				ImGuiMCP::Text("TrueHUD's special bar: %s   Reticle Arcs: %s", kTrueHud[static_cast<int>(TrueHudNow())], arcs);
+				ImGuiMCP::Text("Reticle Arcs' spell arcs: %s", !ArcColorsOffered() ? "cannot take colors (not installed, or older than 2.0)" :
+															   Config().arcColors  ? "in the Heat's color (where an Add-on color is picked)" :
+																					 "the player's own colors");
 				// in milliseconds, the unit a frame is measured in (a 60 fps frame is 16.7 ms)
 				const auto fc = FrameCostNow();
 				ImGuiMCP::TextDisabled("this mod a frame: %.3f ms (most %.3f)", fc.usAvg / 1000.0f, fc.usMax / 1000.0f);
