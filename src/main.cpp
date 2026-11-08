@@ -13,8 +13,8 @@
 // into the save.
 //
 // THE FILES, AND WHAT EACH ONE IS FOR
-//   main.cpp        this file - the hooks (the player's update; each effect as it lands), the spell cast event, the
-//                   Overdrive key, and the order things start in
+//   main.cpp        this file - the hooks (the player's update; each effect as it lands; each art effect as it starts), the
+//                   spell cast and hit events, the player's 3D rebuilt, the Overdrive key, and the order things start in
 //   Heat.h          the two bars as plain numbers: the charge, the heat, its stages and gate, misfires, Overdrive, the
 //                   cooldown, penalties, which spells count - tests/test_heat.cpp
 //   Scaled.h        the light scaler of the fading module Illuminated and RELight - Spell Lighting NG share (FadeGlow.h
@@ -123,6 +123,46 @@ namespace
 		{
 			REL::Relocation<std::uintptr_t> vtbl{ T::VTABLE[0] };
 			func = vtbl.write_vfunc(REL::Relocate(0xA2, 0xA2, 0xA3), thunk);
+		}
+	};
+
+	// ------------------------------------------------------------------ each art effect as it starts on someone
+	// ReferenceEffect::Init (0x36), as Light Placer by powerof3 (GPL-3.0) hooks it: the player's spells' hit art is noted here,
+	// so Overload.cpp never walks every effect in the world for it
+	struct ArtStarted
+	{
+		static bool thunk(RE::ModelReferenceEffect* a_this)
+		{
+			const bool started = func(a_this);
+			if (started) {
+				Guarded("an art effect started", [&] { Plugin::NoteHitArt(a_this); });
+			}
+			return started;
+		}
+		static inline REL::Relocation<decltype(thunk)> func;
+		static void                                    Install()
+		{
+			REL::Relocation<std::uintptr_t> vtbl{ RE::ModelReferenceEffect::VTABLE[0] };
+			func = vtbl.write_vfunc(0x36, thunk);
+		}
+	};
+
+	// ------------------------------------------------------------------ the player's 3D rebuilt (SKSE's own event)
+	// the hand magic nodes are found again only then (Hands.cpp), never by a timed search of the whole skeleton
+	class NodeSink final : public RE::BSTEventSink<SKSE::NiNodeUpdateEvent>
+	{
+	public:
+		static NodeSink* Get()
+		{
+			static NodeSink sink;
+			return &sink;
+		}
+		RE::BSEventNotifyControl ProcessEvent(const SKSE::NiNodeUpdateEvent* a_event, RE::BSTEventSource<SKSE::NiNodeUpdateEvent>*) override
+		{
+			if (a_event && a_event->reference && a_event->reference->IsPlayerRef()) {
+				Plugin::PlayerNodesChanged();
+			}
+			return RE::BSEventNotifyControl::kContinue;
 		}
 	};
 
@@ -303,6 +343,7 @@ namespace
 			RE::ParalysisEffect, RE::StaggerEffect, RE::DisarmEffect, RE::TurnUndeadEffect, RE::BanishEffect>();
 		Made<RE::Explosion>::Install();
 		Made<RE::Hazard>::Install();
+		ArtStarted::Install();
 		if (auto* holder = RE::ScriptEventSourceHolder::GetSingleton()) {
 			holder->AddEventSink<RE::TESSpellCastEvent>(CastSink::Get());
 			holder->AddEventSink<RE::TESHitEvent>(HitSink::Get());
@@ -310,7 +351,10 @@ namespace
 		if (auto* input = RE::BSInputDeviceManager::GetSingleton()) {
 			input->AddEventSink(InputSink::Get());
 		}
-		SKSE::log::info("hooked the player update, each effect as it lands and each explosion / hazard as it is made; listening for spell casts, the player's hits and the Overdrive key");
+		if (auto* nodes = SKSE::GetNiNodeUpdateEventSource()) {
+			nodes->AddEventSink(NodeSink::Get());
+		}
+		SKSE::log::info("hooked the player update, each effect as it lands, each explosion / hazard as it is made and each art effect as it starts; listening for spell casts, the player's hits, her 3D rebuilt and the Overdrive key");
 		// the clashes and spell struggles
 		Crossfire::LoadSettings();
 		Crossfire::Survey();

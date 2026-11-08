@@ -106,6 +106,7 @@ namespace Plugin
 	[[nodiscard]] float HandLightFactor(std::size_t a_hand);                                    // 1, or a dim ember while that hand's spell sputters out
 	void                NoteSpawned(RE::TESObjectREFR* a_ref);                                  // any thread: an explosion or hazard was just made (the hooks)
 	void                NoteHit(RE::Actor* a_target, RE::FormID a_source);                      // any thread: the player's spell a_source hit a_target (the hit event)
+	void                NoteHitArt(RE::ModelReferenceEffect* a_effect);                         // any thread: an art effect just started (the hook in main.cpp)
 	// main thread: the player's spell projectiles in the world, gathered once a frame on the first ask (Overload, Marks)
 	[[nodiscard]] const std::vector<RE::NiPointer<RE::Projectile>>& PlayerSpellsNow(RE::PlayerCharacter* a_player);
 	void                                                            ReleaseSpellsNow();  // the end of the frame: they are let go
@@ -115,7 +116,7 @@ namespace Plugin
 		std::size_t   arts{ 0 }, projectiles{ 0 }, out{ 0 };  // casting arts and projectiles ours this frame, hands sputtered out
 		float         wild{ 0.0f };                           // the red zone's wildness now (Overload::RedDepth, eased)
 		float         pull{ 1.0f };                           // Overdrive's focus pull now
-		std::size_t   impacts{ 0 }, hits{ 0 };                // our explosions / hazards grown, and hit effects sped, this frame
+		std::size_t   impacts{ 0 }, hits{ 0 };                // our explosions / hazards grown, and the player's hit art sped, this frame
 		std::uint32_t explosions{ 0 }, hazards{ 0 };          // ours grown since the game was loaded
 		std::uint32_t flares{ 0 }, sparks{ 0 };               // focus flares and red-zone sparks played since the game was loaded
 		std::uint32_t effectModels{ 0 };                      // of our 8 effect models, how many were found
@@ -139,6 +140,7 @@ namespace Plugin
 	// main thread: where a light of ours on a hand hangs in both views - the third-person body's magic node (a light under the
 	// first-person skeleton lights nothing in the world on ENB / Vanilla)
 	[[nodiscard]] RE::NiNode* HandLightNode(RE::PlayerCharacter* a_player, std::size_t a_hand);
+	void                      PlayerNodesChanged() noexcept;  // any thread: SKSE says the player's 3D was rebuilt (the magic nodes are found again)
 	struct HandsView
 	{
 		std::size_t scaled{ 0 }, frozen{ 0 }, own{ 0 };

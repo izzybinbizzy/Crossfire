@@ -187,6 +187,9 @@ namespace Plugin
 			Capture(player, r);
 		} else {
 			gSeen.clear();  // below Overheating nothing is captured; an impact still listed when it climbs back counts as new
+			if (gPool.All().empty()) {
+				return;  // nothing to place, age or hurt
+			}
 		}
 		std::vector<std::uint32_t> ended, ticked;
 		// a load door or fast travel is no game load: the marks left in another place end here, before any of them can hurt

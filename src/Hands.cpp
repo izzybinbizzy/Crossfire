@@ -158,27 +158,28 @@ namespace Plugin
 			}
 		}
 
-		// a hand's magic node in one skeleton (a_view 0 first person, 1 third), searched by name only when that skeleton changes
-		// or once a second: a name search walks the whole skeleton, every frame it was most of this mod's own frame time
+		// a hand's magic node in one skeleton (a_view 0 first person, 1 third), searched by name only when that skeleton is
+		// another, its node left it, or SKSE says her 3D was rebuilt (PlayerNodesChanged): a name search walks the whole skeleton
 		struct FoundNode
 		{
 			RE::NiAVObject*           root{ nullptr };
 			RE::NiPointer<RE::NiNode> node;
-			std::uint32_t             frame{ 0 };
+			std::uint32_t             rebuilt{ 0 };
 		};
-		std::array<FoundNode, 4> gFound{};  // per hand and skeleton; let go in ReleaseHands
+		std::array<FoundNode, 4>   gFound{};  // per hand and skeleton; let go in ReleaseHands
+		std::atomic<std::uint32_t> gRebuilt{ 1 };
 
 		RE::NiNode* MagicNodeOf(RE::PlayerCharacter* a_player, std::size_t a_hand, std::size_t a_view)
 		{
 			static const RE::BSFixedString kNames[2]{ kNodes[0], kNodes[1] };
-			constexpr std::uint32_t        kRefind = 60;
 			auto*                          root = a_player->Get3D(a_view == 0);
 			auto&                          f = gFound[a_hand * 2 + a_view];
-			if (f.root != root || gFrame - f.frame > kRefind) {
+			const auto                     rebuilt = gRebuilt.load(std::memory_order_relaxed);
+			if (f.root != root || f.rebuilt != rebuilt || (f.node && !f.node->parent)) {
 				auto* obj = root ? root->GetObjectByName(kNames[a_hand]) : nullptr;
 				f.root = root;
 				f.node.reset(obj ? obj->AsNode() : nullptr);
-				f.frame = gFrame;
+				f.rebuilt = rebuilt;
 			}
 			return f.node.get();
 		}
@@ -210,18 +211,48 @@ namespace Plugin
 		return a_player && a_hand < 2 ? ThirdPersonMagicNode(a_player, a_hand) : nullptr;
 	}
 
+	void PlayerNodesChanged() noexcept { gRebuilt.fetch_add(1, std::memory_order_relaxed); }
+
+	namespace
+	{
+		// every light we scaled back as we found it, and our own taken down
+		void PutAllBack()
+		{
+			for (auto& [light, seen] : gLights) {
+				Restore(seen);
+			}
+			gLights.clear();
+			DropOwn(gOwn[0]);
+			DropOwn(gOwn[1]);
+			gScaled = 0;
+			gFrozen = 0;
+			gOwnCount = 0;
+			gFactor[0] = 1.0f;
+			gFactor[1] = 1.0f;
+		}
+	}
+
 	void UpdateHands(Heat::Stage a_left, Heat::Stage a_right, const Settings& a_s)
 	{
 		auto* player = RE::PlayerCharacter::GetSingleton();
 		if (!player) {
 			return;
 		}
-		++gFrame;
 		const Heat::Stage stages[2]{ a_left, a_right };
-		const bool        drawn = player->AsActorState()->IsWeaponDrawn();
+		// the burnout's sputter dips the light with its spell (Overload.cpp; 1 otherwise)
+		const float factors[2]{ (a_s.lightGrowth ? Heat::LightFactor(a_s.lightPerStage, a_left) : 1.0f) * HandLightFactor(0),
+			(a_s.lightGrowth ? Heat::LightFactor(a_s.lightPerStage, a_right) : 1.0f) * HandLightFactor(1) };
+		// cold, with nothing dipped: no light to scale and no glow of our own wanted, so the hands are not walked at all
+		if (factors[0] == 1.0f && factors[1] == 1.0f && a_left < Heat::Stage::kWarm && a_right < Heat::Stage::kWarm) {
+			if (!gLights.empty() || gOwn[0].light || gOwn[1].light) {
+				PutAllBack();
+			}
+			return;
+		}
+		++gFrame;
+		const bool drawn = player->AsActorState()->IsWeaponDrawn();
 		for (std::size_t hand = 0; hand < 2; ++hand) {
-			// the burnout's sputter dips the light with its spell (Overload.cpp; 1 otherwise)
-			const float factor = (a_s.lightGrowth ? Heat::LightFactor(a_s.lightPerStage, stages[hand]) : 1.0f) * HandLightFactor(hand);
+			const float factor = factors[hand];
 			gFactor[hand] = factor;
 			const auto  nodes = NodesOf(player, hand);
 			std::size_t others = 0;
@@ -260,18 +291,8 @@ namespace Plugin
 
 	void ReleaseHands()
 	{
-		for (auto& [light, seen] : gLights) {
-			Restore(seen);
-		}
-		gLights.clear();
-		DropOwn(gOwn[0]);
-		DropOwn(gOwn[1]);
+		PutAllBack();
 		gFound = {};
-		gScaled = 0;
-		gFrozen = 0;
-		gOwnCount = 0;
-		gFactor[0] = 1.0f;
-		gFactor[1] = 1.0f;
 	}
 
 	HandsView HandsNow()

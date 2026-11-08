@@ -148,7 +148,8 @@ namespace Plugin
 			return;  // no Reticle Arcs: TrueHUD's bar only
 		}
 		gInstalled = true;
-		auto* arcs = ReticleArcsAPI::Request();
+		// the bars need only interface 1, so a Reticle Arcs older than 2.0 still takes them
+		auto* arcs = ReticleArcsAPI::Request(1);
 		if (!arcs) {
 			SKSE::log::info("Reticle Arcs is too old for add-on bars; TrueHUD's bar only");
 			return;

@@ -577,6 +577,13 @@ namespace Crossfire
 		gHostile.clear();
 		std::erase_if(gKilled, [](const auto& a_kv) { return gClock - a_kv.second > 2.0; });
 		std::erase_if(gSteered, [](const auto& a_kv) { return gClock - a_kv.second > 30.0; });  // longer than a bolt flies
+		// no projectile anywhere, no bolt's line kept and no lock held: nothing to judge
+		if (gHandles.empty() && gLinger.empty() && !Struggles::Active()) {
+			gTracks.clear();
+			gSettled.clear();
+			gStats.tracked.store(0, std::memory_order_relaxed);
+			return;
+		}
 
 		for (const auto& h : gHandles) {
 			const std::uint32_t native = h.native_handle();

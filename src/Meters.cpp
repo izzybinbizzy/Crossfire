@@ -28,13 +28,15 @@ namespace Plugin
 		constexpr float kForgetEnemy = 30.0f;  // seconds an enemy's bars may sit idle before they are forgotten
 		constexpr float kMisfireFlash = 0.6f;  // seconds a misfire's sputter lasts
 		constexpr float kStagger = 0.4f;       // a backlash's stagger, the game's own stagger graph value
+		constexpr float kAskAgain = 0.5f;      // seconds between asking the game whether an enemy is still hostile (faction checks)
 
 		struct Track
 		{
 			Heat::Meter     meter;
 			float           lastMagicka{ -1.0f };
 			float           idle{ 0.0f };
-			RE::ActorHandle actor;  // an enemy's (the player's is not needed)
+			float           askIn{ kAskAgain };  // an enemy's: seconds to the next hostility check
+			RE::ActorHandle actor;               // an enemy's (the player's is not needed)
 		};
 
 		struct Cast
@@ -63,13 +65,19 @@ namespace Plugin
 		// each frame's charges for TrueHUD, which asks on its own thread for every bar it draws: read without the meters' lock
 		std::atomic<float>                       gPlayerCharge{ 0.0f };
 		std::mutex                               gChargeLock;
-		std::unordered_map<std::uint32_t, float> gEnemyCharges;  // by the actor's handle
+		std::unordered_map<std::uint32_t, float> gEnemyCharges;    // by the actor's handle
+		bool                                     gWasOn{ false };  // main thread: the mod ran last frame
+		std::vector<Cast>                        gCastsNow;        // main thread: this frame's casts, swapped out of gCasts
 
-		void PublishCharges(float a_player, std::unordered_map<std::uint32_t, float>&& a_enemies)
+		// updated in place, so a frame with the same enemies as the last allocates nothing (the caller holds gLock)
+		void PublishCharges(float a_player, const Heat::Tuning& a_enemyTuning)
 		{
 			gPlayerCharge = a_player;
 			std::lock_guard lock(gChargeLock);
-			gEnemyCharges = std::move(a_enemies);
+			std::erase_if(gEnemyCharges, [](const auto& a_kv) { return !gEnemies.contains(a_kv.first); });
+			for (const auto& [key, track] : gEnemies) {
+				gEnemyCharges[key] = track.meter.Charge(a_enemyTuning);
+			}
 		}
 
 		bool Counts(const SpellInfo& a_info, const Settings& a_s) { return Heat::BuildsHeat(a_info.facts, a_s.counts); }
@@ -266,10 +274,17 @@ namespace Plugin
 		const auto  s = Config();
 		const float dt = std::isfinite(a_delta) ? std::clamp(a_delta, 0.0f, 0.25f) : 0.0f;
 		auto*       player = RE::PlayerCharacter::GetSingleton();
-		if (!s.enabled || !player) {
+		const bool  on = s.enabled && player;
+		// switched off or on: everything let go once, so nothing queued while off (casts, hits) is acted on later
+		if (on != std::exchange(gWasOn, on)) {
 			ReleaseAll();
+		}
+		if (!on) {
 			UpdateTrueHud({}, s);  // switched off: TrueHUD's special bar is given back
-			PublishCharges(0.0f, {});
+			{
+				std::lock_guard lock(gLock);
+				PublishCharges(0.0f, EnemyTuning(s.tuning));  // the enemies were let go: their charges with them
+			}
 			std::lock_guard lock(gViewLock);
 			gView = {};
 			return;
@@ -281,10 +296,10 @@ namespace Plugin
 		bool                                                    backlash = false;
 		std::vector<std::pair<RE::NiPointer<RE::Actor>, float>> takeBack;  // slow magicka, taken after the lock
 		{
-			std::lock_guard   lock(gLock);
-			std::vector<Cast> casts;
-			casts.swap(gCasts);
-			for (const auto& c : casts) {
+			std::lock_guard lock(gLock);
+			gCastsNow.clear();
+			gCastsNow.swap(gCasts);
+			for (const auto& c : gCastsNow) {
 				const auto actorPtr = c.actor.get();
 				auto*      actor = actorPtr.get();
 				const auto info = Read(c.item);
@@ -346,8 +361,14 @@ namespace Plugin
 					}
 				}
 				track.idle = track.meter.Idle() ? track.idle + dt : 0.0f;
-				// one no longer hostile (calmed, yielded) loses its meter, so its spells stop taking the bonus (Multiplier)
-				if (!actor || !s.enemies || track.idle > kForgetEnemy || !Heats(actor, s)) {
+				// one no longer hostile (calmed, yielded) loses its meter, so its spells stop taking the bonus (Multiplier); the
+				// factions are asked twice a second, death every frame
+				track.askIn -= dt;
+				const bool ask = track.askIn <= 0.0f;
+				if (ask) {
+					track.askIn = kAskAgain;
+				}
+				if (!actor || !s.enemies || track.idle > kForgetEnemy || actor->IsDead() || (ask && !Heats(actor, s))) {
 					it = gEnemies.erase(it);
 				} else {
 					++it;
@@ -375,11 +396,7 @@ namespace Plugin
 			view.bonus = m.Bonus(t);
 			view.regen = m.MagickaRegen(t);
 			view.enemies = gEnemies.size();
-			std::unordered_map<std::uint32_t, float> enemyCharges;
-			for (const auto& [key, track] : gEnemies) {
-				enemyCharges.emplace(key, track.meter.Charge(enemyTuning));
-			}
-			PublishCharges(view.charge, std::move(enemyCharges));
+			PublishCharges(view.charge, enemyTuning);
 		}
 		if (backlash) {
 			Backlash(player, t, s.debugLog);

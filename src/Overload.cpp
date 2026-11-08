@@ -502,24 +502,41 @@ namespace Plugin
 			return grown;
 		}
 
-		// the hit effects the player's spells leave on their targets run as fiercely as the spells. -> how many
-		std::size_t SpeedHits(RE::PlayerCharacter* a_player, float a_ferocity)
+		// The hit art the player's spells leave on their targets, noted as each one starts (ModelReferenceEffect::Init, main.cpp):
+		// a frame walks these few, never every effect in the world. Light Placer by powerof3 (GPL-3.0) finds effect art the same way.
+		struct HitArt
 		{
-			auto* lists = RE::ProcessLists::GetSingleton();
-			if (!lists || !a_player || a_ferocity == 1.0f) {
+			RE::NiPointer<RE::ModelReferenceEffect> effect;
+			std::uint32_t                           waited{ 0 };  // frames without its model (the game clones it on a task)
+		};
+		constexpr std::size_t kMostHitArt = 64;
+		std::mutex            gHitArtLock;
+		std::vector<HitArt>   gHitArt;  // gHitArtLock
+		std::atomic<bool>     gNoteHitArt{ false };
+
+		// done with: finished, the game holding it no more (ours the last reference), or its model detached or never arrived
+		[[nodiscard]] bool Gone(HitArt& a_art)
+		{
+			const auto* e = a_art.effect.get();
+			if (!e || e->finished || e->GetRefCount() <= 1) {
+				return true;
+			}
+			const auto* art = e->artObject3D.get();
+			return art ? !art->parent : ++a_art.waited > kWait3D;
+		}
+
+		// the hit art runs as fiercely as the spells; at 1 the list is only kept tidy. -> how many were sped
+		std::size_t SpeedHits(float a_ferocity)
+		{
+			std::scoped_lock lock(gHitArtLock);
+			std::erase_if(gHitArt, Gone);
+			if (a_ferocity == 1.0f) {
 				return 0;
 			}
-			std::size_t sped = 0;
-			lists->ForEachModelEffect([&](RE::ModelReferenceEffect* a_effect) {
-				// the cheap test first: most effects have no art up
-				auto* ctl = a_effect && a_effect->artObject3D ? skyrim_cast<RE::ActiveEffectReferenceEffectController*>(a_effect->controller) : nullptr;
-				if (ctl && ctl->effect && ctl->effect->caster.get().get() == a_player) {
-					SpeedAll(a_effect->artObject3D.get(), a_ferocity);
-					++sped;
-				}
-				return RE::BSContainer::ForEachResult::kContinue;
-			});
-			return sped;
+			for (const auto& a : gHitArt) {
+				SpeedAll(a.effect->artObject3D.get(), a_ferocity);
+			}
+			return gHitArt.size();
 		}
 	}
 
@@ -576,6 +593,24 @@ namespace Plugin
 		std::scoped_lock lock(gNoteLock);
 		if (gNoted.size() < 256) {
 			gNoted.push_back(handle);
+		}
+	}
+
+	void NoteHitArt(RE::ModelReferenceEffect* a_effect)
+	{
+		if (!a_effect || !gNoteHitArt.load(std::memory_order_relaxed)) {
+			return;
+		}
+		auto*       ctl = skyrim_cast<RE::ActiveEffectReferenceEffectController*>(a_effect->controller);
+		auto*       player = RE::PlayerCharacter::GetSingleton();
+		const auto* effect = ctl ? ctl->effect : nullptr;
+		if (!effect || !player || effect->caster.get().get() != player) {
+			return;
+		}
+		std::scoped_lock lock(gHitArtLock);
+		const bool       known = std::ranges::any_of(gHitArt, [a_effect](const HitArt& a) { return a.effect.get() == a_effect; });
+		if (!known && gHitArt.size() < kMostHitArt) {
+			gHitArt.push_back({ RE::NiPointer<RE::ModelReferenceEffect>(a_effect) });
 		}
 	}
 
@@ -685,9 +720,7 @@ namespace Plugin
 					++projectiles;
 				}
 			}
-			if (a_s.impactsGrow) {
-				hits = growing ? SpeedHits(player, ferocity) : 0;
-			}
+			hits = SpeedHits(growing && a_s.impactsGrow ? ferocity : 1.0f);
 		} else {
 			gLight[0] = 1.0f;
 			gLight[1] = 1.0f;
@@ -698,8 +731,11 @@ namespace Plugin
 		}
 		Ride(player);
 		const bool impactsOn = player && growing && a_s.impactsGrow;
+		gNoteHitArt = impactsOn;
 		if (!impactsOn) {
 			gSpawned.clear();  // switched off: what was grown goes back (PutBack, below)
+			std::scoped_lock lock(gHitArtLock);
+			gHitArt.clear();
 		}
 		impacts = GrowSpawned(player, impactsOn ? Overload::ImpactSize(gPower * pull, a_s.impactGrowth) : 1.0f);
 		PutBack();
@@ -721,6 +757,11 @@ namespace Plugin
 			gNoted.clear();
 		}
 		gSpawned.clear();
+		gNoteHitArt = false;
+		{
+			std::scoped_lock lock(gHitArtLock);
+			gHitArt.clear();
+		}
 		gRiding.clear();
 		gLingering.clear();
 		gRecentHits.clear();
