@@ -141,10 +141,13 @@ namespace
 			if (started) {
 				const auto start = std::chrono::steady_clock::now();
 				Guarded("an art effect started", [&] { Plugin::NoteHitArt(a_this); });
-				// many threads start art at once and FrameCost::Note is a read, then a store: noted one at a time
-				static std::mutex costLock;
-				std::scoped_lock  lock(costLock);
-				::FrameCost::Note(6, "an art effect starts (each, after it)", std::chrono::duration<float, std::micro>(std::chrono::steady_clock::now() - start).count());
+				// many threads start art at once and FrameCost::Note is a read, then a store: one at a time, and a game thread
+				// never waits for it (a busy meter skips that sample)
+				static std::mutex            costLock;
+				std::unique_lock<std::mutex> lock(costLock, std::try_to_lock);
+				if (lock.owns_lock()) {
+					::FrameCost::Note(6, "an art effect starts (each, after it)", std::chrono::duration<float, std::micro>(std::chrono::steady_clock::now() - start).count());
+				}
 			}
 			return started;
 		}

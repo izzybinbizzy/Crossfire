@@ -543,8 +543,8 @@ namespace Plugin
 			// taken out under the lock, walked and let go outside it: the Init hook never waits on a scene walk, and a game
 			// object whose last reference was ours is destroyed with no lock of ours held
 			static std::vector<HitArt> gone;
-			// raw: only this thread removes entries, so every listed effect, and the art it holds, outlives the walk
-			static std::vector<RE::NiAVObject*> roots;
+			// each art held while it is walked: the game's own detach may let an effect's 3D go meanwhile
+			static std::vector<RE::NiPointer<RE::NiAVObject>> roots;
 			{
 				std::scoped_lock lock(gHitArtLock);
 				const auto       end = std::partition(gHitArt.begin(), gHitArt.end(), [](HitArt& a) { return !Gone(a); });
@@ -552,13 +552,13 @@ namespace Plugin
 				gHitArt.erase(end, gHitArt.end());
 				if (a_ferocity != 1.0f) {
 					for (const auto& a : gHitArt) {
-						roots.push_back(a.effect->artObject3D.get());
+						roots.push_back(a.effect->artObject3D);
 					}
 				}
 			}
 			gone.clear();
 			for (const auto& r : roots) {
-				SpeedAll(r, a_ferocity);
+				SpeedAll(r.get(), a_ferocity);
 			}
 			const std::size_t sped = roots.size();
 			roots.clear();
