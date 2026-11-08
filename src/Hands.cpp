@@ -19,7 +19,7 @@
 // plugin's own (made and registered the ReLight way - one master light cloned for every use - after ReLight by Truman,
 // github.com/TrumanGIT/ReLight, GPL-3.0-or-later), in the spell's element's color. It stands down the
 // moment another mod lights that hand.
-// Everything here runs on the main thread, from the player's update.
+// Everything here runs on the main thread, from the meters' pass (Meters.cpp), and not at all while the hands are cold.
 
 #include "LightWords.h"
 #include "Plugin.h"
@@ -165,8 +165,8 @@ namespace Plugin
 			RE::NiAVObject*           root{ nullptr };
 			RE::NiPointer<RE::NiNode> node;
 			std::uint32_t             rebuilt{ 0 };
-			// when the last search ran: a node not found (a skeleton still being built) is searched again a second later
-			std::chrono::steady_clock::time_point searched{};
+			// her casts when the last search ran: a node not found (a skeleton still being built) is searched again at her next cast
+			std::uint32_t asked{ 0 };
 		};
 		std::array<FoundNode, 4>   gFound{};  // per hand and skeleton; let go in ReleaseHands
 		std::atomic<std::uint32_t> gRebuilt{ 1 };
@@ -177,13 +177,13 @@ namespace Plugin
 			auto*                          root = a_player->Get3D(a_view == 0);
 			auto&                          f = gFound[a_hand * 2 + a_view];
 			const auto                     rebuilt = gRebuilt.load(std::memory_order_relaxed);
-			const bool                     stillMissing = root && !f.node && std::chrono::steady_clock::now() - f.searched >= std::chrono::seconds(1);
+			const bool                     stillMissing = root && !f.node && f.asked != PlayerCastsNow();
 			if (f.root != root || f.rebuilt != rebuilt || (f.node && !f.node->parent) || stillMissing) {
 				auto* obj = root ? root->GetObjectByName(kNames[a_hand]) : nullptr;
 				f.root = root;
 				f.node.reset(obj ? obj->AsNode() : nullptr);
 				f.rebuilt = rebuilt;
-				f.searched = std::chrono::steady_clock::now();
+				f.asked = PlayerCastsNow();
 			}
 			return f.node.get();
 		}
@@ -292,6 +292,8 @@ namespace Plugin
 		gFrozen = frozen;
 		gOwnCount = (gOwn[0].light ? 1u : 0u) + (gOwn[1].light ? 1u : 0u);
 	}
+
+	bool HandsAtRest() { return gLights.empty() && !gOwn[0].light && !gOwn[1].light; }
 
 	void ReleaseHands()
 	{

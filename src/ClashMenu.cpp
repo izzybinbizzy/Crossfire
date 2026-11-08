@@ -472,6 +472,10 @@ namespace Crossfire
 			if (gPreviewAsked.exchange(false)) {
 				previewFrom = GetTime();
 			}
+			// nothing to draw and nothing to read: the clash pass asleep (so no lock), no preview, the bar faded out
+			if (alpha <= 0.0f && !Awake() && GetTime() - previewFrom >= kPreview) {
+				return;
+			}
 			auto         v = StruggleNow();
 			auto         me = Plugin::PlayerView();
 			const double sinceAsked = GetTime() - previewFrom;

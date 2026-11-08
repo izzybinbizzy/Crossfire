@@ -2,8 +2,8 @@
 // Copyright (C) 2026 izzydoingit
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
-// The overcharge on the spells themselves (Overload.h has the numbers). Once a frame, on the main thread (Meters.cpp's
-// Frame, before the hand lights):
+// The overcharge on the spells themselves (Overload.h has the numbers). On the main thread, in the meters' pass (Meters.cpp's
+// Frame, before the hand lights), each frame while any of it moves - OverloadAtRest ends it:
 //   - GROWTH: the casting art in each of the player's hands and every spell projectile of the player's are scaled by the
 //     Overdrive bar's fill (Overload::Growth, eased so it never jumps) and their own animations run faster by the ferocity
 //     (every time controller under them: the particle emitters, the flicker, the texture scroll). It is the game's own
@@ -205,15 +205,16 @@ namespace Plugin
 			float                         next{ 0.0f }, until{ 0.0f };
 			const RE::NiAVObject*         top{ nullptr };  // a target's: the top of its tree when hit (Crossfire::TopOf), only compared
 		};
+		// by form id: the hit event's thread makes no handle
 		struct NotedHit
 		{
-			RE::ActorHandle target;
-			RE::FormID      source{ 0 };
+			RE::FormID target{ 0 };
+			RE::FormID source{ 0 };
 		};
 		struct RecentHit
 		{
-			RE::ActorHandle target;
-			float           at{ 0.0f };
+			RE::FormID target{ 0 };
+			float      at{ 0.0f };
 		};
 		std::vector<Lingering>     gLingering;  // main thread
 		std::vector<RecentHit>     gRecentHits;
@@ -288,7 +289,7 @@ namespace Plugin
 				if (std::ranges::any_of(gRecentHits, [&h](const RecentHit& r) { return r.target == h.target; })) {
 					continue;
 				}
-				const auto  target = h.target.get();
+				auto*       target = RE::TESForm::LookupByID<RE::Actor>(h.target);
 				const auto* spell = RE::TESForm::LookupByID<RE::MagicItem>(h.source);
 				auto*       root = target ? target->Get3D() : nullptr;
 				if (!spell || !root || target->IsDead()) {
@@ -504,59 +505,50 @@ namespace Plugin
 			return grown;
 		}
 
-		// The hit art the player's spells leave on their targets, noted as each one starts (ModelReferenceEffect::Init, main.cpp):
-		// a frame walks these few, never every effect in the world. Light Placer by powerof3 (GPL-3.0) finds effect art the same way.
-		struct HitArt
-		{
-			RE::NiPointer<RE::ModelReferenceEffect> effect;
-			std::uint32_t                           waited{ 0 };  // frames without its model (the game clones it on a task)
-		};
-		constexpr std::size_t kMostHitArt = 64;
-		std::mutex            gHitArtLock;
-		std::vector<HitArt>   gHitArt;  // gHitArtLock
-		std::atomic<bool>     gNoteHitArt{ false };
+		// The hit art the player's spells leave on their targets: its start only arms the walk (ModelReferenceEffect::Init, main.cpp -
+		// Light Placer by powerof3, GPL-3.0, finds effect art the same way); the effects come from the game's own list and are never
+		// kept, as one kept from Init can die under its reference. The walk ends itself when none of hers is left.
+		std::atomic<bool> gNoteHitArt{ false };
+		std::atomic<bool> gHitArtStarted{ false };
+		bool              gHitArtAlive{ false };
 
-		// done with: finished, the game holding it no more (ours the last reference), or its model detached or never arrived
-		[[nodiscard]] bool Gone(HitArt& a_art)
-		{
-			const auto* e = a_art.effect.get();
-			if (!e || e->finished || e->GetRefCount() <= 1) {
-				return true;
-			}
-			const auto* art = e->artObject3D.get();
-			return art ? !art->parent : ++a_art.waited > kWait3D;
-		}
-
-		// every entry let go, outside the lock (a game object whose last reference was ours is destroyed there)
 		void ClearHitArt()
 		{
-			std::vector<HitArt> all;
-			{
-				std::scoped_lock lock(gHitArtLock);
-				all.swap(gHitArt);
-			}
+			gHitArtStarted = false;
+			gHitArtAlive = false;
 		}
 
-		// the hit art runs as fiercely as the spells; at 1 the list is only kept tidy. -> how many were sped
+		// the hit art runs as fiercely as the spells. -> how many were sped
 		std::size_t SpeedHits(float a_ferocity)
 		{
-			// taken out under the lock, walked and let go outside it: the Init hook never waits on a scene walk, and a game
-			// object whose last reference was ours is destroyed with no lock of ours held
-			static std::vector<HitArt> gone;
-			// each art held while it is walked: the game's own detach may let an effect's 3D go meanwhile
+			if (a_ferocity == 1.0f) {
+				gHitArtAlive = false;
+				return 0;
+			}
+			if (!gHitArtStarted.exchange(false) && !gHitArtAlive) {
+				return 0;
+			}
+			auto* lists = RE::ProcessLists::GetSingleton();
+			auto* player = RE::PlayerCharacter::GetSingleton();
+			if (!lists || !player) {
+				return 0;
+			}
+			// each art held while it is walked, outside the game's lock: the game's own detach may let an effect's 3D go meanwhile
 			static std::vector<RE::NiPointer<RE::NiAVObject>> roots;
-			{
-				std::scoped_lock lock(gHitArtLock);
-				const auto       end = std::partition(gHitArt.begin(), gHitArt.end(), [](HitArt& a) { return !Gone(a); });
-				std::move(end, gHitArt.end(), std::back_inserter(gone));
-				gHitArt.erase(end, gHitArt.end());
-				if (a_ferocity != 1.0f) {
-					for (const auto& a : gHitArt) {
-						roots.push_back(a.effect->artObject3D);
+			bool                                              alive = false;
+			lists->ForEachModelEffect([&](RE::ModelReferenceEffect* a_effect) {
+				auto*       ctl = a_effect && !a_effect->finished ? skyrim_cast<RE::ActiveEffectReferenceEffectController*>(a_effect->controller) : nullptr;
+				const auto* effect = ctl ? ctl->effect : nullptr;
+				if (effect && effect->caster.get().get() == player) {
+					// its model may still be on its way: the game clones it on a task
+					alive = true;
+					if (a_effect->artObject3D && a_effect->artObject3D->parent) {
+						roots.push_back(a_effect->artObject3D);
 					}
 				}
-			}
-			gone.clear();
+				return RE::BSContainer::ForEachResult::kContinue;
+			});
+			gHitArtAlive = alive;
 			for (const auto& r : roots) {
 				SpeedAll(r.get(), a_ferocity);
 			}
@@ -630,25 +622,20 @@ namespace Plugin
 		auto*       ctl = skyrim_cast<RE::ActiveEffectReferenceEffectController*>(a_effect->controller);
 		auto*       player = RE::PlayerCharacter::GetSingleton();
 		const auto* effect = ctl ? ctl->effect : nullptr;
-		if (!effect || !player || effect->caster.get().get() != player) {
-			return;
-		}
-		std::scoped_lock lock(gHitArtLock);
-		const bool       known = std::ranges::any_of(gHitArt, [a_effect](const HitArt& a) { return a.effect.get() == a_effect; });
-		if (!known && gHitArt.size() < kMostHitArt) {
-			gHitArt.push_back({ RE::NiPointer<RE::ModelReferenceEffect>(a_effect) });
+		if (effect && player && effect->caster.get().get() == player) {
+			gHitArtStarted = true;
 		}
 	}
 
 	void NoteHit(RE::Actor* a_target, RE::FormID a_source)
 	{
-		if (!a_target || !a_source) {
+		// asleep the bars are cold, and a hit at cold leaves nothing
+		if (!a_target || !a_source || !MetersAwake()) {
 			return;
 		}
-		const auto       handle = a_target->GetHandle();
 		std::scoped_lock lock(gHitLock);
 		if (gNotedHits.size() < 64) {
-			gNotedHits.push_back({ handle, a_source });
+			gNotedHits.push_back({ a_target->GetFormID(), a_source });
 		}
 	}
 
@@ -820,6 +807,12 @@ namespace Plugin
 		// the clock starts again with every load: a float clock run for days loses its fraction
 		gTime = 0.0f;
 		gFocusFrom = -1.0f;
+	}
+
+	bool OverloadAtRest()
+	{
+		return gPower == 1.0f && gWild == 0.0f && gNodes.empty() && gControllers.empty() && gSpawned.empty() && gRiding.empty() && gLingering.empty() &&
+		       gRecentHits.empty() && !gCasting[0] && !gCasting[1] && !gHitArtAlive && gLight[0].load() == 1.0f && gLight[1].load() == 1.0f;
 	}
 
 	float HandLightFactor(std::size_t a_hand) { return a_hand < 2 ? gLight[a_hand].load() : 1.0f; }

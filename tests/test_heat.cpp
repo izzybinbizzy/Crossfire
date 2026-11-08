@@ -365,6 +365,7 @@ namespace
 		CHECK(Near(m.Charge(t), 0.0f));  // never below zero
 		Run(m, t, 40.0f);                // the heat of those two casts has cooled away too
 		CHECK(m.Idle());
+		CHECK(Near(m.Bonus(t), 1.0f));  // the meters' pass sleeps at idle and Multiplier answers 1 unasked: an idle meter must give no bonus
 		// a cast resets the grace period (the last cast's school is still remembered: both get the same-school bonus)
 		m.Cast(t, School::kDestruction, 50.0f);
 		Run(m, t, 1.5f);

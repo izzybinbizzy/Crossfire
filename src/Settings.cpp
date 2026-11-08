@@ -99,11 +99,13 @@ namespace Plugin
 	{
 		std::lock_guard lock(gLock);
 		gSettings = a_settings;
+		WakeMeters();
 	}
 
 	bool ApplySetting(std::string_view a_key, int a_value)
 	{
 		std::lock_guard lock(gLock);
+		WakeMeters();
 		return SettingsText::Apply(gSettings, a_key, a_value);
 	}
 
@@ -111,6 +113,7 @@ namespace Plugin
 	{
 		std::lock_guard lock(gLock);
 		SettingsText::ApplyPreset(gSettings, a_preset);
+		WakeMeters();
 	}
 
 	void ApplyVisualPreset(bool a_performance)
@@ -121,6 +124,7 @@ namespace Plugin
 			SettingsText::ApplyVisuals(gSettings, a_performance);
 			clash = SettingsText::ClashVisuals(gSettings, a_performance);
 		}
+		WakeMeters();
 		Crossfire::SetVisuals(clash, false);
 	}
 
@@ -164,6 +168,7 @@ namespace Plugin
 			return false;
 		}
 		gAdvancedWritten = AdvancedText(gSettings);
+		WakeMeters();
 		SKSE::log::info("settings: {} read again", SettingsText::kAdvancedFile);
 		return true;
 	}

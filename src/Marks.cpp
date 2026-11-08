@@ -2,10 +2,10 @@
 // Copyright (C) 2026 izzydoingit
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
-// The scorch and frost marks (Marks.h has the numbers). Once a frame, on the main thread (Meters.cpp's Frame):
+// The scorch and frost marks (Marks.h has the numbers). On the main thread, in the meters' pass (Meters.cpp's Frame):
 //   - WHERE: while the player's meter is Overheating or in Overdrive, every impact of the player's own fire or frost spell
-//     projectile leaves a mark at its point - read off each projectile's own impact list (no hook): an impact not seen
-//     before is a new one. A mark near a live one of the same element refreshes it; the pool is capped, the oldest ends first.
+//     projectile leaves a mark at its point: the game reports each as it adds it (Projectile::AddImpact, main.cpp), noted here
+//     and acted on next frame. A mark near a live one of the same element refreshes it; the pool is capped, the oldest ends first.
 //   - THE LOOK: the game's own temporary effect at the point, kept to the mark's own lifetime, with a vanilla hazard's model -
 //     the small burning ground of the fire hazards (Effects\FXFire02New.nif), the ice of the frost hazard (Magic\IceHazard01.nif).
 //     Nothing new is made - no form, no plugin file.
@@ -24,10 +24,19 @@ namespace Plugin
 
 		Marks::Pool                                                        gPool;
 		std::unordered_map<std::uint32_t, RE::NiPointer<RE::BSTempEffect>> gLooks;  // a mark's id -> its temporary effect
-		// the impacts listed on the player's projectiles LAST frame: one not among them is new. Rebuilt every frame from the
-		// live lists, so a freed impact's address used again later is new again
-		std::unordered_set<const void*> gSeen;
-		std::atomic<std::uint32_t>      gMade{ 0 }, gHurt{ 0 }, gAlive{ 0 };
+		// an impact as the game reported it, on whatever thread: all a mark needs, read while the projectile surely lives
+		struct NotedImpact
+		{
+			RE::NiPoint3         at;
+			const RE::MagicItem* spell{ nullptr };
+			std::uint64_t        place{ 0 };
+			RE::TESObjectCELL*   cell{ nullptr };
+		};
+		std::mutex                 gNotedLock;
+		std::vector<NotedImpact>   gNoted;              // gNotedLock
+		std::atomic<bool>          gOpen{ false };      // Overheating or in Overdrive, marks on: the hook hears only then
+		std::atomic<std::uint32_t> gPlayerNative{ 0 };  // her handle, for the hook's thread
+		std::atomic<std::uint32_t> gMade{ 0 }, gHurt{ 0 }, gAlive{ 0 };
 
 		Marks::Rules RulesOf(const Settings& a_s)
 		{
@@ -82,34 +91,32 @@ namespace Plugin
 			}
 		}
 
-		// the impacts of the player's own fire / frost spell projectiles, not seen before
+		// the impacts the game reported since the last frame: the fire and frost ones leave their marks
 		void Capture(RE::PlayerCharacter* a_player, const Marks::Rules& a_r)
 		{
-			static std::unordered_set<const void*> now;  // reused, so its buckets are not made again each frame
+			static std::vector<NotedImpact> now;  // reused, so a frame allocates nothing
 			now.clear();
-			for (const auto& proj : PlayerSpellsNow(a_player)) {
-				auto&     rd = proj->GetProjectileRuntimeData();
-				const int element = Read(rd.spell).element;
+			{
+				std::scoped_lock lock(gNotedLock);
+				now.swap(gNoted);
+			}
+			for (const auto& n : now) {
+				const int element = Read(n.spell).element;
 				if (element != 1 && element != 2) {
 					continue;
 				}
-				for (const auto* impact : rd.impacts) {
-					if (!impact || !now.insert(impact).second || gSeen.contains(impact)) {
-						continue;
-					}
-					// a spell that struck someone hit them at chest height: the mark goes on the ground at their feet, where it
-					// burns and where its reach finds them
-					auto at = impact->desiredTargetLoc;
-					if (const auto hit = impact->collidee.get(); hit && hit->As<RE::Actor>()) {
-						at.z = hit->GetPositionZ();
-					}
-					const auto added = gPool.Add(PointOf(at), element, a_r, PlaceOf(proj.get()));
-					if (added.id) {
-						Show(added, at, element, a_r.life, proj->GetParentCell() ? proj->GetParentCell() : a_player->GetParentCell());
-					}
+				const auto added = gPool.Add(PointOf(n.at), element, a_r, n.place);
+				if (added.id) {
+					Show(added, n.at, element, a_r.life, n.cell ? n.cell : a_player->GetParentCell());
 				}
 			}
-			std::swap(gSeen, now);
+		}
+
+		void ForgetImpacts()
+		{
+			gOpen = false;
+			std::scoped_lock lock(gNotedLock);
+			gNoted.clear();
 		}
 
 		// an actor a mark may hurt: an enemy of the player's (the page's word), alive - never a guard, a bystander or her horse
@@ -174,6 +181,29 @@ namespace Plugin
 		}
 	}
 
+	void NoteImpact(RE::Projectile* a_projectile, RE::TESObjectREFR* a_hit, const RE::NiPoint3& a_at)
+	{
+		if (!a_projectile || !gOpen.load(std::memory_order_relaxed)) {
+			return;
+		}
+		const auto& rd = a_projectile->GetProjectileRuntimeData();
+		if (!rd.spell || rd.shooter.native_handle() != gPlayerNative.load(std::memory_order_relaxed)) {
+			return;
+		}
+		NotedImpact n{ a_at, rd.spell, PlaceOf(a_projectile), a_projectile->GetParentCell() };
+		// a spell that struck someone hit them at chest height: the mark goes on the ground at their feet, where it burns and where
+		// its reach finds them
+		if (a_hit && a_hit->As<RE::Actor>()) {
+			n.at.z = a_hit->GetPositionZ();
+		}
+		std::scoped_lock lock(gNotedLock);
+		if (gNoted.size() < 64) {
+			gNoted.push_back(n);
+		}
+	}
+
+	bool MarksAtRest() { return gPool.All().empty() && gLooks.empty() && !gOpen.load(std::memory_order_relaxed); }
+
 	void UpdateMarks(const MeterView& a_v, const Settings& a_s, float a_dt)
 	{
 		auto* player = RE::PlayerCharacter::GetSingleton();
@@ -184,9 +214,11 @@ namespace Plugin
 		const auto r = RulesOf(a_s);
 		const bool overdrive = a_v.state == Heat::Meter::State::kOverdrive;
 		if (overdrive || (a_v.state == Heat::Meter::State::kBuilding && a_v.stage >= Heat::Stage::kOverheating)) {
+			gPlayerNative = player->GetHandle().native_handle();
+			gOpen = true;
 			Capture(player, r);
 		} else {
-			gSeen.clear();  // below Overheating nothing is captured; an impact still listed when it climbs back counts as new
+			ForgetImpacts();  // below Overheating nothing is captured, and the hook hears nothing
 			if (gPool.All().empty()) {
 				return;  // nothing to place, age or hurt
 			}
@@ -224,7 +256,7 @@ namespace Plugin
 		}
 		gLooks.clear();
 		gPool.Clear();
-		gSeen.clear();
+		ForgetImpacts();
 		gAlive = 0;
 	}
 

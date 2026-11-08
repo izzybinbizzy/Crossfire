@@ -7,11 +7,13 @@
 // Overdrive goes by itself when the gate lets it - an enemy has no key).
 //
 //   a cast         the game's spell cast event (main.cpp), queued with its element and whether it was dual cast; counted
-//                  on the next frame. Held spells are not counted there: the per-frame pass adds their charge and heat for
-//                  each frame a hand is casting one.
-//   every frame    held spells, the Overdrive key (a press, and holding it for the focus gate), the cooling, the drain and
+//                  on the next frame. Held spells are not counted there: the pass adds their charge and heat for each frame
+//                  a hand is casting one.
+//   the pass       held spells, the Overdrive key (a press, and holding it for the focus gate), the cooling, the drain and
 //                  the clocks (Heat::Meter::Tick), the slow magicka, a misfire's backlash, the hand lights (Hands.cpp), and
-//                  what the bars and the Debug page show.
+//                  what the bars and the Debug page show. It runs each frame only while something is above rest: a cast
+//                  (SKSE's action event, the spell cast event), the key, a setting or a load wakes it, and it goes back to
+//                  sleep by itself - on a cold mod the player's update hook does nothing else (main.cpp).
 //   the bonus      Multiplier, asked by the effect hook in main.cpp as each new effect takes its perks, on whatever thread
 //                  the game applies it: everything here is behind one lock.
 //
@@ -25,23 +27,19 @@ namespace Plugin
 {
 	namespace
 	{
-		constexpr float kForgetEnemy = 30.0f;  // seconds an enemy's bars may sit idle before they are forgotten
 		constexpr float kMisfireFlash = 0.6f;  // seconds a misfire's sputter lasts
 		constexpr float kStagger = 0.4f;       // a backlash's stagger, the game's own stagger graph value
-		constexpr float kAskAgain = 0.5f;      // seconds between asking the game whether an enemy is still hostile (faction checks)
 
 		struct Track
 		{
 			Heat::Meter     meter;
 			float           lastMagicka{ -1.0f };
-			float           idle{ 0.0f };
-			float           askIn{ kAskAgain };  // an enemy's: seconds to the next hostility check
-			RE::ActorHandle actor;               // an enemy's (the player's is not needed)
+			RE::ActorHandle actor;  // an enemy's (the player's is not needed)
 		};
 
 		struct Cast
 		{
-			RE::ActorHandle      actor;
+			RE::FormID           actor{ 0 };  // a form id: the event's thread makes no handle
 			const RE::MagicItem* item{ nullptr };
 			bool                 dual{ false };
 		};
@@ -50,6 +48,7 @@ namespace Plugin
 		Track                                    gPlayer;
 		std::unordered_map<std::uint32_t, Track> gEnemies;  // by the actor's handle
 		std::vector<Cast>                        gCasts;
+		std::vector<RE::FormID>                  gLeft;             // actors who left combat or died since the last frame
 		float                                    gMisfire{ 0.0f };  // a misfire's flash left, seconds
 
 		std::atomic<bool>          gKey{ false };
@@ -58,6 +57,11 @@ namespace Plugin
 		std::atomic<float>         gBenchHeat{ -1.0f };
 		std::atomic<float>         gBenchCharge{ -1.0f };
 		std::atomic<std::uint64_t> gBoosted{ 0 };
+
+		std::atomic<bool>          gWoken{ true };        // something happened: the pass runs next frame (and once at the start)
+		std::atomic<bool>          gRunning{ false };     // the pass has not come to rest yet
+		std::atomic<bool>          gEnemiesAny{ false };  // an enemy has a meter: only then is leaving combat of any interest
+		std::atomic<std::uint32_t> gPlayerCasts{ 0 }, gMeterFrames{ 0 };
 
 		std::mutex gViewLock;
 		MeterView  gView;
@@ -68,6 +72,7 @@ namespace Plugin
 		std::unordered_map<std::uint32_t, float> gEnemyCharges;    // by the actor's handle
 		bool                                     gWasOn{ false };  // main thread: the mod ran last frame
 		std::vector<Cast>                        gCastsNow;        // main thread: this frame's casts, swapped out of gCasts
+		std::vector<RE::FormID>                  gLeftNow;         // main thread: the same for gLeft
 
 		// updated in place, so a frame with the same enemies as the last allocates nothing (the caller holds gLock)
 		void PublishCharges(float a_player, const Heat::Tuning& a_enemyTuning)
@@ -231,22 +236,75 @@ namespace Plugin
 		if (!a_caster || !a_item) {
 			return;
 		}
+		// nobody else's cast wakes a cold mod unless their spells build heat
+		const bool player = a_caster->IsPlayerRef();
+		if (!player && !Config().enemies) {
+			return;
+		}
 		bool dual = false;
 		for (std::size_t i = 0; i < 2; ++i) {
 			const auto* caster = HandCaster(a_caster, i);
 			dual = dual || (caster && caster->GetIsDualCasting());
 		}
-		std::lock_guard lock(gLock);
-		if (gCasts.size() < 256) {
-			gCasts.push_back({ a_caster->GetHandle(), a_item, dual });
+		{
+			std::lock_guard lock(gLock);
+			if (gCasts.size() < 256) {
+				gCasts.push_back({ a_caster->GetFormID(), a_item, dual });
+			}
+		}
+		if (player) {
+			PlayerBeganCast();
+		} else {
+			WakeMeters();
 		}
 	}
 
-	void PressOverdriveKey() { gKey = true; }
-	void HoldOverdriveKey(bool a_down) { gKeyHeld = a_down; }
-	void BenchSetCharge(float a_charge) { gBenchCharge = std::isfinite(a_charge) ? std::clamp(a_charge, 0.0f, Heat::kFull) : 0.0f; }
-	void BenchSetHeat(float a_heat) { gBenchHeat = std::isfinite(a_heat) ? std::clamp(a_heat, 0.0f, Heat::kFull) : 0.0f; }
-	void BenchForceStage(Heat::Stage a_stage) { gBenchStage = static_cast<int>(a_stage); }
+	void NoteActorLeft(RE::FormID a_actor)
+	{
+		if (!gEnemiesAny.load(std::memory_order_relaxed)) {
+			return;
+		}
+		std::lock_guard lock(gLock);
+		if (gLeft.size() < 64) {
+			gLeft.push_back(a_actor);
+		}
+	}
+
+	void WakeMeters() noexcept { gWoken = true; }
+	bool MetersAwake() noexcept { return gRunning.load(std::memory_order_relaxed) || gWoken.load(std::memory_order_relaxed); }
+	void PlayerBeganCast() noexcept
+	{
+		gPlayerCasts.fetch_add(1, std::memory_order_relaxed);
+		WakeMeters();
+	}
+	std::uint32_t PlayerCastsNow() noexcept { return gPlayerCasts.load(std::memory_order_relaxed); }
+	std::uint32_t MeterFrames() noexcept { return gMeterFrames.load(std::memory_order_relaxed); }
+
+	void PressOverdriveKey()
+	{
+		gKey = true;
+		WakeMeters();
+	}
+	void HoldOverdriveKey(bool a_down)
+	{
+		gKeyHeld = a_down;
+		WakeMeters();
+	}
+	void BenchSetCharge(float a_charge)
+	{
+		gBenchCharge = std::isfinite(a_charge) ? std::clamp(a_charge, 0.0f, Heat::kFull) : 0.0f;
+		WakeMeters();
+	}
+	void BenchSetHeat(float a_heat)
+	{
+		gBenchHeat = std::isfinite(a_heat) ? std::clamp(a_heat, 0.0f, Heat::kFull) : 0.0f;
+		WakeMeters();
+	}
+	void BenchForceStage(Heat::Stage a_stage)
+	{
+		gBenchStage = static_cast<int>(a_stage);
+		WakeMeters();
+	}
 
 	namespace
 	{
@@ -264,6 +322,10 @@ namespace Plugin
 
 	void Frame(float a_delta)
 	{
+		// before anything is read: a wake from here on runs the pass again next frame
+		gRunning = true;
+		gWoken = false;
+		gMeterFrames.fetch_add(1, std::memory_order_relaxed);
 		NewReadFrame();
 		const auto  s = Config();
 		const float dt = std::isfinite(a_delta) ? std::clamp(a_delta, 0.0f, 0.25f) : 0.0f;
@@ -280,8 +342,11 @@ namespace Plugin
 				std::lock_guard lock(gLock);
 				PublishCharges(0.0f, EnemyTuning(s.tuning));  // the enemies were let go: their charges with them
 			}
-			std::lock_guard lock(gViewLock);
-			gView = {};
+			{
+				std::lock_guard lock(gViewLock);
+				gView = {};
+			}
+			gRunning = false;
 			return;
 		}
 		const auto&                                             t = s.tuning;
@@ -290,6 +355,7 @@ namespace Plugin
 		MeterView                                               view;
 		bool                                                    backlash = false;
 		std::vector<std::pair<RE::NiPointer<RE::Actor>, float>> takeBack;  // slow magicka, taken after the lock
+		bool                                                    atRest = false;
 		{
 			std::lock_guard lock(gLock);
 			// timed once the lock is held: a wait on another thread's cast is not the bars' own cost
@@ -297,8 +363,7 @@ namespace Plugin
 			gCastsNow.clear();
 			gCastsNow.swap(gCasts);
 			for (const auto& c : gCastsNow) {
-				const auto actorPtr = c.actor.get();
-				auto*      actor = actorPtr.get();
+				auto*      actor = RE::TESForm::LookupByID<RE::Actor>(c.actor);
 				const auto info = Read(c.item);
 				if (info.held || !Counts(info, s)) {
 					continue;
@@ -346,6 +411,8 @@ namespace Plugin
 				takeBack.emplace_back(RE::NiPointer<RE::Actor>(player), back);
 			}
 			gMisfire = std::max(gMisfire - dt, 0.0f);
+			gLeftNow.clear();
+			gLeftNow.swap(gLeft);
 			for (auto it = gEnemies.begin(); it != gEnemies.end();) {
 				const auto actorPtr = it->second.actor.get();
 				auto*      actor = actorPtr.get();
@@ -357,20 +424,17 @@ namespace Plugin
 						takeBack.emplace_back(actorPtr, back);
 					}
 				}
-				track.idle = track.meter.Idle() ? track.idle + dt : 0.0f;
-				// one no longer hostile (calmed, yielded) loses its meter, so its spells stop taking the bonus (Multiplier); the
-				// factions are asked twice a second, death every frame
-				track.askIn -= dt;
-				const bool ask = track.askIn <= 0.0f;
-				if (ask) {
-					track.askIn = kAskAgain;
-				}
-				if (!actor || !s.enemies || track.idle > kForgetEnemy || actor->IsDead() || (ask && !Heats(actor, s))) {
+				// one no longer hostile (calmed, yielded) or dead loses its meter, so its spells stop taking the bonus (Multiplier): the
+				// factions are asked when the game says it left combat or died. An idle meter holds nothing: its next cast makes it anew
+				const bool left = actor && std::ranges::find(gLeftNow, actor->GetFormID()) != gLeftNow.end();
+				if (!actor || !s.enemies || track.meter.Idle() || (left && !Heats(actor, s))) {
 					it = gEnemies.erase(it);
 				} else {
 					++it;
 				}
 			}
+			gEnemiesAny = !gEnemies.empty();
+			atRest = gEnemies.empty() && gPlayer.meter.Idle() && gMisfire <= 0.0f;
 
 			const auto& m = gPlayer.meter;
 			const auto  band = Heat::BandOf(t);
@@ -422,13 +486,18 @@ namespace Plugin
 			UpdateTrueHud(view, s);
 			UpdateArcColors(view, s);
 		}
-		std::lock_guard lock(gViewLock);
-		gView = view;
+		{
+			std::lock_guard lock(gViewLock);
+			gView = view;
+		}
+		// back to sleep once all of it is at rest: the bars and the view above have just shown it so
+		gRunning = !(atRest && OverloadAtRest() && HandsAtRest() && MarksAtRest());
 	}
 
 	float Multiplier(RE::Actor* a_caster, const RE::MagicItem* a_item, const RE::EffectSetting* a_effect)
 	{
-		if (!a_caster || !a_item || !a_effect) {
+		// asleep: every meter is idle, and an idle meter gives no bonus
+		if (!a_caster || !a_item || !a_effect || !MetersAwake()) {
 			return 1.0f;
 		}
 		const auto s = Config();

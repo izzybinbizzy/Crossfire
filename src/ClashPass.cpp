@@ -2,7 +2,10 @@
 // Copyright (C) 2026 izzydoingit
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
-// The pass, once a frame, on the game's main thread (from the player's update, main.cpp):
+// The pass, on the game's main thread (from the player's update, main.cpp), each frame while something flies: two flying
+// spells touching is announced by nothing in the game (held streams pass through each other, and the layer table is one global
+// table - `arcane plan 2026-10-24\collision layers 2026-10-31.md`), so it is looked for here, but only from a projectile's 3D
+// loading until a moment after the last has come to rest:
 //   1. copy the projectile manager's handles (under its lock), and for each live, hostile projectile near the player
 //      make a Core::Body: where it was last frame and where it is now, how big, what element, how strong
 //   2. Core::FindContacts: which of them touched during the frame, earliest first
@@ -91,6 +94,14 @@ namespace Crossfire
 		Core::Limiter                     gBursts, gXP, gEvents;
 		std::uint32_t                     gFrame = 0;
 		double                            gClock = 0.0;  // game seconds since the game started; never goes back
+
+		// a missile's first frame has not moved yet, so the pass looks on for a moment after the last thing it saw in flight
+		constexpr int              kQuietFrames = 30;
+		std::atomic<bool>          gWoken{ true };     // a projectile loaded, a light or design was added, a setting changed, a game loaded
+		std::atomic<bool>          gRunning{ false };  // the pass has not come to rest yet
+		std::atomic<std::uint32_t> gPassFrames{ 0 };
+		bool                       gFlying{ false };  // this pass saw a projectile in flight in range
+		int                        gQuiet{ 0 };       // passes in a row with nothing to do
 
 		void Gather()
 		{
@@ -333,6 +344,7 @@ namespace Crossfire
 		{
 			if (a_shown && gArrivals.size() < 64) {
 				gArrivals.push_back({ RE::NiPointer<RE::BSTempEffect>(a_shown), a_light, a_ground, Scale(a_scale), a_casts });
+				Wake();
 			}
 		}
 
@@ -539,8 +551,30 @@ namespace Crossfire
 		gStats.tracked.store(0, std::memory_order_relaxed);
 	}
 
+	void          Wake() noexcept { gWoken = true; }
+	bool          Awake() noexcept { return gRunning.load(std::memory_order_relaxed) || gWoken.load(std::memory_order_relaxed); }
+	std::uint32_t PassFrames() noexcept { return gPassFrames.load(std::memory_order_relaxed); }
+
 	void Update(float a_delta)
 	{
+		// before anything is read: a wake from here on runs the pass again next frame
+		gRunning = true;
+		gWoken = false;
+		gPassFrames.fetch_add(1, std::memory_order_relaxed);
+		gFlying = false;
+		// whichever way this pass ends: back to sleep once nothing has flown for a moment, and no lock, art or light is left
+		struct ToRest
+		{
+			~ToRest()
+			{
+				const bool busy = gFlying || !gLinger.empty() || Struggles::Active() || !gArrivals.empty() || LightsLit() != 0;
+				gQuiet = busy ? 0 : gQuiet + 1;
+				if (gQuiet >= kQuietFrames) {
+					gQuiet = 0;
+					gRunning = false;
+				}
+			}
+		} toRest;
 		NotePassRan();
 		const auto& cfg = Live();
 		UpdateLights(std::isfinite(a_delta) ? a_delta : 0.0f);
@@ -552,7 +586,8 @@ namespace Crossfire
 			return;
 		}
 		if (!std::isfinite(a_delta) || a_delta <= 0.0f) {
-			return;  // time stood still this frame: nothing moved, so nothing is judged
+			gFlying = true;  // not a sign of rest: whatever flew still flies when time runs again
+			return;          // time stood still this frame: nothing moved, so nothing is judged
 		}
 		a_delta = std::min(a_delta, 0.25f);
 		++gFrame;
@@ -640,7 +675,11 @@ namespace Crossfire
 						shooterRef ? shooterRef->GetFormID() : 0, who ? who : "", rd.spell ? rd.spell->GetFormID() : 0, spell ? spell : "",
 						Core::LookName(info.look));
 				}
-				LockAtLaunch(p, info, actor, cfg);  // auto lock (ClashAim.cpp): before the way it came is worked out below
+				// auto lock (ClashAim.cpp): before the way it came is worked out below; never one that has already struck something,
+				// first seen as the pass woke for another projectile
+				if (rd.impacts.empty()) {
+					LockAtLaunch(p, info, actor, cfg);
+				}
 			}
 			const Vec3 from = continuous ? track.last : Core::Backtrack(now, V(rd.linearVelocity), V(rd.velocity), a_delta, rd.distanceMoved);
 			track.last = now;
@@ -745,6 +784,7 @@ namespace Crossfire
 			b.shooter = e.shooter;
 			gEntries.push_back(std::move(e));
 			gBodies.push_back(b);
+			gFlying = true;
 		}
 		// the bolts: remember each live one's line; a line whose projectile has gone clashes on until BoltLinger runs out
 		for (auto& [h, l] : gLinger) {

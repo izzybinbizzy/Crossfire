@@ -74,6 +74,8 @@ namespace Crossfire
 			if (!a_root || !scene || !(a_peak > 0.0f) || !(a_life > 0.0f)) {
 				return;
 			}
+			// the clash pass fades it (UpdateLights), and sleeps on otherwise
+			Wake();
 			const float       top = static_cast<float>((std::max)({ a_color.r, a_color.g, a_color.b }));
 			const RE::NiColor color = top > 0.0f ? RE::NiColor{ a_color.r / top, a_color.g / top, a_color.b / top } : RE::NiColor{ 1.0f, 1.0f, 1.0f };
 			if (a_glow) {

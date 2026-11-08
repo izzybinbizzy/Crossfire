@@ -74,6 +74,8 @@ namespace Plugin
 			const auto ov = OverloadNow();
 			const auto mk = MarksNow();
 			out["marks"] = { { "alive", mk.alive }, { "made", mk.made }, { "hurt", mk.hurt } };
+			// both passes asleep and these two standing still: nothing of the mod runs on a cold game
+			out["awake"] = { { "meters", MetersAwake() }, { "clashes", Crossfire::Awake() }, { "meterFrames", MeterFrames() }, { "clashFrames", Crossfire::PassFrames() } };
 			const auto fc = FrameCostNow();
 			// each pass's time too (FrameCost.h): those that ran since the load, about the last 20 runs as the average
 			json passes = json::array();

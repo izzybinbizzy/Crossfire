@@ -229,6 +229,7 @@ namespace Crossfire
 					const bool wasOn = gLive.enabled;
 					TakeSettings(gLive, config);
 					ClearInfo();  // a breath shout's spray is priced from ShoutStrength when first seen
+					Wake();
 					if (wasOn != gLive.enabled) {
 						SKSE::log::info("turned {}", gLive.enabled ? "on" : "off");
 					}
@@ -306,6 +307,7 @@ namespace Crossfire
 			tasks->AddTask([]() {
 				Safe::Guarded("the clash settings reloaded", [] {
 					LoadSettings();
+					Wake();
 					SKSE::log::info("settings reloaded from the menu");
 				});
 			});

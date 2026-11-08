@@ -32,10 +32,10 @@
 //   Overload.h      the overcharge on the spells as plain numbers: growth with the bar, the red zone, the focus, the sputter - tests
 //   Overload.cpp    puts them on the casting art in the hands, the player's projectiles, explosions, hazards and hit effects
 //   Marks.h         the scorch / frost marks as plain numbers: the cap, the refresh, the lifetime, the hurt ticks - tests
-//   Marks.cpp       finds the Overheating impacts, shows each mark with a vanilla hazard's model, hurts who stands in it
+//   Marks.cpp       hears of the Overheating impacts, shows each mark with a vanilla hazard's model, hurts who stands in it
 //   DevBench.cpp    what DevBench can read and do
 //   Clash*          the clashes and spell struggles (Crossfire's code): ClashCore.* the game-free core - tests/test_clash.cpp;
-//                   ClashPass.cpp the pass once a frame; ClashStruggle.cpp locked streams; ClashClassify.cpp what a projectile
+//                   ClashPass.cpp the pass, each frame a projectile flies; ClashStruggle.cpp locked streams; ClashClassify.cpp what a projectile
 //                   is; ClashAim.cpp auto lock; ClashLights.cpp the light a design casts; ClashSettings.cpp the files;
 //                   ClashMenu.cpp its two pages; ClashDevBench.cpp
 //   Plugin.h        what they share      PCH.h  what they all include
@@ -54,15 +54,23 @@ namespace
 {
 	using Safe::Guarded;
 
-	// ------------------------------------------------------------------ every frame: the player's update
+	// ------------------------------------------------------------------ the player's update, while a pass is awake
 	struct PlayerUpdate
 	{
 		static void thunk(RE::PlayerCharacter* a_this, float a_delta)
 		{
 			func(a_this, a_delta);
+			// a cold mod stops here: a cast, a projectile, the key, a setting or a load wakes a pass, and each pass ends itself. The
+			// hook itself stays: other mods chain this slot, so it cannot be taken out again, and nothing else calls a plugin each frame
+			if (!Plugin::MetersAwake() && !Crossfire::Awake()) {
+				return;
+			}
 			const auto start = std::chrono::steady_clock::now();
-			Guarded("the meters", [&] { Plugin::Frame(a_delta); });
-			{
+			if (Plugin::MetersAwake()) {
+				Guarded("the meters", [&] { Plugin::Frame(a_delta); });
+			}
+			// asked again after the meters: they may have just hung an afterglow, which this pass fades (ClashLights.cpp)
+			if (Crossfire::Awake()) {
 				// the clashes and spell struggles (ClashPass.cpp)
 				const ::FrameCost::Scope cost{ 5, "the clashes and spell struggles" };
 				Guarded("the clashes", [&] { Crossfire::Update(a_delta); });
@@ -138,7 +146,8 @@ namespace
 		static bool thunk(RE::ModelReferenceEffect* a_this)
 		{
 			const bool started = func(a_this);
-			if (started) {
+			// asleep nothing is grown, so there is nothing to note or time
+			if (started && Plugin::MetersAwake()) {
 				const auto start = std::chrono::steady_clock::now();
 				Guarded("an art effect started", [&] { Plugin::NoteHitArt(a_this); });
 				// many threads start art at once and FrameCost::Note is a read, then a store: one at a time, and a game thread
@@ -213,6 +222,65 @@ namespace
 				if (auto* target = a_event->target->As<RE::Actor>()) {
 					Guarded("a hit", [&] { Plugin::NoteHit(target, a_event->source); });
 				}
+			}
+			return RE::BSEventNotifyControl::kContinue;
+		}
+	};
+
+	// ------------------------------------------------------------------ her hand beginning or firing a spell (SKSE's own event)
+	// the earliest word of a cast, a held spell's too: it wakes the meters' pass. A sink only notes (it may be an animation thread)
+	class ActionSink final : public RE::BSTEventSink<SKSE::ActionEvent>
+	{
+	public:
+		static ActionSink* Get()
+		{
+			static ActionSink sink;
+			return &sink;
+		}
+		RE::BSEventNotifyControl ProcessEvent(const SKSE::ActionEvent* a_event, RE::BSTEventSource<SKSE::ActionEvent>*) override
+		{
+			Guarded("a spell action", [&] {
+				using T = SKSE::ActionEvent::Type;
+				const auto type = a_event && a_event->actor ? a_event->type.get() : T::kWeaponSwing;
+				if ((type == T::kSpellCast || type == T::kSpellFire) && a_event->actor->IsPlayerRef()) {
+					Plugin::PlayerBeganCast();
+				}
+			});
+			return RE::BSEventNotifyControl::kContinue;
+		}
+	};
+
+	// ------------------------------------------------------------------ an actor leaving combat or dying (the game's own events)
+	// an enemy's meter is asked about then, never on a clock (Meters.cpp)
+	class CombatSink final : public RE::BSTEventSink<RE::TESCombatEvent>
+	{
+	public:
+		static CombatSink* Get()
+		{
+			static CombatSink sink;
+			return &sink;
+		}
+		RE::BSEventNotifyControl ProcessEvent(const RE::TESCombatEvent* a_event, RE::BSTEventSource<RE::TESCombatEvent>*) override
+		{
+			if (a_event && a_event->actor && a_event->newState.get() == RE::ACTOR_COMBAT_STATE::kNone) {
+				Guarded("an actor leaving combat", [&] { Plugin::NoteActorLeft(a_event->actor->GetFormID()); });
+			}
+			return RE::BSEventNotifyControl::kContinue;
+		}
+	};
+
+	class DeathSink final : public RE::BSTEventSink<RE::TESDeathEvent>
+	{
+	public:
+		static DeathSink* Get()
+		{
+			static DeathSink sink;
+			return &sink;
+		}
+		RE::BSEventNotifyControl ProcessEvent(const RE::TESDeathEvent* a_event, RE::BSTEventSource<RE::TESDeathEvent>*) override
+		{
+			if (a_event && a_event->actorDying) {
+				Guarded("an actor dying", [&] { Plugin::NoteActorLeft(a_event->actorDying->GetFormID()); });
 			}
 			return RE::BSEventNotifyControl::kContinue;
 		}
@@ -317,9 +385,53 @@ namespace
 				return;
 			}
 			func(a_this, a_ref, a_at, a_velocity, a_collidable, a_arg6, a_arg7);
+			Guarded("an impact", [&] { Plugin::NoteImpact(a_this, a_ref, a_at); });
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
+
+	// every other projectile's impacts (Projectile::AddImpact, the same slot): the marks hear of an impact here (Marks.cpp)
+	template <class T>
+	struct Impact
+	{
+		static void thunk(T* a_this, RE::TESObjectREFR* a_ref, const RE::NiPoint3& a_at, const RE::NiPoint3& a_velocity, RE::hkpCollidable* a_collidable,
+			std::int32_t a_arg6, std::uint32_t a_arg7)
+		{
+			func(a_this, a_ref, a_at, a_velocity, a_collidable, a_arg6, a_arg7);
+			Guarded("an impact", [&] { Plugin::NoteImpact(a_this, a_ref, a_at); });
+		}
+		static inline REL::Relocation<decltype(thunk)> func;
+		static void                                    Install()
+		{
+			REL::Relocation<std::uintptr_t> vtbl{ T::VTABLE[0] };
+			func = vtbl.write_vfunc(REL::Relocate(0xBD, 0xBD, 0xBE), thunk);
+		}
+	};
+
+	// every projectile as its 3D loads (Load3D, 0x6A on every runtime): spells, arrows, traps and scripted casts alike wake the clash pass
+	template <class T>
+	struct Loaded
+	{
+		static RE::NiAVObject* thunk(T* a_this, bool a_backgroundLoading)
+		{
+			auto* root = func(a_this, a_backgroundLoading);
+			Crossfire::Wake();
+			return root;
+		}
+		static inline REL::Relocation<decltype(thunk)> func;
+		static void                                    Install()
+		{
+			REL::Relocation<std::uintptr_t> vtbl{ T::VTABLE[0] };
+			func = vtbl.write_vfunc(0x6A, thunk);
+		}
+	};
+
+	template <class... T>
+	void InstallProjectiles()
+	{
+		(Impact<T>::Install(), ...);
+		(Loaded<T>::Install(), ...);
+	}
 
 	// a concentration spray hurts what its target pick finds (FlameProjectile::RunTargetPick, vfunc 0xB7; measured in
 	// Crossfire: its damage does not come through AddImpact). While the spray is locked the only thing past the meeting point
@@ -356,9 +468,16 @@ namespace
 		Made<RE::Explosion>::Install();
 		Made<RE::Hazard>::Install();
 		ArtStarted::Install();
+		InstallProjectiles<RE::MissileProjectile, RE::ArrowProjectile, RE::ConeProjectile, RE::BeamProjectile, RE::BarrierProjectile, RE::GrenadeProjectile>();
+		Loaded<RE::FlameProjectile>::Install();  // its impacts are FlameAddImpact's, below
 		if (auto* holder = RE::ScriptEventSourceHolder::GetSingleton()) {
 			holder->AddEventSink<RE::TESSpellCastEvent>(CastSink::Get());
 			holder->AddEventSink<RE::TESHitEvent>(HitSink::Get());
+			holder->AddEventSink<RE::TESCombatEvent>(CombatSink::Get());
+			holder->AddEventSink<RE::TESDeathEvent>(DeathSink::Get());
+		}
+		if (auto* actions = SKSE::GetActionEventSource()) {
+			actions->AddEventSink(ActionSink::Get());
 		}
 		if (auto* input = RE::BSInputDeviceManager::GetSingleton()) {
 			input->AddEventSink(InputSink::Get());
@@ -366,7 +485,7 @@ namespace
 		if (auto* nodes = SKSE::GetNiNodeUpdateEventSource()) {
 			nodes->AddEventSink(NodeSink::Get());
 		}
-		SKSE::log::info("hooked the player update, each effect as it lands, each explosion / hazard as it is made and each art effect as it starts; listening for spell casts, the player's hits, her 3D rebuilt and the Overdrive key");
+		SKSE::log::info("hooked the player update, each effect as it lands, each explosion / hazard as it is made, each art effect as it starts, each projectile as it loads and hits; listening for spell casts, the player's hits, leaving combat, deaths, her 3D rebuilt and the Overdrive key");
 		// the clashes and spell struggles
 		Crossfire::LoadSettings();
 		Crossfire::Survey();
@@ -418,6 +537,9 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 			case SKSE::MessagingInterface::kPostLoadGame:
 			case SKSE::MessagingInterface::kNewGame:
 				Crossfire::Reset();  // every projectile and caster handle belongs to the world going away
+				// each pass runs once after a load (the bars take their place), then sleeps until something happens
+				Crossfire::Wake();
+				Plugin::WakeMeters();
 				if (a_msg->type == SKSE::MessagingInterface::kPostLoadGame) {
 					break;
 				}

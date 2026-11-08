@@ -70,8 +70,11 @@ namespace Crossfire
 	[[nodiscard]] RE::SpellItem*    FearSpell();                            // null when none was found
 
 	// ------------------------------------------------------------------ ClashPass.cpp: the pass, once a frame
-	void Update(float a_delta);  // main thread, from the player's update
-	void Reset();                // a save is loading, or a new game: every handle we hold is meaningless now
+	void                        Update(float a_delta);  // main thread, from the player's update, only while Awake
+	void                        Wake() noexcept;        // any thread: a projectile's 3D loaded, a light or design was added, a setting changed, a game loaded
+	[[nodiscard]] bool          Awake() noexcept;       // any thread: the pass has work, or has not come to rest yet
+	[[nodiscard]] std::uint32_t PassFrames() noexcept;  // any thread: the frames the pass has run (DevBench: none on a cold mod)
+	void                        Reset();                // a save is loading, or a new game: every handle we hold is meaningless now
 
 	struct Stats
 	{
@@ -173,7 +176,7 @@ namespace Crossfire
 	// ------------------------------------------------------------------ ClashMenu.cpp: the two pages and the struggle bar
 	void RegisterMenu();
 	void RequestBarPreview();     // any thread: the struggle bar's sample shows for a few seconds (the menu's button, DevBench)
-	void NotePassRan() noexcept;  // main thread, every frame: the struggle bar hides when the pass stops (the game paused)
+	void NotePassRan() noexcept;  // main thread, each pass: the struggle bar hides when the pass stops (the game paused)
 
 	// ------------------------------------------------------------------ ClashDevBench.cpp
 	void OfferToDevBench();

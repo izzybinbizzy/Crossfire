@@ -36,15 +36,16 @@ namespace Plugin
 	{
 		using TRUEHUD_API::APIResult;
 
-		constexpr auto kAskAgain = std::chrono::seconds(10);  // another mod may give the special bar up later
+		// another mod may give the special bar up later and TrueHUD sends no word of it: asked again at her next cast, never on a clock
+		constexpr std::uint32_t kAskAtOnce = 0xFFFFFFFF;
 
-		TRUEHUD_API::IVTrueHUD2*              gApi = nullptr;
-		bool                                  gOwned = false, gWasReady = false;
-		std::chrono::steady_clock::time_point gNextAsk{};
-		bool                                  gTakenLogged = false;  // said once, not every 10 s
-		std::uint32_t                         gColor = 0;
-		int                                   gMisfires = 0;
-		std::atomic<int>                      gState{ static_cast<int>(TrueHudState::kMissing) };
+		TRUEHUD_API::IVTrueHUD2* gApi = nullptr;
+		bool                     gOwned = false, gWasReady = false;
+		std::uint32_t            gAskedAtCast = kAskAtOnce;
+		bool                     gTakenLogged = false;  // said once, not at every cast
+		std::uint32_t            gColor = 0;
+		int                      gMisfires = 0;
+		std::atomic<int>         gState{ static_cast<int>(TrueHudState::kMissing) };
 
 		// the bar's color for the Heat's stage, 0xRRGGBB: tan cold, amber, orange, flame, red in the red zone, white-hot in
 		// Overdrive, ash in the burnout
@@ -95,7 +96,7 @@ namespace Plugin
 			}
 			if (gOwned || r != APIResult::AlreadyTaken || !gTakenLogged) {
 				SKSE::log::info("TrueHUD's special bar: {} (asked: {}, registered: {})",
-					gOwned ? "the Overdrive bar" : "not ours - asked again every 10 s", static_cast<int>(r), static_cast<int>(registered));
+					gOwned ? "the Overdrive bar" : "not ours - asked again at the next cast", static_cast<int>(r), static_cast<int>(registered));
 				gTakenLogged = !gOwned;
 			}
 		}
@@ -109,7 +110,7 @@ namespace Plugin
 			gApi->ReleaseSpecialResourceBarControl(handle);
 			gOwned = false;
 			gColor = 0;
-			gNextAsk = {};  // switched on again: asked at once
+			gAskedAtCast = kAskAtOnce;  // switched on again: asked at once
 			SKSE::log::info("TrueHUD's special bar: given back (switched off)");
 		}
 	}
@@ -127,9 +128,8 @@ namespace Plugin
 			return;
 		}
 		const bool want = a_s.enabled && a_s.bar;
-		const auto now = std::chrono::steady_clock::now();
-		if (want && !gOwned && now >= gNextAsk) {
-			gNextAsk = now + kAskAgain;
+		if (want && !gOwned && gAskedAtCast != PlayerCastsNow()) {
+			gAskedAtCast = PlayerCastsNow();
 			Take();
 		} else if (!want && gOwned) {
 			Let();
@@ -165,6 +165,7 @@ namespace Plugin
 	void ForgetTrueHud()
 	{
 		gColor = 0;  // the player's bar is made again with a new game: its color is sent again
+		gAskedAtCast = kAskAtOnce;
 		gWasReady = false;
 		gMisfires = 0;
 	}
