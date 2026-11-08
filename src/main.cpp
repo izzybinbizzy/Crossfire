@@ -370,10 +370,11 @@ namespace
 	};
 
 	// a spray's hits (FlameProjectile::AddImpact, vfunc 0xBD): while it is locked in a struggle, a hit past the meeting point
-	// is dropped - the foe's spray stops where the two meet
+	// is dropped - the foe's spray stops where the two meet. The slot returns the impact it added, or null, and the game's caller
+	// tests it (read in the exe); CommonLib's header says void
 	struct FlameAddImpact
 	{
-		static void thunk(RE::FlameProjectile* a_this, RE::TESObjectREFR* a_ref, const RE::NiPoint3& a_at, const RE::NiPoint3& a_velocity,
+		static RE::Projectile::ImpactData* thunk(RE::FlameProjectile* a_this, RE::TESObjectREFR* a_ref, const RE::NiPoint3& a_at, const RE::NiPoint3& a_velocity,
 			RE::hkpCollidable* a_collidable, std::int32_t a_arg6, std::uint32_t a_arg7)
 		{
 			if (Guarded("a spray's hit", false, [&] {
@@ -382,10 +383,11 @@ namespace
 					}
 					return Crossfire::Struggles::FlameHitPastFront(a_this, a_at);
 				})) {
-				return;
+				return nullptr;
 			}
-			func(a_this, a_ref, a_at, a_velocity, a_collidable, a_arg6, a_arg7);
-			Guarded("an impact", [&] { Plugin::NoteImpact(a_this, a_ref, a_at); });
+			auto* impact = func(a_this, a_ref, a_at, a_velocity, a_collidable, a_arg6, a_arg7);
+			Guarded("an impact", [&] { Plugin::NoteImpact(a_this, impact); });
+			return impact;
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
@@ -394,11 +396,12 @@ namespace
 	template <class T>
 	struct Impact
 	{
-		static void thunk(T* a_this, RE::TESObjectREFR* a_ref, const RE::NiPoint3& a_at, const RE::NiPoint3& a_velocity, RE::hkpCollidable* a_collidable,
+		static RE::Projectile::ImpactData* thunk(T* a_this, RE::TESObjectREFR* a_ref, const RE::NiPoint3& a_at, const RE::NiPoint3& a_velocity, RE::hkpCollidable* a_collidable,
 			std::int32_t a_arg6, std::uint32_t a_arg7)
 		{
-			func(a_this, a_ref, a_at, a_velocity, a_collidable, a_arg6, a_arg7);
-			Guarded("an impact", [&] { Plugin::NoteImpact(a_this, a_ref, a_at); });
+			auto* impact = func(a_this, a_ref, a_at, a_velocity, a_collidable, a_arg6, a_arg7);
+			Guarded("an impact", [&] { Plugin::NoteImpact(a_this, impact); });
+			return impact;
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 		static void                                    Install()

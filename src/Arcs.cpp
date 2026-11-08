@@ -213,9 +213,7 @@ namespace Plugin
 
 	void UpdateArcColors(const MeterView& a_v, const Settings& a_s)
 	{
-		if (const auto color = HeatColor(a_v); color != gHeatColor.load(std::memory_order_relaxed)) {
-			gHeatColor.store(color, std::memory_order_relaxed);
-		}
+		gHeatColor.store(HeatColor(a_v), std::memory_order_relaxed);
 		const bool want = gColorArcs && a_s.enabled && a_s.arcColors;
 		if (want == gColoring) {
 			return;

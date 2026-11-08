@@ -78,10 +78,11 @@ namespace Plugin
 			out["awake"] = { { "meters", MetersAwake() }, { "clashes", Crossfire::Awake() }, { "meterFrames", MeterFrames() }, { "clashFrames", Crossfire::PassFrames() } };
 			const auto fc = FrameCostNow();
 			// each pass's time too (FrameCost.h): those that ran since the load, about the last 20 runs as the average
-			json passes = json::array();
+			json       passes = json::array();
+			const bool running = MetersAwake() || Crossfire::Awake();
 			for (const auto& p : ::FrameCost::Slots()) {
 				if (const char* name = p.name.load(std::memory_order_relaxed)) {
-					passes.push_back({ { "pass", name }, { "usAvg", p.usAvg.load(std::memory_order_relaxed) }, { "usMax", p.usMax.load(std::memory_order_relaxed) } });
+					passes.push_back({ { "pass", name }, { "usAvg", running ? p.usAvg.load(std::memory_order_relaxed) : 0.0f }, { "usMax", p.usMax.load(std::memory_order_relaxed) } });
 				}
 			}
 			out["cost"] = { { "mainUsAvg", fc.usAvg }, { "mainUsMax", fc.usMax }, { "passes", std::move(passes) } };

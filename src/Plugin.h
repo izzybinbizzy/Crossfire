@@ -134,10 +134,10 @@ namespace Plugin
 	[[nodiscard]] OverloadView OverloadNow();
 
 	// ------------------------------------------------------------------ Marks.cpp: the scorch and frost marks (Marks.h)
-	void               UpdateMarks(const MeterView& a_v, const Settings& a_s, float a_dt);                            // main thread, from the meters' pass
-	void               ReleaseMarks();                                                                                // every mark and its look ended (switched off, a game loading)
-	[[nodiscard]] bool MarksAtRest();                                                                                 // main thread: no mark alive
-	void               NoteImpact(RE::Projectile* a_projectile, RE::TESObjectREFR* a_hit, const RE::NiPoint3& a_at);  // any thread: the game's AddImpact (main.cpp)
+	void               UpdateMarks(const MeterView& a_v, const Settings& a_s, float a_dt);                    // main thread, from the meters' pass
+	void               ReleaseMarks();                                                                        // every mark and its look ended (switched off, a game loading)
+	[[nodiscard]] bool MarksAtRest();                                                                         // main thread: no mark alive
+	void               NoteImpact(RE::Projectile* a_projectile, const RE::Projectile::ImpactData* a_impact);  // any thread: the game's AddImpact (main.cpp)
 	struct MarksView
 	{
 		std::uint32_t alive{ 0 }, made{ 0 }, hurt{ 0 };  // marks alive now, made and hurts dealt since the game started

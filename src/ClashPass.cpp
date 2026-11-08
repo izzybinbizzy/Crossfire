@@ -4,8 +4,7 @@
 //
 // The pass, on the game's main thread (from the player's update, main.cpp), each frame while something flies: two flying
 // spells touching is announced by nothing in the game (held streams pass through each other, and the layer table is one global
-// table - `arcane plan 2026-10-24\collision layers 2026-10-31.md`), so it is looked for here, but only from a projectile's 3D
-// loading until a moment after the last has come to rest:
+// table), so it is looked for here, but only from a projectile's 3D loading until a moment after the last has come to rest:
 //   1. copy the projectile manager's handles (under its lock), and for each live, hostile projectile near the player
 //      make a Core::Body: where it was last frame and where it is now, how big, what element, how strong
 //   2. Core::FindContacts: which of them touched during the frame, earliest first
@@ -93,15 +92,16 @@ namespace Crossfire
 		std::vector<StreamRef>            gStreams;  // this frame's lockable streams, for ClashStruggle.cpp
 		Core::Limiter                     gBursts, gXP, gEvents;
 		std::uint32_t                     gFrame = 0;
-		double                            gClock = 0.0;  // game seconds since the game started; never goes back
+		double                            gClock = 0.0;  // the seconds the pass has run; never goes back, stands still while it sleeps
 
-		// a missile's first frame has not moved yet, so the pass looks on for a moment after the last thing it saw in flight
-		constexpr int              kQuietFrames = 30;
+		// a missile's first frame has not moved yet, so the pass looks on for a moment after the last thing it saw in flight; long
+		// enough too for the limits timed on gClock (a burst's, a skill reward's) to have run out before it stands still
+		constexpr float            kQuietSeconds = 1.0f;
 		std::atomic<bool>          gWoken{ true };     // a projectile loaded, a light or design was added, a setting changed, a game loaded
 		std::atomic<bool>          gRunning{ false };  // the pass has not come to rest yet
 		std::atomic<std::uint32_t> gPassFrames{ 0 };
-		bool                       gFlying{ false };  // this pass saw a projectile in flight in range
-		int                        gQuiet{ 0 };       // passes in a row with nothing to do
+		bool                       gFlying{ false };   // this pass saw a projectile in flight in range
+		float                      gQuietFor{ 0.0f };  // seconds with nothing to do
 
 		void Gather()
 		{
@@ -559,22 +559,29 @@ namespace Crossfire
 	{
 		// before anything is read: a wake from here on runs the pass again next frame
 		gRunning = true;
-		gWoken = false;
+		// a wake starts the quiet time again: what woke the pass may not be in the manager's lists yet
+		if (gWoken.exchange(false)) {
+			gQuietFor = 0.0f;
+		}
 		gPassFrames.fetch_add(1, std::memory_order_relaxed);
 		gFlying = false;
 		// whichever way this pass ends: back to sleep once nothing has flown for a moment, and no lock, art or light is left
 		struct ToRest
 		{
+			float dt{ 0.0f };
 			~ToRest()
 			{
-				const bool busy = gFlying || !gLinger.empty() || Struggles::Active() || !gArrivals.empty() || LightsLit() != 0;
-				gQuiet = busy ? 0 : gQuiet + 1;
-				if (gQuiet >= kQuietFrames) {
-					gQuiet = 0;
+				if (gFlying || !gLinger.empty() || Struggles::Active() || !gArrivals.empty() || LightsLit() != 0) {
+					gQuietFor = 0.0f;
+					return;
+				}
+				gQuietFor += dt;
+				if (gQuietFor >= kQuietSeconds) {
+					gQuietFor = 0.0f;
 					gRunning = false;
 				}
 			}
-		} toRest;
+		} toRest{ std::isfinite(a_delta) ? std::clamp(a_delta, 0.0f, 0.25f) : 0.0f };
 		NotePassRan();
 		const auto& cfg = Live();
 		UpdateLights(std::isfinite(a_delta) ? a_delta : 0.0f);

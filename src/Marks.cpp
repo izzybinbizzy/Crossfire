@@ -102,7 +102,8 @@ namespace Plugin
 			}
 			for (const auto& n : now) {
 				const int element = Read(n.spell).element;
-				if (element != 1 && element != 2) {
+				// a load door since the impact: its cell is gone, and the mark would end at once anyway (DropElsewhere)
+				if ((element != 1 && element != 2) || (n.cell && !n.cell->IsAttached())) {
 					continue;
 				}
 				const auto added = gPool.Add(PointOf(n.at), element, a_r, n.place);
@@ -181,20 +182,21 @@ namespace Plugin
 		}
 	}
 
-	void NoteImpact(RE::Projectile* a_projectile, RE::TESObjectREFR* a_hit, const RE::NiPoint3& a_at)
+	void NoteImpact(RE::Projectile* a_projectile, const RE::Projectile::ImpactData* a_impact)
 	{
-		if (!a_projectile || !gOpen.load(std::memory_order_relaxed)) {
+		// null: the game added no impact (the shooter's own body, a target it already holds)
+		if (!a_projectile || !a_impact || !gOpen.load(std::memory_order_relaxed)) {
 			return;
 		}
 		const auto& rd = a_projectile->GetProjectileRuntimeData();
 		if (!rd.spell || rd.shooter.native_handle() != gPlayerNative.load(std::memory_order_relaxed)) {
 			return;
 		}
-		NotedImpact n{ a_at, rd.spell, PlaceOf(a_projectile), a_projectile->GetParentCell() };
+		NotedImpact n{ a_impact->desiredTargetLoc, rd.spell, PlaceOf(a_projectile), a_projectile->GetParentCell() };
 		// a spell that struck someone hit them at chest height: the mark goes on the ground at their feet, where it burns and where
 		// its reach finds them
-		if (a_hit && a_hit->As<RE::Actor>()) {
-			n.at.z = a_hit->GetPositionZ();
+		if (const auto hit = a_impact->collidee.get(); hit && hit->As<RE::Actor>()) {
+			n.at.z = hit->GetPositionZ();
 		}
 		std::scoped_lock lock(gNotedLock);
 		if (gNoted.size() < 64) {
@@ -218,7 +220,10 @@ namespace Plugin
 			gOpen = true;
 			Capture(player, r);
 		} else {
-			ForgetImpacts();  // below Overheating nothing is captured, and the hook hears nothing
+			// below Overheating nothing is captured, and the hook hears nothing
+			if (gOpen.load(std::memory_order_relaxed)) {
+				ForgetImpacts();
+			}
 			if (gPool.All().empty()) {
 				return;  // nothing to place, age or hurt
 			}

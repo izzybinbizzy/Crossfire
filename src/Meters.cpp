@@ -21,6 +21,7 @@
 // the actor is changed for longer than that frame - no modifier on its magicka rate - so a crash in the middle of a
 // cooldown leaves nothing behind, and a load or a restart has nothing to undo; the bars themselves are cleared on load.
 
+#include "ClashShared.h"
 #include "Plugin.h"
 
 namespace Plugin
@@ -61,6 +62,7 @@ namespace Plugin
 		std::atomic<bool>          gWoken{ true };        // something happened: the pass runs next frame (and once at the start)
 		std::atomic<bool>          gRunning{ false };     // the pass has not come to rest yet
 		std::atomic<bool>          gEnemiesAny{ false };  // an enemy has a meter: only then is leaving combat of any interest
+		std::atomic<bool>          gEnemiesOn{ false };   // the Enemies switch as the pass last read it (a setting wakes the pass)
 		std::atomic<std::uint32_t> gPlayerCasts{ 0 }, gMeterFrames{ 0 };
 
 		std::mutex gViewLock;
@@ -238,7 +240,7 @@ namespace Plugin
 		}
 		// nobody else's cast wakes a cold mod unless their spells build heat
 		const bool player = a_caster->IsPlayerRef();
-		if (!player && !Config().enemies) {
+		if (!player && !gEnemiesOn.load(std::memory_order_relaxed)) {
 			return;
 		}
 		bool dual = false;
@@ -317,7 +319,8 @@ namespace Plugin
 	FrameCost FrameCostNow()
 	{
 		const auto& s = ::FrameCost::Slots()[kWholeFrame];
-		return { s.usAvg.load(std::memory_order_relaxed), s.usMax.load(std::memory_order_relaxed) };
+		// asleep nothing of the mod runs: the average is 0, not the last run's; the worst stays
+		return { MetersAwake() || Crossfire::Awake() ? s.usAvg.load(std::memory_order_relaxed) : 0.0f, s.usMax.load(std::memory_order_relaxed) };
 	}
 
 	void Frame(float a_delta)
@@ -327,7 +330,8 @@ namespace Plugin
 		gWoken = false;
 		gMeterFrames.fetch_add(1, std::memory_order_relaxed);
 		NewReadFrame();
-		const auto  s = Config();
+		const auto s = Config();
+		gEnemiesOn = s.enemies;
 		const float dt = std::isfinite(a_delta) ? std::clamp(a_delta, 0.0f, 0.25f) : 0.0f;
 		auto*       player = RE::PlayerCharacter::GetSingleton();
 		const bool  on = s.enabled && player;
@@ -531,7 +535,9 @@ namespace Plugin
 		std::lock_guard lock(gLock);
 		gPlayer = {};
 		gEnemies.clear();
+		gEnemiesAny = false;
 		gCasts.clear();
+		gLeft.clear();
 		gMisfire = 0.0f;
 		gKey = false;
 		gKeyHeld = false;
