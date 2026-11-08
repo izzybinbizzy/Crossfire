@@ -250,22 +250,16 @@ namespace Plugin
 
 	namespace
 	{
-		std::atomic<float> gFrameUsAvg{ 0.0f }, gFrameUsMax{ 0.0f };
+		// the whole frame is the shared meter's slot after the passes' (FrameCost.h), reset with them at each load
+		constexpr std::size_t kWholeFrame = 7;
 	}
 
-	void NoteFrameCost(float a_us)
-	{
-		const float avg = gFrameUsAvg.load(std::memory_order_relaxed);
-		gFrameUsAvg.store(avg <= 0.0f ? a_us : avg + (a_us - avg) * 0.05f, std::memory_order_relaxed);  // about the last 20 frames
-		gFrameUsMax.store(std::max(gFrameUsMax.load(std::memory_order_relaxed), a_us), std::memory_order_relaxed);
-	}
+	void NoteFrameCost(float a_us) { ::FrameCost::Note(kWholeFrame, "the whole frame: the meters and the clashes", a_us); }
 
-	FrameCost FrameCostNow() { return { gFrameUsAvg.load(), gFrameUsMax.load() }; }
-
-	void ResetFrameCost()
+	FrameCost FrameCostNow()
 	{
-		gFrameUsAvg = 0.0f;
-		gFrameUsMax = 0.0f;
+		const auto& s = ::FrameCost::Slots()[kWholeFrame];
+		return { s.usAvg.load(std::memory_order_relaxed), s.usMax.load(std::memory_order_relaxed) };
 	}
 
 	void Frame(float a_delta)
@@ -297,8 +291,9 @@ namespace Plugin
 		bool                                                    backlash = false;
 		std::vector<std::pair<RE::NiPointer<RE::Actor>, float>> takeBack;  // slow magicka, taken after the lock
 		{
+			std::lock_guard lock(gLock);
+			// timed once the lock is held: a wait on another thread's cast is not the bars' own cost
 			const ::FrameCost::Scope cost{ 0, "the bars: casts, held spells, the key, the clocks" };
-			std::lock_guard          lock(gLock);
 			gCastsNow.clear();
 			gCastsNow.swap(gCasts);
 			for (const auto& c : gCastsNow) {

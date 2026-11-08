@@ -50,7 +50,6 @@ namespace Plugin
 	};
 	void                    NoteFrameCost(float a_us);  // main thread: the meters' and the clashes' time this frame
 	[[nodiscard]] FrameCost FrameCostNow();
-	void                    ResetFrameCost();
 	[[nodiscard]] float     Multiplier(RE::Actor* a_caster, const RE::MagicItem* a_item, const RE::EffectSetting* a_effect);  // any thread
 	// a_text written to a_path.tmp, then swapped in whole (a crash mid-write cannot leave half a file); false and logged on failure
 	bool WriteWhole(const std::filesystem::path& a_path, std::string_view a_text, std::ios::openmode a_mode);

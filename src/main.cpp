@@ -139,8 +139,12 @@ namespace
 		{
 			const bool started = func(a_this);
 			if (started) {
-				const ::FrameCost::Scope cost{ 6, "an art effect starts (each, after it)" };
+				const auto start = std::chrono::steady_clock::now();
 				Guarded("an art effect started", [&] { Plugin::NoteHitArt(a_this); });
+				// many threads start art at once and FrameCost::Note is a read, then a store: noted one at a time
+				static std::mutex costLock;
+				std::scoped_lock  lock(costLock);
+				::FrameCost::Note(6, "an art effect starts (each, after it)", std::chrono::duration<float, std::micro>(std::chrono::steady_clock::now() - start).count());
 			}
 			return started;
 		}
@@ -417,8 +421,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 				// every meter belongs to the world going away; hand lights go back as they were found
 				Plugin::ReleaseAll();
 				Plugin::ForgetTrueHud();
-				Plugin::ResetFrameCost();
-				::FrameCost::Reset();  // each pass's worst time starts again with each game
+				::FrameCost::Reset();  // each pass's worst time, and the whole frame's, starts again with each game
 				break;
 			default:
 				break;

@@ -166,8 +166,10 @@ namespace Plugin
 					CaptureKey(true);
 				}
 				Tip("Click, then tap the key you want. Any key, mouse button or gamepad button.");
-				// the fallback, should the menu keep the tapped key from reaching the game: a short list, on the key's own line
+				// the fallback, should the menu keep the tapped key from reaching the game: a short list, on the key's own line at
+				// the column (further right only while the key's text is longer, as when a key is being captured)
 				ImGuiMCP::SameLine();
+				ImGuiMCP::SetCursorPosX(std::max(ImGuiMCP::GetCursorPosX(), column));
 				static const int         kCodes[] = { 34, 47, 19, 33, 35, 44, 45, 46, 48, 58, 256 + 2, 256 + 3 };
 				static const char* const kNames[] = { "G", "V", "R", "F", "H", "Z", "X", "C", "B", "Caps Lock", "Mouse button 3", "Mouse button 4" };
 				static_assert(std::size(kCodes) == std::size(kNames));
