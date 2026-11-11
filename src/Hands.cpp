@@ -137,7 +137,7 @@ namespace Plugin
 				a_node->AttachChild(light.get(), true);
 				RE::NiUpdateData update{};
 				light->Update(update);
-				auto* registered = LightWords::Register(light.get());
+				auto* registered = LightWords::Register(light.get(), false);
 				if (!registered) {
 					a_node->DetachChild(light.get());
 					return;
@@ -294,6 +294,13 @@ namespace Plugin
 	}
 
 	bool HandsAtRest() { return gLights.empty() && !gOwn[0].light && !gOwn[1].light; }
+
+	void RenewHandGlow()
+	{
+		DropOwn(gOwn[0]);
+		DropOwn(gOwn[1]);
+		gOwnCount = 0;
+	}
 
 	void ReleaseHands()
 	{

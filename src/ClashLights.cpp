@@ -125,7 +125,7 @@ namespace Crossfire
 			a_root->AttachChild(light, true);
 			RE::NiUpdateData update{};
 			light->Update(update);
-			auto* bs = LightWords::Register(light);
+			auto* bs = LightWords::Register(light, !a_glow);
 			if (!bs) {
 				a_root->DetachChild(light);
 				return;

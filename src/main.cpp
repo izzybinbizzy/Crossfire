@@ -187,6 +187,34 @@ namespace
 		}
 	};
 
+	// ------------------------------------------------------------------ a loading screen ending
+	// it empties the scene's lists: a light of ours left hanging lights nothing and holds its entry, so each is let go and made again
+	class LoadingSink final : public RE::BSTEventSink<RE::MenuOpenCloseEvent>
+	{
+	public:
+		static LoadingSink* Get()
+		{
+			static LoadingSink sink;
+			return &sink;
+		}
+		RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* a_event, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override
+		{
+			Guarded("a loading screen", [&] {
+				if (a_event && !a_event->opening && std::string_view(a_event->menuName.c_str()) == RE::LoadingMenu::MENU_NAME) {
+					if (auto* tasks = SKSE::GetTaskInterface()) {
+						tasks->AddTask([]() {
+							Guarded("a loading screen ended", [] {
+								Plugin::RenewHandGlow();
+								Crossfire::ClearLights();
+							});
+						});
+					}
+				}
+			});
+			return RE::BSEventNotifyControl::kContinue;
+		}
+	};
+
 	// ------------------------------------------------------------------ the game's spell cast event
 	class CastSink final : public RE::BSTEventSink<RE::TESSpellCastEvent>
 	{
@@ -487,6 +515,9 @@ namespace
 		}
 		if (auto* nodes = SKSE::GetNiNodeUpdateEventSource()) {
 			nodes->AddEventSink(NodeSink::Get());
+		}
+		if (auto* ui = RE::UI::GetSingleton()) {
+			ui->AddEventSink<RE::MenuOpenCloseEvent>(LoadingSink::Get());
 		}
 		SKSE::log::info("hooked the player update, each effect as it lands, each explosion / hazard as it is made, each art effect as it starts, each projectile as it loads and hits; listening for spell casts, the player's hits, leaving combat, deaths, her 3D rebuilt and the Overdrive key");
 		// the clashes and spell struggles

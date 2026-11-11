@@ -56,13 +56,14 @@ namespace LightWords
 		return netimmerse_cast<RE::NiPointLight*>(master->Clone());
 	}
 
-	// the light (already attached and updated) registered as a dynamic, shadowless one; null when there is no scene or it refuses
-	[[nodiscard]] inline RE::BSLight* Register(RE::NiPointLight* a_light)
+	// the light (already attached and updated) registered as a dynamic, shadowless one; null when there is no scene or it refuses.
+	// a_portalStrict false for a light on a body: indoors a strict one lights only the room's own meshes, never the actors beside it
+	[[nodiscard]] inline RE::BSLight* Register(RE::NiPointLight* a_light, bool a_portalStrict)
 	{
 		RE::ShadowSceneNode::LIGHT_CREATE_PARAMS params{};
 		params.dynamic = true;
 		params.shadowLight = false;
-		params.portalStrict = true;
+		params.portalStrict = a_portalStrict;
 		params.affectLand = true;
 		params.affectWater = true;
 		params.neverFades = true;

@@ -15,7 +15,7 @@
 //                  (SKSE's action event, the spell cast event), the key, a setting or a load wakes it, and it goes back to
 //                  sleep by itself - on a cold mod the player's update hook does nothing else (main.cpp).
 //   the bonus      Multiplier, asked by the effect hook in main.cpp as each new effect takes its perks, on whatever thread
-//                  the game applies it: everything here is behind one lock.
+//                  the game applies it: it reads what the pass published and waits on no lock a game call is made under.
 //
 // Slow magicka during the cooldown: part of each frame's natural regeneration is taken back (Heat::TakeBack). Nothing on
 // the actor is changed for longer than that frame - no modifier on its magicka rate - so a crash in the middle of a
@@ -45,12 +45,14 @@ namespace Plugin
 			bool                 dual{ false };
 		};
 
-		std::mutex                               gLock;  // everything below, up to the view
+		// the main thread's: the pass asks the game about these actors, so no other thread may ever wait on them
 		Track                                    gPlayer;
-		std::unordered_map<std::uint32_t, Track> gEnemies;  // by the actor's handle
-		std::vector<Cast>                        gCasts;
-		std::vector<RE::FormID>                  gLeft;             // actors who left combat or died since the last frame
+		std::unordered_map<std::uint32_t, Track> gEnemies;          // by the actor's handle
 		float                                    gMisfire{ 0.0f };  // a misfire's flash left, seconds
+
+		std::mutex              gInLock;  // what other threads hand the pass; no game call is made under it
+		std::vector<Cast>       gCasts;
+		std::vector<RE::FormID> gLeft;  // actors who left combat or died since the last frame
 
 		std::atomic<bool>          gKey{ false };
 		std::atomic<bool>          gKeyHeld{ false };
@@ -68,22 +70,29 @@ namespace Plugin
 		std::mutex gViewLock;
 		MeterView  gView;
 
-		// each frame's charges for TrueHUD, which asks on its own thread for every bar it draws: read without the meters' lock
-		std::atomic<float>                       gPlayerCharge{ 0.0f };
-		std::mutex                               gChargeLock;
-		std::unordered_map<std::uint32_t, float> gEnemyCharges;    // by the actor's handle
-		bool                                     gWasOn{ false };  // main thread: the mod ran last frame
-		std::vector<Cast>                        gCastsNow;        // main thread: this frame's casts, swapped out of gCasts
-		std::vector<RE::FormID>                  gLeftNow;         // main thread: the same for gLeft
+		// each frame's charges and bonuses, for what asks on its own thread: TrueHUD for every bar it draws, the effect hook for every effect
+		struct Published
+		{
+			float charge{ 0.0f };
+			float bonus{ 1.0f };
+		};
+		std::atomic<float>                           gPlayerCharge{ 0.0f };
+		std::atomic<float>                           gPlayerBonus{ 1.0f };
+		std::mutex                                   gChargeLock;
+		std::unordered_map<std::uint32_t, Published> gEnemyNow;        // by the actor's handle
+		bool                                         gWasOn{ false };  // main thread: the mod ran last frame
+		std::vector<Cast>                            gCastsNow;        // main thread: this frame's casts, swapped out of gCasts
+		std::vector<RE::FormID>                      gLeftNow;         // main thread: the same for gLeft
 
-		// updated in place, so a frame with the same enemies as the last allocates nothing (the caller holds gLock)
-		void PublishCharges(float a_player, const Heat::Tuning& a_enemyTuning)
+		// updated in place, so a frame with the same enemies as the last allocates nothing
+		void PublishCharges(float a_player, float a_bonus, const Heat::Tuning& a_enemyTuning)
 		{
 			gPlayerCharge = a_player;
+			gPlayerBonus = a_bonus;
 			std::lock_guard lock(gChargeLock);
-			std::erase_if(gEnemyCharges, [](const auto& a_kv) { return !gEnemies.contains(a_kv.first); });
+			std::erase_if(gEnemyNow, [](const auto& a_kv) { return !gEnemies.contains(a_kv.first); });
 			for (const auto& [key, track] : gEnemies) {
-				gEnemyCharges[key] = track.meter.Charge(a_enemyTuning);
+				gEnemyNow[key] = { track.meter.Charge(a_enemyTuning), track.meter.Bonus(a_enemyTuning) };
 			}
 		}
 
@@ -249,7 +258,7 @@ namespace Plugin
 			dual = dual || (caster && caster->GetIsDualCasting());
 		}
 		{
-			std::lock_guard lock(gLock);
+			std::lock_guard lock(gInLock);
 			if (gCasts.size() < 256) {
 				gCasts.push_back({ a_caster->GetFormID(), a_item, dual });
 			}
@@ -266,7 +275,7 @@ namespace Plugin
 		if (!gEnemiesAny.load(std::memory_order_relaxed)) {
 			return;
 		}
-		std::lock_guard lock(gLock);
+		std::lock_guard lock(gInLock);
 		if (gLeft.size() < 64) {
 			gLeft.push_back(a_actor);
 		}
@@ -340,12 +349,9 @@ namespace Plugin
 			ReleaseAll();
 		}
 		if (!on) {
-			UpdateTrueHud({}, s);    // switched off: TrueHUD's special bar is given back
-			UpdateArcColors({}, s);  // ... and Reticle Arcs' spell arcs their own colors
-			{
-				std::lock_guard lock(gLock);
-				PublishCharges(0.0f, EnemyTuning(s.tuning));  // the enemies were let go: their charges with them
-			}
+			UpdateTrueHud({}, s);                               // switched off: TrueHUD's special bar is given back
+			UpdateArcColors({}, s);                             // ... and Reticle Arcs' spell arcs their own colors
+			PublishCharges(0.0f, 1.0f, EnemyTuning(s.tuning));  // the enemies were let go: their charges with them
 			{
 				std::lock_guard lock(gViewLock);
 				gView = {};
@@ -361,11 +367,14 @@ namespace Plugin
 		std::vector<std::pair<RE::NiPointer<RE::Actor>, float>> takeBack;  // slow magicka, taken after the lock
 		bool                                                    atRest = false;
 		{
-			std::lock_guard lock(gLock);
-			// timed once the lock is held: a wait on another thread's cast is not the bars' own cost
-			const ::FrameCost::Scope cost{ 0, "the bars: casts, held spells, the key, the clocks" };
 			gCastsNow.clear();
-			gCastsNow.swap(gCasts);
+			gLeftNow.clear();
+			{
+				std::lock_guard lock(gInLock);
+				gCastsNow.swap(gCasts);
+				gLeftNow.swap(gLeft);
+			}
+			const ::FrameCost::Scope cost{ 0, "the bars: casts, held spells, the key, the clocks" };
 			for (const auto& c : gCastsNow) {
 				auto*      actor = RE::TESForm::LookupByID<RE::Actor>(c.actor);
 				const auto info = Read(c.item);
@@ -415,8 +424,6 @@ namespace Plugin
 				takeBack.emplace_back(RE::NiPointer<RE::Actor>(player), back);
 			}
 			gMisfire = std::max(gMisfire - dt, 0.0f);
-			gLeftNow.clear();
-			gLeftNow.swap(gLeft);
 			for (auto it = gEnemies.begin(); it != gEnemies.end();) {
 				const auto actorPtr = it->second.actor.get();
 				auto*      actor = actorPtr.get();
@@ -461,7 +468,7 @@ namespace Plugin
 			view.bonus = m.Bonus(t);
 			view.regen = m.MagickaRegen(t);
 			view.enemies = gEnemies.size();
-			PublishCharges(view.charge, enemyTuning);
+			PublishCharges(view.charge, view.bonus, enemyTuning);
 		}
 		if (backlash) {
 			Backlash(player, t, s.debugLog);
@@ -498,6 +505,17 @@ namespace Plugin
 		gRunning = !(atRest && OverloadAtRest() && HandsAtRest() && MarksAtRest());
 	}
 
+	namespace
+	{
+		// an enemy with no meter has no published bonus
+		float EnemyBonus(RE::Actor* a_actor)
+		{
+			std::lock_guard lock(gChargeLock);
+			const auto      it = gEnemyNow.find(a_actor->GetHandle().native_handle());
+			return it != gEnemyNow.end() ? it->second.bonus : 1.0f;
+		}
+	}
+
 	float Multiplier(RE::Actor* a_caster, const RE::MagicItem* a_item, const RE::EffectSetting* a_effect)
 	{
 		// asleep: every meter is idle, and an idle meter gives no bonus
@@ -513,9 +531,7 @@ namespace Plugin
 		if (!Heat::KindCounts(info.facts.kind, s.counts)) {
 			return 1.0f;
 		}
-		std::lock_guard lock(gLock);
-		const auto*     track = TrackOf(a_caster, s, false);
-		const float     k = track ? track->meter.Bonus(track == &gPlayer ? s.tuning : EnemyTuning(s.tuning)) : 1.0f;
+		const float k = a_caster->IsPlayerRef() ? gPlayerBonus.load() : EnemyBonus(a_caster);
 		if (k != 1.0f) {
 			++gBoosted;
 		}
@@ -532,12 +548,19 @@ namespace Plugin
 
 	void ResetAll()
 	{
-		std::lock_guard lock(gLock);
 		gPlayer = {};
 		gEnemies.clear();
 		gEnemiesAny = false;
-		gCasts.clear();
-		gLeft.clear();
+		{
+			std::lock_guard lock(gInLock);
+			gCasts.clear();
+			gLeft.clear();
+		}
+		gPlayerBonus = 1.0f;
+		{
+			std::lock_guard lock(gChargeLock);
+			gEnemyNow.clear();
+		}
 		gMisfire = 0.0f;
 		gKey = false;
 		gKeyHeld = false;
@@ -558,7 +581,7 @@ namespace Plugin
 			return gPlayerCharge.load();
 		}
 		std::lock_guard lock(gChargeLock);
-		const auto      it = gEnemyCharges.find(a_actor->GetHandle().native_handle());
-		return it != gEnemyCharges.end() ? it->second : 0.0f;
+		const auto      it = gEnemyNow.find(a_actor->GetHandle().native_handle());
+		return it != gEnemyNow.end() ? it->second.charge : 0.0f;
 	}
 }

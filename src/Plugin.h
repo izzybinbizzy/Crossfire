@@ -148,6 +148,7 @@ namespace Plugin
 	void               UpdateHands(Heat::Stage a_left, Heat::Stage a_right, const Settings& a_settings);  // main thread
 	void               ReleaseHands();                                                                    // every light back as we found it, our own taken down
 	[[nodiscard]] bool HandsAtRest();                                                                     // main thread: no light of a hand scaled, none of our own
+	void               RenewHandGlow();                                                                   // main thread: a loading screen ended; our own lights are hung anew next frame
 	// main thread: where a light of ours on a hand hangs in both views - the third-person body's magic node (a light under the
 	// first-person skeleton lights nothing in the world on ENB / Vanilla)
 	[[nodiscard]] RE::NiNode* HandLightNode(RE::PlayerCharacter* a_player, std::size_t a_hand);
