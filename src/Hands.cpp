@@ -153,7 +153,7 @@ namespace Plugin
 			data.diffuse = ColorOf(a_element);
 			data.fade = fade;
 			SetReach(data, reach);
-			if (LightWords::InverseSquare()) {
+			if (LightWords::LightLimitFix()) {
 				LightWords::Write(a_own.light.get(), fade, reach);
 			}
 		}

@@ -7,6 +7,7 @@
 // Light Limit Fix reads the first two words of every light's runtime data as its flags and cutoff whatever shader files lie
 // in the folder, so the words are written whenever CommunityShaders.dll is loaded (Bottled Shaders keeps the name) and never
 // otherwise - its shader files alone are a leftover, and those words on a Vanilla / ENB light land in its ambient color.
+// Inverse square is drawn only where a shader carries it: without one every light is linear, and the words say Initialised alone.
 
 #pragma once
 
@@ -20,19 +21,39 @@ namespace LightWords
 	inline constexpr float         kK = 3918.88f;   // cutoff = K * fade / (reach^2 + size^2)
 	inline constexpr float         kSize = 1.414f;  // the light's size, carried in its radius' z
 
-	[[nodiscard]] inline bool InverseSquare()
+	[[nodiscard]] inline bool LightLimitFix()
 	{
 		static const bool cs = REX::W32::GetModuleHandleA("CommunityShaders.dll") != nullptr;
 		return cs;
 	}
 
+	// its add-on's shader, or an Attenuation.hlsli in Light Limit Fix naming InverseSquare; what cannot be read counts as neither
+	[[nodiscard]] inline bool InverseSquareDrawn() noexcept
+	{
+		static const bool drawn = []() noexcept {
+			try {
+				std::error_code ec;
+				if (std::filesystem::exists("Data/Shaders/InverseSquareLighting/InverseSquareLighting.hlsli", ec)) {
+					return true;
+				}
+				std::ifstream     in("Data/Shaders/LightLimitFix/Attenuation.hlsli", std::ios::binary);
+				const std::string text{ std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>() };
+				return text.find("InverseSquare") != std::string::npos;
+			} catch (...) {
+				return false;
+			}
+		}();
+		return drawn;
+	}
+
 	// after SetLightAttenuation, which writes the same words: the flags written whole (a light of our own - Initialised, as
-	// Light Limit Fix marks the lights it makes, and InverseSquare), the cutoff for this fade and reach, and the third word
-	// (Community Shaders' light-record id) cleared
+	// Light Limit Fix marks the lights it makes, and InverseSquare where it is drawn), the cutoff for this fade and reach, and the
+	// third word (Community Shaders' light-record id) cleared
 	inline void Write(RE::NiPointLight* a_light, float a_fade, float a_reach) noexcept
 	{
 		const float                        cutoff = std::clamp(kK * a_fade / (a_reach * a_reach + kSize * kSize), 0.01f, 0.99f);
-		const std::array<std::uint32_t, 2> words{ kInverseSquare | kInitialised, std::bit_cast<std::uint32_t>(cutoff) };
+		const bool                         drawn = InverseSquareDrawn();
+		const std::array<std::uint32_t, 2> words{ drawn ? kInverseSquare | kInitialised : kInitialised, drawn ? std::bit_cast<std::uint32_t>(cutoff) : 0u };
 		std::memcpy(reinterpret_cast<std::byte*>(&a_light->GetLightRuntimeData()), words.data(), sizeof(words));
 		a_light->GetLightRuntimeData().ambient.blue = 0.0f;
 	}

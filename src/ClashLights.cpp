@@ -89,7 +89,7 @@ namespace Crossfire
 					was.diffuse = color;
 					was.radius = { reach, reach, LightWords::kSize };
 					same->light->SetLightAttenuation(reach);
-					if (LightWords::InverseSquare()) {
+					if (LightWords::LightLimitFix()) {
 						LightWords::Write(same->light.get(), same->peak, was.radius.x);
 					} else {
 						was.ambient = { color.red * 0.1f, color.green * 0.1f, color.blue * 0.1f };
@@ -114,7 +114,7 @@ namespace Crossfire
 			data.fade = 0.0f;
 			data.radius = { a_reach, a_reach, LightWords::kSize };
 			light->SetLightAttenuation(a_reach);
-			if (LightWords::InverseSquare()) {
+			if (LightWords::LightLimitFix()) {
 				LightWords::Write(light, a_peak, a_reach);
 			} else {
 				data.ambient = { color.red * 0.1f, color.green * 0.1f, color.blue * 0.1f };  // RE::Light's rule: a tenth of the diffuse
@@ -171,7 +171,7 @@ namespace Crossfire
 			auto&       data = a_lit.light->GetLightRuntimeData();
 			const float fade = a_lit.peak * (a_lit.glow ? Glow(a_lit.age, a_lit.life) : Curve(a_lit.age));
 			data.fade = fade;
-			if (LightWords::InverseSquare()) {
+			if (LightWords::LightLimitFix()) {
 				LightWords::Write(a_lit.light.get(), fade, data.radius.x);  // its cutoff follows its fade, as the hand glow's does
 			}
 			return false;
