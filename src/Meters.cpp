@@ -128,7 +128,7 @@ namespace Plugin
 			return !a_actor->IsCommandedActor() || a_actor->GetCommandingActor().get() != player;
 		}
 
-		Track* TrackOf(RE::Actor* a_actor, const Settings& a_s, bool a_make)
+		Track* TrackOf(RE::Actor* a_actor, const Settings& a_s)
 		{
 			if (!a_actor) {
 				return nullptr;
@@ -143,7 +143,7 @@ namespace Plugin
 			if (const auto it = gEnemies.find(key); it != gEnemies.end()) {
 				return &it->second;
 			}
-			if (!a_make || !Heats(a_actor, a_s)) {
+			if (!Heats(a_actor, a_s)) {
 				return nullptr;
 			}
 			auto& track = gEnemies[key];
@@ -381,7 +381,7 @@ namespace Plugin
 				if (info.held || !Counts(info, s)) {
 					continue;
 				}
-				if (auto* track = TrackOf(actor, s, true)) {
+				if (auto* track = TrackOf(actor, s)) {
 					track->meter.Cast(track == &gPlayer ? t : enemyTuning, info.school, CostOf(c.item, actor), info.element, c.dual);
 					if (s.debugLog && track == &gPlayer) {
 						SKSE::log::info("cast {} ({}{}): charge {:.0f}, heat {:.0f}, {}", c.item->GetName(), Heat::SchoolName(info.school), c.dual ? ", dual" : "",
