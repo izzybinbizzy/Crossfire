@@ -245,6 +245,15 @@ namespace
 			}
 		}
 		CHECK(PairDesigns().size() == 136);
+		// Pair Designs Lead is off unless the player turns it on, and the settings file carries it
+		{
+			CHECK(!Config{}.pairsLead);
+			Config                   lead;
+			std::vector<std::string> warned;
+			ParseIni("[Effects]\nPairsLead = 1\n", lead, warned);
+			CHECK(lead.pairsLead && warned.empty());
+			CHECK(WriteSettings(lead).find("PairsLead") != std::string::npos);
+		}
 		// the absorbing caster is the design's second look: a fire bolt's design keeps its turn, the absorb bolt's turns round
 		CHECK(PairFromFirst(Look::kFire, Look::kAbsorb));
 		CHECK(!PairFromFirst(Look::kAbsorb, Look::kFire));
@@ -1012,7 +1021,8 @@ namespace
 			keys.insert(key);
 			++written;
 		}
-		CHECK(written == 96);  // 37 before the struggles (2 of them head on, 3 the designs' light, 1 their size, 3 the ground clash), 50 of them (4 Breakpoint), 9 of auto lock
+		// 38 before the struggles (2 head on, 3 the designs' light, 1 their size, 1 pair designs lead, 3 the ground clash), 50 of them, 9 of auto lock
+		CHECK(written == 97);
 		CHECK(keys.size() == written);
 		const Range push = RangeOf("PushTime"), scale = RangeOf("barscale"), source = RangeOf("SkillSource");
 		CHECK(push.lo == 1.0f && push.hi == 30.0f);

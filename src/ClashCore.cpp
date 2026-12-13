@@ -1941,6 +1941,7 @@ namespace Crossfire::Core
 			CF_FLOAT("Effects", "BurstScale", burstScale, 0.5f, 3.0f, "how big a clash's burst is"),
 			CF_BOOL("Effects", "Designs", designs, "a clash's own effect, drawn for its kind of spell in its color, on top of its burst"),
 			CF_BOOL("Effects", "DesignsBySize", designsBySize, "a clash's own effect is bigger for stronger spells and smaller for weak ones"),
+			CF_BOOL("Effects", "PairsLead", pairsLead, "under a pair design the two spells' own bursts play smaller and dimmer, so the meeting itself is what you see"),
 			CF_BOOL("Effects", "GroundBursts", groundBursts, "the player's spell striking the ground or a wall bursts there in its own colors"),
 			CF_BOOL("Effects", "GroundSurfaces", groundSurfaces, "that burst answers the surface: stone throws grit, snow ice, water steams, wood splinters"),
 			CF_BOOL("Effects", "GroundSurge", groundSurge, "in Surge the ground burst is bigger"),

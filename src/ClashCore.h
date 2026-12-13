@@ -768,6 +768,7 @@ namespace Crossfire::Core
 		float burstScale{ 1.5f };          // how big a clash's burst is
 		bool  designs{ true };             // a clash's own designed effect, on top of its burst
 		bool  designsBySize{ true };       // ... sized by the stronger spell's strength (DesignSize)
+		bool  pairsLead{ false };          // under a pair design the two spells' own bursts step back, smaller and dimmer
 		bool  groundBursts{ true };        // the player's spell striking the ground or a wall bursts there, at any Heat (his 1106)
 		bool  groundSurfaces{ true };      // ... and the surface answers (stone, snow, water, wood)
 		bool  groundSurge{ true };         // ... bigger in Surge

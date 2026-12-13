@@ -320,6 +320,7 @@ namespace Crossfire
 			bool                            casts{ false };  // it casts the clash's real light (a family's design, not a pair's extra)
 			int                             frames{ 0 };
 			bool                            surface{ false };  // a ground clash's surface answer (Core::SurfaceMatter)
+			float                           dim{ 1.0f };       // the share of the clash light it casts (stepped back under a pair design)
 		};
 		std::vector<PendingArt> gArrivals;
 
@@ -363,10 +364,11 @@ namespace Crossfire
 			return any;
 		}
 
-		void Arrive(RE::BSTempEffectParticle* a_shown, std::optional<Core::Rgb> a_light, float a_ground, float a_scale, bool a_casts)
+		void Arrive(RE::BSTempEffectParticle* a_shown, std::optional<Core::Rgb> a_light, float a_ground, float a_scale, bool a_casts,
+			float a_dim = 1.0f)
 		{
 			if (a_shown && gArrivals.size() < 64) {
-				gArrivals.push_back({ RE::NiPointer<RE::BSTempEffect>(a_shown), a_light, a_ground, Scale(a_scale), a_casts });
+				gArrivals.push_back({ RE::NiPointer<RE::BSTempEffect>(a_shown), a_light, a_ground, Scale(a_scale), a_casts, 0, false, a_dim });
 				Wake();
 			}
 		}
@@ -417,7 +419,7 @@ namespace Crossfire
 						HideCarriers(root);
 					}
 					if (a.casts && a.light) {
-						LightDesign(root, *a.light, a.scale, a_cfg.clashLight);
+						LightDesign(root, *a.light, a.scale, a_cfg.clashLight * a.dim);
 					}
 					return true;
 				}
@@ -429,8 +431,9 @@ namespace Crossfire
 		// element's stand-in model, and its look's design in its own color (and `a_also`'s, when it looks different).
 		// False when there was nothing to show, or the limiter held it back. a_design false: the burst only, no design.
 		// a_size: the designs' size by the spells' strength (Core::DesignSize); the burst itself keeps its own
+		// a_back: the share of size and light the burst and its designs keep (StepBack: below 1 under a pair design)
 		bool ShowBurst(RE::Projectile* a_p, const RE::BGSProjectile* a_base, const Info& a_info, Vec3 a_at, std::uint64_t a_pair,
-			const Core::Config& a_cfg, const Info* a_also = nullptr, bool a_design = true, float a_size = 1.0f)
+			const Core::Config& a_cfg, const Info* a_also = nullptr, bool a_design = true, float a_size = 1.0f, float a_back = 1.0f)
 		{
 			auto*       explosion = BurstOf(a_p, a_base, a_info.element, a_cfg);
 			const char* model = !explosion && a_cfg.standInBursts ? StandInModel(a_info.element) : nullptr;
@@ -441,16 +444,16 @@ namespace Crossfire
 				return false;
 			}
 			if (explosion) {
-				BurstHere(explosion, a_at, a_cfg.burstScale, a_p);
+				BurstHere(explosion, a_at, a_cfg.burstScale * a_back, a_p);
 			} else if (model) {
-				ModelHere(model, a_at, a_cfg.burstScale, a_p);
+				ModelHere(model, a_at, a_cfg.burstScale * a_back, a_p);
 			}
 			const float heading = HeadingOf(a_p);
-			const float scale = a_cfg.burstScale * a_size;
+			const float scale = a_cfg.burstScale * a_size * a_back;
 			const float ground = GroundBelow(a_p, a_at, scale);
-			Arrive(ModelHere(art, a_at, scale, a_p, heading), LightOf(&a_info), ground, scale, true);
+			Arrive(ModelHere(art, a_at, scale, a_p, heading), LightOf(&a_info), ground, scale, true, a_back);
 			// one light a clash: the second family's design is tinted but casts none
-			Arrive(ModelHere(also, a_at, scale, a_p, heading), LightOf(a_also), ground, scale, !art);
+			Arrive(ModelHere(also, a_at, scale, a_p, heading), LightOf(a_also), ground, scale, !art, a_back);
 			return true;
 		}
 
@@ -459,6 +462,20 @@ namespace Crossfire
 		{
 			const char* art = a_same && !a_pair.empty() ? PairArt(std::format("{}{}", a_pair, Core::LookName(a_look))) : nullptr;
 			return art ? art : PairArt(a_pair);
+		}
+
+		// the pair design two spells meet in, or null (none for their looks, or Designs off)
+		[[nodiscard]] const char* PairArtOf(const Info& a, const Info& b, const Core::Config& a_cfg)
+		{
+			const bool same = a.spell && a.spell == b.spell;
+			return a_cfg.designs ? PairArtFor(a.look, Core::PairOf(a.look, b.look, same), same) : nullptr;
+		}
+
+		// Pair Designs Lead: under a pair design the two spells' own bursts keep this share of their size and light
+		constexpr float     kStepBack = 0.6f;
+		[[nodiscard]] float StepBack(const Info& a, const Info& b, const Core::Config& a_cfg)
+		{
+			return a_cfg.pairsLead && PairArtOf(a, b, a_cfg) ? kStepBack : 1.0f;
 		}
 
 		// a special pair's own design on top of both bursts (fire and frost: steam; the same spell: resonance) - only where
@@ -505,13 +522,17 @@ namespace Crossfire
 
 		// a_pFromA: a_p is a's projectile. A design is made with its first look's caster behind it, so it turns half round
 		// when the projectile it rides is the second look's (a pull reaches the absorbing caster, a push leaves the pusher)
-		void ShowPair(const Info& a, const Info& b, Vec3 a_at, RE::Projectile* a_p, bool a_pFromA, const Core::Config& a_cfg, float a_size = 1.0f)
+		// a_dirA: a's flight direction this frame - the heading when no projectile is left (two kept lines meeting)
+		void ShowPair(const Info& a, const Info& b, Vec3 a_at, RE::Projectile* a_p, bool a_pFromA, Vec3 a_dirA, const Core::Config& a_cfg,
+			float a_size = 1.0f)
 		{
 			const bool  same = a.spell && a.spell == b.spell;
 			const float scale = a_cfg.burstScale * a_size;
-			const bool  first = Core::PairFromFirst(a.look, b.look) == a_pFromA;
-			const float heading = HeadingOf(a_p) + (first ? 0.0f : std::numbers::pi_v<float>);
-			if (const char* art = a_cfg.designs ? PairArtFor(a.look, Core::PairOf(a.look, b.look, same), same) : nullptr) {
+			const bool  fromA = a_p ? a_pFromA : true;
+			const float base = a_p ? HeadingOf(a_p) : std::atan2(a_dirA.x, a_dirA.y);
+			const bool  first = Core::PairFromFirst(a.look, b.look) == fromA;
+			const float heading = (std::isfinite(base) ? base : 0.0f) + (first ? 0.0f : std::numbers::pi_v<float>);
+			if (const char* art = PairArtOf(a, b, a_cfg)) {
 				if (auto* shown = ModelHere(art, a_at, scale, a_p, heading)) {
 					gStats.pairs.fetch_add(1, std::memory_order_relaxed);
 					Arrive(shown, same ? LightOf(&a) : std::nullopt, GroundBelow(a_p, a_at, scale), scale, false);
@@ -532,14 +553,14 @@ namespace Crossfire
 		// true when it burst where it went
 		// a_also: the other projectile's look, when it dies in the same clash (one burst shows both designs)
 		bool Settle(Entry& a_e, bool a_kill, float a_before, float a_after, Vec3 a_at, std::uint64_t a_pair, const Core::Config& a_cfg, float a_size,
-			const Info* a_also = nullptr)
+			const Info* a_also = nullptr, float a_back = 1.0f)
 		{
 			auto* p = a_e.ref.get();
 			if (a_e.ghost || !p) {
 				return false;  // a bolt's line kept after its projectile went: immune, nothing to change
 			}
 			if (a_kill) {
-				const bool burst = a_cfg.explosions && ShowBurst(p, a_e.base, a_e.info, a_at, a_pair, a_cfg, a_also, true, a_size);
+				const bool burst = a_cfg.explosions && ShowBurst(p, a_e.base, a_e.info, a_at, a_pair, a_cfg, a_also, true, a_size, a_back);
 				KillEntry(a_e, gStats.destroyed);
 				return burst;
 			}
@@ -1058,8 +1079,9 @@ namespace Crossfire
 					const Entry* live = !a.ghost && a.ref ? &a : (!b.ghost && b.ref ? &b : nullptr);
 					const Entry& shown = live ? *live : a;
 					const Entry& other = &shown == &a ? b : a;
-					if (ShowBurst(live ? live->ref.get() : nullptr, shown.base, shown.info, c.touch.point, pair, cfg, &other.info, true, size)) {
-						ShowPair(a.info, b.info, c.touch.point, live ? live->ref.get() : nullptr, live == &a, cfg, size);
+					if (ShowBurst(live ? live->ref.get() : nullptr, shown.base, shown.info, c.touch.point, pair, cfg, &other.info, true, size,
+							StepBack(a.info, b.info, cfg))) {
+						ShowPair(a.info, b.info, c.touch.point, live ? live->ref.get() : nullptr, live == &a, a.dir, cfg, size);
 					}
 				}
 				for (Entry* x : { &a, &b }) {
@@ -1091,10 +1113,11 @@ namespace Crossfire
 			Tell(a, b, o, c.touch.point, pair, cfg);  // before Settle: it reads the strengths as they were
 			RE::Projectile* at = !a.ghost && a.ref ? a.ref.get() : (!b.ghost && b.ref ? b.ref.get() : nullptr);
 			// both destroyed: the first burst carries both designs - the burst limiter would hold the second back
-			const bool burstA = Settle(a, o.killA, sa, o.strengthA, c.touch.point, pair, cfg, size, o.killB ? &b.info : nullptr);
-			const bool burstB = Settle(b, o.killB, sb, o.strengthB, c.touch.point, pair, cfg, size, o.killA ? &a.info : nullptr);
+			const float back = StepBack(a.info, b.info, cfg);
+			const bool  burstA = Settle(a, o.killA, sa, o.strengthA, c.touch.point, pair, cfg, size, o.killB ? &b.info : nullptr, back);
+			const bool  burstB = Settle(b, o.killB, sb, o.strengthB, c.touch.point, pair, cfg, size, o.killA ? &a.info : nullptr, back);
 			if (burstA || burstB) {
-				ShowPair(a.info, b.info, c.touch.point, at, !a.ghost && a.ref, cfg, size);
+				ShowPair(a.info, b.info, c.touch.point, at, !a.ghost && a.ref, a.dir, cfg, size);
 			}
 			Reward(a, b, o.killB, cfg);
 			Reward(b, a, o.killA, cfg);

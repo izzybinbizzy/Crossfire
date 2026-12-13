@@ -240,6 +240,11 @@ namespace Crossfire
 			Check(e, "Only harmless bursts", c.safeExplosionsOnly, "Skip a burst that would do more than show: damage, an enchantment, a push, something it spawns.");
 			Check(e, "Stand-in bursts", c.standInBursts, "A spell with no explosion of its own (Firebolt, Ice Spike, Lightning Bolt) bursts the way its element's spells do.");
 			Check(e, "Clash designs", c.designs, "A clash's own effect, drawn for its kind of spell in the spell's color, on top of its burst.");
+			layout.Beside();
+			ImGuiMCP::BeginDisabled(!c.designs);
+			Check(e, "Pair designs lead", c.pairsLead,
+				"Where two kinds of spell have a design of their own together, both spells' own bursts play smaller and dimmer, so the meeting itself is what you see.");
+			ImGuiMCP::EndDisabled();
 			Percent(e, "Clash light", c.clashLight,
 				"The light a clash casts in the spell's color; 0% turns it off.");
 			Check(e, "Particle lights", c.particleLights,
