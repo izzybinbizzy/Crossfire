@@ -377,6 +377,9 @@ namespace Heat
 			_heldBefore = std::exchange(_heldNow, std::uint8_t{ 0 });
 			float left = std::isfinite(a_seconds) ? std::max(a_seconds, 0.0f) : 0.0f;
 			for (int guard = 0; left > 0.0f && guard < 100000; ++guard) {
+				// a gate already open when the step starts lets Surge go now: the step's cooling must not carry the Heat out of the
+				// sweet spot first (a full step and a short one land alike)
+				StartIfLet(a_t);
 				float step = std::min(left, 0.25f);
 				if (_state != State::kBuilding && _timer > 0.0f) {
 					step = std::min(step, _timer);

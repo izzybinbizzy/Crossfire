@@ -86,22 +86,22 @@ namespace Plugin
 
 		// the Advanced Settings file (made or completed when it lacks a value) and the player's Custom file over it, each problem
 		// logged; and which knobs the Custom file sets
-		AdvancedFiles ReadAdvancedFiles()
+		// a_reload: the game is running (the menu's Read the files again): the shipped file is not rewritten then
+		AdvancedFiles ReadAdvancedFiles(bool a_reload = false)
 		{
 			bool       wrote = false;
 			const auto r = AdvancedSettings::Load(SettingsText::kAdvancedFolder, SettingsText::kAdvancedTitle, SettingsText::kAdvancedKnobs, wrote,
-				SettingsText::kResetNote);
+				SettingsText::kResetNote, a_reload);
 			for (const auto& w : r.warnings) {
 				SKSE::log::warn("advanced settings: {}", w);
 			}
 			AdvancedFiles files;
 			files.values = r.values;
 			files.failed = r.failed;
-			const auto customPath = AdvancedSettings::CustomPath(SettingsText::kAdvancedFolder, SettingsText::kAdvancedTitle);
-			// read as the shared reader reads it (UTF-16 and ANSI too, and a damaged file's values, as it takes them); one it could
+			// the Custom file's text exactly as the shared reader took it (one read: its values and what it sets agree); one it could
 			// not read is already in its warnings
-			if (const auto custom = SettingsFile::Whole(customPath); custom.state == SettingsFile::State::kRead || custom.Damaged()) {
-				files.custom = SettingsText::CustomOver(custom.text, files.values);
+			if (r.customRead) {
+				files.custom = SettingsText::CustomOver(r.customText, files.values);
 			}
 			// the shared reader counts both files' values together: the Custom file's are taken out, so each file's count reads alone
 			const auto fromCustom = static_cast<std::size_t>(std::ranges::count(files.custom, true));
@@ -141,7 +141,17 @@ namespace Plugin
 	bool ApplySetting(std::string_view a_key, int a_value)
 	{
 		std::lock_guard lock(gLock);
-		const bool      taken = SettingsText::Apply(gSettings, a_key, a_value);
+		bool            taken = false;
+		// a preset written by its key is applied whole, as the menu's preset command does: never the number alone over settings
+		// that still hold another preset's values
+		if (IniText::SameText(a_key, "Preset")) {
+			if (a_value >= 0 && a_value < SettingsText::kPresetCount) {
+				SettingsText::ApplyPreset(gSettings, static_cast<std::size_t>(a_value), gFiles.values, gFiles.custom);
+				taken = true;
+			}
+		} else {
+			taken = SettingsText::Apply(gSettings, a_key, a_value);
+		}
 		gGen.fetch_add(1, std::memory_order_release);
 		// woken only once the new settings are published: a pass woken earlier could read the old ones and go back to sleep
 		WakeMeters();
@@ -156,8 +166,10 @@ namespace Plugin
 		WakeMeters();
 	}
 
-	void ApplyVisualPreset(bool a_performance)
+	void ApplyVisualPreset(bool a_performance, bool a_save)
 	{
+		static std::mutex   order;  // one preset pick at a time: its plugin switches and its clash switches go together
+		std::scoped_lock    one(order);
 		std::array<bool, 6> clash{};
 		{
 			std::lock_guard lock(gLock);
@@ -166,7 +178,7 @@ namespace Plugin
 			clash = SettingsText::ClashVisuals(gSettings, a_performance);
 		}
 		WakeMeters();
-		Crossfire::SetVisuals(clash, false);
+		Crossfire::SetVisuals(clash, a_save);
 	}
 
 	void LoadSettings()
@@ -200,7 +212,7 @@ namespace Plugin
 	{
 		// the disk read outside the lock (the main thread takes it every frame); set straight into the one copy under it, so
 		// a change made meanwhile on another thread is not lost
-		const auto      files = ReadAdvancedFiles();
+		const auto      files = ReadAdvancedFiles(true);
 		std::lock_guard lock(gLock);
 		// a file that could not be read whole keeps the values the game runs on now and the snapshot presets build on; the
 		// menu's warning still says so

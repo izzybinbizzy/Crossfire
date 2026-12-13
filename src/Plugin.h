@@ -24,11 +24,13 @@ namespace Plugin
 	[[nodiscard]] const Settings& ConfigNow();
 	void                          SetConfig(const Settings& a_settings);
 	bool                          ApplySetting(std::string_view a_key, int a_value);
-	void                          ApplyPreset(std::size_t a_preset);      // SettingsText::kPresets
-	void                          ApplyVisualPreset(bool a_performance);  // Full or Performance (kVisuals), the clashes' six too; not saved
-	void                          LoadSettings();
-	bool                          ReloadAdvanced();  // the Advanced Settings file and the Custom file read again (a hand edit while the game runs)
-	void                          SaveSettings();
+	void                          ApplyPreset(std::size_t a_preset);  // SettingsText::kPresets
+	// Full or Performance (kVisuals) and the clashes' six, as one operation (a pick on the menu and one on DevBench never interleave);
+	// a_save: the clashes' file saved too (the menu's pick; DevBench's is not)
+	void ApplyVisualPreset(bool a_performance, bool a_save = false);
+	void LoadSettings();
+	bool ReloadAdvanced();  // the Advanced Settings file and the Custom file read again (a hand edit while the game runs)
+	void SaveSettings();
 	// Crossfire.ini was there at the start and could not be read whole: the defaults run and nothing is saved over it
 	[[nodiscard]] bool MenuFileUnread() noexcept;
 	// the Advanced Settings file or its Custom file could not be read at the last read (the start, or the menu's button)

@@ -92,8 +92,10 @@ namespace Crossfire
 		std::vector<Core::Contact>        gContacts;
 		std::vector<StreamRef>            gStreams;  // this frame's lockable streams, for ClashStruggle.cpp
 		Core::Limiter                     gBursts, gXP, gEvents;
+		int                               gGroundSpent{ 0 };  // bursts the ground art placed this frame, off the clashes' budget
 		std::uint32_t                     gFrame = 0;
-		double                            gClock = 0.0;  // the seconds the pass has run; never goes back, stands still while it sleeps
+		bool                              gSkipped{ false };  // game frames went by with no judging (a rest, lights only): no track is continuous after them
+		double                            gClock = 0.0;       // the seconds the pass has run; never goes back, stands still while it sleeps
 
 		// a missile's first frame has not moved yet, so the pass looks on for a moment after the last thing it saw in flight; long
 		// enough too for the limits timed on gClock (a skill reward's, and a burst's when its setting is longer) to run out first
@@ -436,7 +438,14 @@ namespace Crossfire
 		// then still tries its own). a_design false: the burst only, no design.
 		// a_size: the designs' size by the spells' strength (Core::DesignSize); the burst itself keeps its own
 		// a_back: the share of size and light the burst and its designs keep (StepBack: below 1 under a pair design)
-		bool ShowBurst(RE::Projectile* a_p, const RE::BGSProjectile* a_base, const Info& a_info, Vec3 a_at, std::uint64_t a_pair,
+		// allowed: the limiter let this clash burst (the pair's design may try); placed: something of it went into the world
+		struct BurstResult
+		{
+			bool allowed{ false };
+			bool placed{ false };
+		};
+
+		BurstResult ShowBurst(RE::Projectile* a_p, const RE::BGSProjectile* a_base, const Info& a_info, Vec3 a_at, std::uint64_t a_pair,
 			const Core::Config& a_cfg, const Info* a_also = nullptr, bool a_design = true, float a_size = 1.0f, float a_back = 1.0f,
 			bool a_pairArt = false)
 		{
@@ -447,9 +456,9 @@ namespace Crossfire
 			const char* also = designs && a_also && a_also->look != a_info.look ? ClashArt(a_also->look) : nullptr;
 			// a_pairArt: the pair's own design will play (ShowPair), so this clash has something to show with no other art at all
 			if ((!explosion && !model && !art && !also && !a_pairArt) || !gBursts.Allow(a_pair)) {
-				return false;
+				return {};
 			}
-			bool shown = a_pairArt;  // the pair's design plays after this, whatever this places
+			bool shown = false;
 			if (explosion) {
 				shown = BurstHere(explosion, a_at, a_cfg.burstScale * a_back, a_p) || shown;
 			} else if (model) {
@@ -463,7 +472,7 @@ namespace Crossfire
 			// one light a clash: the second family's design is tinted but casts none
 			auto* second = ModelHere(also, a_at, scale, a_p, heading);
 			Arrive(second, LightOf(a_also), ground, scale, !art, a_back);
-			return shown || first || second;
+			return { true, shown || first || second };
 		}
 
 		// a pair's design: the same spell meeting itself may have one for its look (lightning's has no rings)
@@ -494,6 +503,7 @@ namespace Crossfire
 				std::scoped_lock lock(gGroundLock);
 				gGroundNow.swap(gGroundNoted);
 			}
+			gGroundSpent = 0;
 			if (gGroundNow.empty()) {
 				return;
 			}
@@ -514,26 +524,35 @@ namespace Crossfire
 				if (const auto it = gGroundSeen.find(h.projectile); it != gGroundSeen.end() && gClock - it->second < 0.3) {
 					continue;
 				}
-				gGroundSeen[h.projectile] = gClock;
-				--left;
-				const Vec3  at{ h.at.x, h.at.y, h.at.z };
-				const float heading = std::atan2(h.back.x, h.back.y);
-				const float ground = GroundBelow(nullptr, at, scale);
 				const auto* spell = RE::TESForm::LookupByID<RE::MagicItem>(h.spell);
 				if (!spell) {
 					continue;
 				}
-				const auto look = LookOfSpell(spell);
+				const Vec3  at{ h.at.x, h.at.y, h.at.z };
+				const float heading = std::atan2(h.back.x, h.back.y);
+				const float ground = GroundBelow(nullptr, at, scale);
+				const auto  look = LookOfSpell(spell);
+				bool        placed = false;
 				if (spellBurst) {
-					Arrive(ModelHere(ClashArt(look.look), at, scale, nullptr, heading), look.color, ground, scale, true);
+					auto* shown = ModelHere(ClashArt(look.look), at, scale, nullptr, heading);
+					Arrive(shown, look.color, ground, scale, true);
+					placed = shown != nullptr;
 				}
 				if (a_cfg.groundSurfaces) {
 					const auto  surface = Core::SurfaceDesignOf(Core::SurfaceOf(h.material), look.look);
 					const char* art = !surface.any ? nullptr : (surface.steam ? PairArtFor(look.look, "Steam", false) : ClashArt(surface.look));
 					// one light a hit: the surface's answer casts one only when the spell's own burst is off
-					ArriveSurface(ModelHere(art, at, scale, nullptr, heading), surface.color, ground, scale, !spellBurst);
+					auto* shown = ModelHere(art, at, scale, nullptr, heading);
+					ArriveSurface(shown, surface.color, ground, scale, !spellBurst);
+					placed = placed || shown != nullptr;
+				}
+				// only a hit that placed something spends the budget and starts its projectile's throttle
+				if (placed) {
+					gGroundSeen[h.projectile] = gClock;
+					--left;
 				}
 			}
+			gGroundSpent = a_cfg.maxExplosionsPerFrame - left;
 			gGroundNow.clear();
 		}
 
@@ -571,16 +590,19 @@ namespace Crossfire
 
 		// true when it burst where it went
 		// a_also: the other projectile's look, when it dies in the same clash (one burst shows both designs)
-		bool Settle(Entry& a_e, bool a_kill, float a_before, float a_after, Vec3 a_at, std::uint64_t a_pair, const Core::Config& a_cfg, float a_size,
+		BurstResult Settle(Entry& a_e, bool a_kill, float a_before, float a_after, Vec3 a_at, std::uint64_t a_pair, const Core::Config& a_cfg, float a_size,
 			const Info* a_also = nullptr, float a_back = 1.0f, bool a_pairArt = false, bool a_quiet = false)
 		{
 			auto* p = a_e.ref.get();
 			if (a_e.ghost || !p) {
-				return false;  // a bolt's line kept after its projectile went: immune, nothing to change
+				return {};  // a bolt's line kept after its projectile went: immune, nothing to change
 			}
 			if (a_kill) {
-				// a_quiet: the other projectile's burst already carried both designs - this one goes without a second showing
-				const bool burst = !a_quiet && a_cfg.explosions && ShowBurst(p, a_e.base, a_e.info, a_at, a_pair, a_cfg, a_also, true, a_size, a_back, a_pairArt);
+				// a_quiet: the other projectile's burst already carried both designs and took this pair's burst for the cooldown
+				// (Limiter::Allow is keyed by the pair) - one burst a clash, so this one shows nothing of its own
+				const auto burst = !a_quiet && a_cfg.explosions ?
+				                       ShowBurst(p, a_e.base, a_e.info, a_at, a_pair, a_cfg, a_also, true, a_size, a_back, a_pairArt) :
+				                       BurstResult{};
 				KillEntry(a_e, gStats.destroyed);
 				return burst;
 			}
@@ -601,7 +623,7 @@ namespace Crossfire
 					}
 				}
 			}
-			return false;
+			return {};
 		}
 
 		void Reward(const Entry& a_mine, const Entry& a_theirs, bool a_theirsKilled, const Core::Config& a_cfg)
@@ -737,6 +759,7 @@ namespace Crossfire
 					}
 					gQuietFor = 0.0f;
 					gLightsOnly = false;
+					gSkipped = true;
 					Plugin::gArmed.fetch_and(~std::uint32_t{ Plugin::kClashesRunning }, std::memory_order_relaxed);
 				}
 			}
@@ -747,6 +770,7 @@ namespace Crossfire
 		// before the switch: the hand effects are tinted with the clashes off too, and an arrival never keeps the pass awake for good
 		ArtArrived(cfg);
 		if (gLightsOnly) {
+			gSkipped = true;
 			return;
 		}
 		if (!cfg.enabled) {
@@ -766,6 +790,9 @@ namespace Crossfire
 			return;          // time stood still this frame: nothing moved, so nothing is judged
 		}
 		a_delta = std::min(a_delta, 0.25f);
+		if (std::exchange(gSkipped, false)) {
+			++gFrame;  // the frames skipped: the first judging after them backtracks every projectile
+		}
 		++gFrame;
 		gClock += static_cast<double>(a_delta);
 
@@ -1009,6 +1036,7 @@ namespace Crossfire
 		}
 
 		gBursts.BeginFrame(gClock, cfg.maxExplosionsPerFrame, cfg.explosionCooldown);
+		gBursts.Spend(std::exchange(gGroundSpent, 0));  // one budget a frame: the ground art placed earlier this frame
 		gXP.BeginFrame(gClock, 1, 0.5f);
 		gEvents.BeginFrame(gClock, 8, 0.25f);
 
@@ -1109,7 +1137,8 @@ namespace Crossfire
 					const Entry& shown = live ? *live : a;
 					const Entry& other = &shown == &a ? b : a;
 					if (ShowBurst(live ? live->ref.get() : nullptr, shown.base, shown.info, c.touch.point, pair, cfg, &other.info, true, size,
-							StepBack(a.info, b.info, cfg), PairArtOf(a.info, b.info, cfg) != nullptr)) {
+							StepBack(a.info, b.info, cfg), PairArtOf(a.info, b.info, cfg) != nullptr)
+							.allowed) {
 						ShowPair(a.info, b.info, c.touch.point, live ? live->ref.get() : nullptr, live == &a, a.dir, cfg, size);
 					}
 				}
@@ -1144,10 +1173,10 @@ namespace Crossfire
 			// both destroyed: the first burst carries both designs - the burst limiter would hold the second back
 			const float back = StepBack(a.info, b.info, cfg);
 			const bool  pairArt = PairArtOf(a.info, b.info, cfg) != nullptr;
-			const bool  burstA = Settle(a, o.killA, sa, o.strengthA, c.touch.point, pair, cfg, size, o.killB ? &b.info : nullptr, back, pairArt);
-			const bool  burstB = Settle(b, o.killB, sb, o.strengthB, c.touch.point, pair, cfg, size, o.killA ? &a.info : nullptr, back, pairArt,
-				o.killA && o.killB && burstA);
-			if (burstA || burstB) {
+			const auto  burstA = Settle(a, o.killA, sa, o.strengthA, c.touch.point, pair, cfg, size, o.killB ? &b.info : nullptr, back, pairArt);
+			const auto  burstB = Settle(b, o.killB, sb, o.strengthB, c.touch.point, pair, cfg, size, o.killA ? &a.info : nullptr, back, pairArt,
+				o.killA && o.killB && burstA.placed);
+			if (burstA.allowed || burstB.allowed) {
 				ShowPair(a.info, b.info, c.touch.point, at, !a.ghost && a.ref, a.dir, cfg, size);
 			}
 			Reward(a, b, o.killB, cfg);
@@ -1194,7 +1223,7 @@ namespace Crossfire
 		}
 		// a struggle's design sized by its stream's strength, as a bolt clash's is (DesignsBySize)
 		const float size = a_config.designsBySize && e.track ? Core::DesignSize(e.track->strength) : 1.0f;
-		return ShowBurst(p, e.base, e.info, a_at, a_pair, a_config, a_also, a_design, size);
+		return ShowBurst(p, e.base, e.info, a_at, a_pair, a_config, a_also, a_design, size).placed;
 	}
 
 	void TintArt(RE::BSTempEffectParticle* a_shown, Core::Rgb a_color)

@@ -139,16 +139,19 @@ namespace Marks
 			const float dt = std::isfinite(a_dt) ? std::clamp(a_dt, 0.0f, 0.25f) : 0.0f;
 			const float tick = a_r.tick > 0.05f ? a_r.tick : 0.05f;
 			for (auto it = _marks.begin(); it != _marks.end();) {
+				// a hurt due inside this step, before the mark's end, still ticks (a refreshed mark keeps its tick timer); one due
+				// exactly at the end does not
+				const bool due = it->tickIn <= dt && it->age + it->tickIn < a_r.life;
 				it->age += dt;
+				it->tickIn -= dt;
+				if (due) {
+					a_ticked.push_back(it->id);
+					it->tickIn = std::max(it->tickIn + tick, 0.0f);
+				}
 				if (it->age >= a_r.life) {
 					a_ended.push_back(it->id);
 					it = _marks.erase(it);
 					continue;
-				}
-				it->tickIn -= dt;
-				if (it->tickIn <= 0.0f) {
-					a_ticked.push_back(it->id);
-					it->tickIn = std::max(it->tickIn + tick, 0.0f);
 				}
 				++it;
 			}

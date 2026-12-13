@@ -820,7 +820,8 @@ namespace Crossfire
 					sight.valid = valid;
 					// Surge Breakpoint: only a lock that may go on, its streams placed where they are now, so the burst lands at this front
 					if (valid && released && meHandle && (s.a == meHandle || s.b == meHandle)) {
-						if (const float shove = Core::Breakpoint(s, s.a == meHandle, mine.timer, sc); shove > 0.0f) {
+						// the Surge left after this frame, plus the step this frame's Advance takes off the raised push: both end together
+						if (const float shove = Core::Breakpoint(s, s.a == meHandle, mine.timer + Core::StepOf(a_delta), sc); shove > 0.0f) {
 							Plugin::PlayCue(Plugin::Cue::kShove);
 							if (const auto f = Core::FrontOf(s); f.valid) {
 								BurstFor(s.a, s.b, f.point, key, a_cfg);

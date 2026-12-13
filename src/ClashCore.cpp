@@ -1476,9 +1476,11 @@ namespace Crossfire::Core
 		a_struggle.placed = true;
 	}
 
+	float StepOf(float a_dt) noexcept { return std::isfinite(a_dt) && a_dt > 0.0f ? std::min(a_dt, kMaxStep) : 0.0f; }
+
 	StruggleStep Advance(Struggle& a_s, const Caster& a, const Caster& b, const Sight& a_sight, float a_dt, const StruggleConfig& a_config) noexcept
 	{
-		const float dt = std::isfinite(a_dt) && a_dt > 0.0f ? std::min(a_dt, kMaxStep) : 0.0f;
+		const float dt = StepOf(a_dt);
 		// only Begin and Advance write a struggle, but nothing that is not a number may stick
 		a_s.balance = WithinOne(a_s.balance);
 		for (float* f : { &a_s.age, &a_s.quietA, &a_s.quietB, &a_s.timer, &a_s.rallyA, &a_s.rallyB, &a_s.overA, &a_s.overB }) {
@@ -1954,6 +1956,7 @@ namespace Crossfire::Core
 			CF_BOOL("Effects", "GroundSurfaces", groundSurfaces, "that burst answers the surface: stone throws grit, snow ice, water steams, wood splinters"),
 			CF_BOOL("Effects", "GroundSurge", groundSurge, "in Surge the ground burst is bigger"),
 			CF_FLOAT("Effects", "ClashLight", clashLight, 0.0f, 300.0f, "percent: the light a clash's design casts on the ground and on its smoke and pieces (0 = none)"),
+			CF_FLOAT("Effects", "ClashLightPreferred", clashLightPreferred, 0.0f, 300.0f, "percent the Visual preset gives the clash light back when it turns it on again (kept from the last time it was on)"),
 			CF_BOOL("Effects", "ParticleLights", particleLights, "the designs' bursts and flying pieces light their surroundings with ENB's or Community Shaders' particle lights"),
 			CF_INT("Effects", "MaxExplosionsPerFrame", maxExplosionsPerFrame, 0.0f, 32.0f, "at most this many bursts in one frame"),
 			CF_FLOAT("Effects", "ExplosionCooldown", explosionCooldown, 0.0f, 5.0f, "seconds between bursts for the same two shooters (sprays clash many times a second)"),

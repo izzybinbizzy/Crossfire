@@ -403,8 +403,10 @@ namespace Crossfire::Core
 	class Limiter
 	{
 	public:
-		void                      BeginFrame(double a_now, int a_perFrame, float a_cooldown) noexcept;
-		[[nodiscard]] bool        Allow(std::uint64_t a_key);
+		void               BeginFrame(double a_now, int a_perFrame, float a_cooldown) noexcept;
+		[[nodiscard]] bool Allow(std::uint64_t a_key);
+		// a_count bursts placed this frame by another path (the ground art) come off the frame's budget
+		void                      Spend(int a_count) noexcept { _left = (std::max)(_left - (std::max)(a_count, 0), 0); }
 		[[nodiscard]] std::size_t Remembered() const noexcept { return _last.size(); }
 
 	private:
@@ -590,6 +592,8 @@ namespace Crossfire::Core
 	// kCooldown with no BreakTime); any other ending goes to kCooldown. `a_dt` is capped at a quarter of a second.
 	[[nodiscard]] StruggleStep Advance(Struggle& a_struggle, const Caster& a, const Caster& b, const Sight& a_sight, float a_dt,
 		const StruggleConfig& a_config) noexcept;
+	// the seconds one Advance takes of a_dt (none for a bad or negative one, at most a quarter of a second)
+	[[nodiscard]] float StepOf(float a_dt) noexcept;
 	// the magicka a side pays over `a_dt` for being pushed back `a_towardMe` (0..1) of the way, on top of its spell's
 	[[nodiscard]] float MagickaDrain(float a_towardMe, float a_cost, float a_dt, const StruggleConfig& a_config) noexcept;
 
@@ -763,17 +767,18 @@ namespace Crossfire::Core
 		Tuning tuning;
 		// [Effects]
 		bool  explosions{ true };
-		bool  safeExplosionsOnly{ true };  // skip an explosion that would do anything but show (damage, enchantment, push, spawns)
-		bool  standInBursts{ true };       // a spell with no burst of its own (Firebolt) bursts as its element's spells do
-		float burstScale{ 1.5f };          // how big a clash's burst is
-		bool  designs{ true };             // a clash's own designed effect, on top of its burst
-		bool  designsBySize{ true };       // ... sized by the stronger spell's strength (DesignSize)
-		bool  pairsLead{ false };          // under a pair design the two spells' own bursts step back, smaller and dimmer
-		bool  groundBursts{ true };        // the player's spell striking the ground or a wall bursts there, at any Heat (his 1106)
-		bool  groundSurfaces{ true };      // ... and the surface answers (stone, snow, water, wood)
-		bool  groundSurge{ true };         // ... bigger in Surge
-		float clashLight{ 100.0f };        // percent: the real light a clash's design casts (0 = none)
-		bool  particleLights{ true };      // the designs' light carriers, which ENB and Community Shaders turn into particle lights
+		bool  safeExplosionsOnly{ true };     // skip an explosion that would do anything but show (damage, enchantment, push, spawns)
+		bool  standInBursts{ true };          // a spell with no burst of its own (Firebolt) bursts as its element's spells do
+		float burstScale{ 1.5f };             // how big a clash's burst is
+		bool  designs{ true };                // a clash's own designed effect, on top of its burst
+		bool  designsBySize{ true };          // ... sized by the stronger spell's strength (DesignSize)
+		bool  pairsLead{ false };             // under a pair design the two spells' own bursts step back, smaller and dimmer
+		bool  groundBursts{ true };           // the player's spell striking the ground or a wall bursts there, at any Heat (his 1106)
+		bool  groundSurfaces{ true };         // ... and the surface answers (stone, snow, water, wood)
+		bool  groundSurge{ true };            // ... bigger in Surge
+		float clashLight{ 100.0f };           // percent: the real light a clash's design casts (0 = none)
+		float clashLightPreferred{ 100.0f };  // percent the Visual preset gives the light back when it turns it on again
+		bool  particleLights{ true };         // the designs' light carriers, which ENB and Community Shaders turn into particle lights
 		int   maxExplosionsPerFrame{ 4 };
 		float explosionCooldown{ 0.12f };
 		int   maxContactsPerFrame{ 32 };

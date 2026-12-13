@@ -139,12 +139,12 @@ namespace Crossfire
 	namespace
 	{
 		// one light hung on a node: a_reach units, a_peak at its brightest, the node's own scale a_nodeScale undone. An afterglow on a
-		// node that already has one starts that one again instead: one per hand and per target
-		void Hang(RE::NiNode* a_root, Core::Rgb a_color, float a_reach, float a_peak, float a_nodeScale, float a_life, bool a_glow)
+		// node that already has one starts that one again instead: one per hand and per target. True when a light was hung or renewed
+		bool Hang(RE::NiNode* a_root, Core::Rgb a_color, float a_reach, float a_peak, float a_nodeScale, float a_life, bool a_glow)
 		{
 			auto* scene = Scene();
 			if (!a_root || !scene || !(a_peak > 0.0f) || !(a_life > 0.0f)) {
-				return;
+				return false;
 			}
 			// the clash pass fades it (UpdateLights), and sleeps on otherwise
 			Wake();
@@ -167,19 +167,19 @@ namespace Crossfire
 						was.ambient = { color.red * 0.1f, color.green * 0.1f, color.blue * 0.1f };
 					}
 					Dimmer::Play(same->dimmer.get(), LightCurve::GlowKeys(same->peak, a_life));
-					return;
+					return true;
 				}
 				if (std::ranges::count_if(gLit, [](const Lit& a_lit) { return a_lit.glow; }) >= static_cast<std::ptrdiff_t>(kMostGlows)) {
-					return;
+					return false;
 				}
 			}
 			if (gLit.size() >= kMostLights) {
-				return;
+				return false;
 			}
 			gLit.reserve(kMostLights);  // before the light goes into the scene: the push_back below then cannot fail and leave it unowned
 			auto* light = LightWords::Clone();
 			if (!light) {
-				return;
+				return false;
 			}
 			light->name = LightWords::kClash;
 			auto& data = light->GetLightRuntimeData();
@@ -201,7 +201,7 @@ namespace Crossfire
 			auto* bs = LightWords::Register(light, !a_glow);
 			if (!bs) {
 				a_root->DetachChild(light);
-				return;
+				return false;
 			}
 			if (a_glow) {
 				light->GetLightRuntimeData().fade = a_peak;
@@ -211,6 +211,7 @@ namespace Crossfire
 				a_peak, 0.0f,
 				a_root->parent != nullptr, a_life, a_glow, a_glow ? TopOf(a_root) : nullptr });
 			gLitCount = gLit.size();
+			return true;
 		}
 	}
 
@@ -220,10 +221,10 @@ namespace Crossfire
 		Hang(a_root ? a_root->AsNode() : nullptr, a_color, kReach * scale, kFade * a_percent / 100.0f, scale, kLife, false);
 	}
 
-	void LightAfterglow(RE::NiNode* a_node, Core::Rgb a_color, float a_reach, float a_fade, float a_seconds)
+	bool LightAfterglow(RE::NiNode* a_node, Core::Rgb a_color, float a_reach, float a_fade, float a_seconds)
 	{
 		const float nodeScale = a_node && std::isfinite(a_node->world.scale) && a_node->world.scale > 0.0f ? a_node->world.scale : 1.0f;
-		Hang(a_node, a_color, a_reach, a_fade, nodeScale, std::clamp(a_seconds, 0.1f, 10.0f), true);
+		return Hang(a_node, a_color, a_reach, a_fade, nodeScale, std::clamp(a_seconds, 0.1f, 10.0f), true);
 	}
 
 	void UpdateLights(float a_delta)
@@ -247,12 +248,10 @@ namespace Crossfire
 			if (a_lit.dimmer) {
 				return false;
 			}
-			auto&       data = a_lit.light->GetLightRuntimeData();
-			const float fade = a_lit.peak * (a_lit.glow ? LightCurve::Glow(a_lit.age, a_lit.life) : LightCurve::Flash(a_lit.age));
-			data.fade = fade;
-			if (LightWords::LightLimitFix()) {
-				LightWords::Write(a_lit.light.get(), fade, data.radius.x);  // its cutoff follows its fade, as the hand glow's does
-			}
+			// the fade alone, as the dimmer writes it: the cutoff word stays the one written at the peak (Hang), so on inverse-square
+			// lighting the reach shrinks with the fade on both routes
+			auto& data = a_lit.light->GetLightRuntimeData();
+			data.fade = a_lit.peak * (a_lit.glow ? LightCurve::Glow(a_lit.age, a_lit.life) : LightCurve::Flash(a_lit.age));
 			return false;
 		});
 		gLitCount = gLit.size();

@@ -31,7 +31,9 @@ namespace Crossfire
 	// ground bursts, the surfaces' answers and the bigger Surge ground burst
 	[[nodiscard]] std::array<bool, 6> VisualsNow();                                              // any thread
 	void                              SetVisuals(const std::array<bool, 6>& a_on, bool a_save);  // any thread
-	void                              ReloadSoon();                                              // any thread
+	// any thread: the last save of Crossfire Clashes.ini failed, and none has worked since
+	[[nodiscard]] bool ClashSaveFailed() noexcept;
+	void               ReloadSoon();  // any thread
 	// any thread: the clashes are switched on (set where the main thread takes the settings) - the Load3D hook wakes the pass only then
 	[[nodiscard]] bool                     ClashesOn() noexcept;
 	[[nodiscard]] bool                     GroundOn() noexcept;                                                                      // any thread: a ground burst may play (the impact hooks' armed read)
@@ -135,7 +137,8 @@ namespace Crossfire
 	// ------------------------------------------------------------------ ClashLights.cpp: the light a design casts (main thread)
 	void LightDesign(RE::NiAVObject* a_root, Core::Rgb a_color, float a_scale, float a_percent);  // hung on the design's mesh
 	// a light that starts at a_fade and fades out over a_seconds on a node that stays (a hand, a hit target) - Surge.cpp's lingering
-	void LightAfterglow(RE::NiNode* a_node, Core::Rgb a_color, float a_reach, float a_fade, float a_seconds);
+	// true when a light was hung or an afterglow on that node renewed (the light budget may refuse one)
+	bool LightAfterglow(RE::NiNode* a_node, Core::Rgb a_color, float a_reach, float a_fade, float a_seconds);
 	// the top of the tree a node hangs in: it changes when its actor or cell leaves the world (a parent alone stays)
 	[[nodiscard]] inline const RE::NiAVObject* TopOf(const RE::NiAVObject* a_node) noexcept
 	{

@@ -31,11 +31,11 @@ namespace Plugin
 		// and cell as form ids, looked up again on the main thread (a spell made in play, or a game load, may have freed them)
 		struct NotedImpact
 		{
-			RE::NiPoint3  at;
-			RE::FormID    spell{ 0 };
-			std::uint64_t place{ 0 };
-			RE::FormID    cell{ 0 };
-			float         size{ 1.0f };  // as big as the player's impacts were when it landed (gMarkSize)
+			RE::NiPoint3        at;
+			RE::FormID          spell{ 0 };
+			RE::FormID          cell{ 0 };
+			float               size{ 1.0f };  // as big as the player's impacts were when it landed (gMarkSize)
+			RE::ObjectRefHandle hit;           // whom it struck, a handle only: resolved on the main thread (Capture)
 		};
 		std::mutex                 gNotedLock;
 		std::vector<NotedImpact>   gNoted;                 // gNotedLock
@@ -70,18 +70,20 @@ namespace Plugin
 
 		// where a reference is, as one number: its interior cell, or the worldspace of its exterior (walking from one exterior
 		// cell into the next keeps a mark; a load door or fast travel does not). 0: not placed anywhere yet
-		std::uint64_t PlaceOf(const RE::TESObjectREFR* a_ref)
+		// where a cell is: an interior cell by itself, an exterior one by its worldspace (main thread)
+		std::uint64_t PlaceOfCell(const RE::TESObjectCELL* a_cell)
 		{
-			const auto* cell = a_ref ? a_ref->GetParentCell() : nullptr;
-			if (!cell) {
+			if (!a_cell) {
 				return 0;
 			}
-			if (cell->IsInteriorCell()) {
-				return (1ull << 32) | cell->GetFormID();
+			if (a_cell->IsInteriorCell()) {
+				return (1ull << 32) | a_cell->GetFormID();
 			}
-			const auto* world = a_ref->GetWorldspace();
-			return world ? (2ull << 32) | world->GetFormID() : (1ull << 32) | cell->GetFormID();
+			const auto* world = a_cell->GetRuntimeData().worldSpace;
+			return world ? (2ull << 32) | world->GetFormID() : (1ull << 32) | a_cell->GetFormID();
 		}
+
+		std::uint64_t PlaceOf(const RE::TESObjectREFR* a_ref) { return PlaceOfCell(a_ref ? a_ref->GetParentCell() : nullptr); }
 
 		void EndLook(std::uint32_t a_id)
 		{
@@ -155,9 +157,17 @@ namespace Plugin
 				}
 				// the size it landed at; a_size only for an impact noted before any size was published
 				const float size = std::isfinite(n.size) && n.size > 0.0f ? n.size : a_size;
-				const auto  added = gPool.Add(PointOf(n.at), element, a_r, n.place, size);
+				// a spell that struck someone hit them at chest height: the mark goes on the ground at their feet, where it burns and
+				// where its reach finds them (resolved here, on the main thread)
+				RE::NiPoint3 at = n.at;
+				if (const auto hit = n.hit.get(); hit && hit->As<RE::Actor>()) {
+					at.z = hit->GetPositionZ();
+				}
+				const auto added = gPool.Add(PointOf(at), element, a_r, n.cell ? PlaceOfCell(cell) : 0, size);
 				if (added.id) {
-					Show(added, n.at, element, a_r.life, cell ? cell : a_player->GetParentCell(), size);
+					// the size the pool kept (held to 1 - 2): the model covers exactly the ground the mark hurts
+					const auto* kept = gPool.Find(added.id);
+					Show(added, at, element, a_r.life, cell ? cell : a_player->GetParentCell(), kept ? kept->size : size);
 				}
 			}
 		}
@@ -197,6 +207,11 @@ namespace Plugin
 			static std::vector<RE::NiPointer<RE::Actor>> actors;
 			static std::vector<std::int8_t>              hurtable;  // -1 not asked yet
 			actors.clear();
+			// every way out, a throw included, lets the actors go (the vector keeps its room for the next tick)
+			struct LetGo
+			{
+				~LetGo() { actors.clear(); }
+			} letGo;
 			// every actor loaded near her: the high group the game updates fully, and the middle-high one beside it
 			for (const auto* group : { &lists->highActorHandles, &lists->middleHighActorHandles }) {
 				for (const auto& h : *group) {
@@ -229,7 +244,10 @@ namespace Plugin
 					if (hurtable[i] == 0) {
 						continue;
 					}
-					auto*       av = a->AsActorValueOwner();
+					auto* av = a->AsActorValueOwner();
+					if (!av) {
+						continue;
+					}
 					const float hurt = Marks::Hurt(a_s.markHurtPerSecond, a_r.tick, a_surge, av->GetActorValue(resistAv));
 					if (hurt > 0.0f) {
 						// the player as the attacker: the kill and the hit are hers; the tuned numbers kept (no difficulty scaling)
@@ -238,7 +256,6 @@ namespace Plugin
 					}
 				}
 			}
-			actors.clear();  // keeps its room, lets the actors go
 		}
 	}
 
@@ -252,14 +269,11 @@ namespace Plugin
 		if (!rd.spell || rd.shooter.native_handle() != gPlayerNative.load(std::memory_order_relaxed)) {
 			return;
 		}
-		const auto* cell = a_projectile->GetParentCell();
-		NotedImpact n{ a_impact->desiredTargetLoc, rd.spell->GetFormID(), PlaceOf(a_projectile), cell ? cell->GetFormID() : 0,
-			gMarkSize.load(std::memory_order_relaxed) };
-		// a spell that struck someone hit them at chest height: the mark goes on the ground at their feet, where it burns and where
-		// its reach finds them
-		if (const auto hit = a_impact->collidee.get(); hit && hit->As<RE::Actor>()) {
-			n.at.z = hit->GetPositionZ();
-		}
+		// values only, off the main thread too: what this AddImpact handed over and the projectile's own fields (its parent cell's
+		// id); the struck reference is resolved, and the place worked out, by the main thread (Capture)
+		const auto*      cell = a_projectile->GetParentCell();
+		NotedImpact      n{ a_impact->desiredTargetLoc, rd.spell->GetFormID(), cell ? cell->GetFormID() : 0, gMarkSize.load(std::memory_order_relaxed),
+			a_impact->collidee };
 		std::scoped_lock lock(gNotedLock);
 		// a spray still on the same ground is handed back the impact it already holds: that is no new impact. A new projectile
 		// whose impact reuses a freed one's address is new
@@ -290,6 +304,16 @@ namespace Plugin
 		return next;
 	}
 
+	namespace
+	{
+		// the size the player's impacts are made at now, focus pull included (Surge.cpp publishes the same for its hit effects)
+		[[nodiscard]] float ImpactNow(const Settings& a_s)
+		{
+			const auto surge = SurgeNow();
+			return Surge::ImpactSize(surge.power * surge.pull, a_s.impactGrowth);
+		}
+	}
+
 	void UpdateMarks(const MeterView& a_v, const Settings& a_s, float a_dt)
 	{
 		auto* player = RE::PlayerCharacter::GetSingleton();
@@ -311,14 +335,14 @@ namespace Plugin
 			}
 			gOpen = true;
 			// as big as the player's spells and their impacts are now (UpdateSurge ran earlier this frame: Meters.cpp's order)
-			const float size = a_s.spellGrowth && a_s.impactsGrow ? Surge::ImpactSize(SurgeNow().power, a_s.impactGrowth) : 1.0f;
+			const float size = a_s.spellGrowth && a_s.impactsGrow ? ImpactNow(a_s) : 1.0f;
 			Capture(player, r, size);
 			gMarkSize = size;  // the impacts landing before the next pass take this frame's size
 		} else {
 			// below Overheating nothing new is captured, and the hook hears nothing - but what it accepted while open still leaves its mark
 			if (gOpen.load(std::memory_order_relaxed)) {
 				gOpen = false;
-				const float size = a_s.spellGrowth && a_s.impactsGrow ? Surge::ImpactSize(SurgeNow().power, a_s.impactGrowth) : 1.0f;
+				const float size = a_s.spellGrowth && a_s.impactsGrow ? ImpactNow(a_s) : 1.0f;
 				Capture(player, r, size);
 				ForgetImpacts();
 			}

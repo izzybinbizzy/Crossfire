@@ -167,7 +167,17 @@ namespace Crossfire
 		[[nodiscard]] std::string RuleSections(const std::string& a_text)
 		{
 			using IniText::SameText;
-			std::istringstream in(a_text);
+			// a line may end in CR alone (an old Mac editor): it ends a line here as it does for the loader
+			std::string text;
+			text.reserve(a_text.size());
+			for (std::size_t i = 0; i < a_text.size(); ++i) {
+				if (a_text[i] != '\r') {
+					text += a_text[i];
+				} else if (i + 1 >= a_text.size() || a_text[i + 1] != '\n') {
+					text += '\n';
+				}
+			}
+			std::istringstream in(text);
 			std::string        out;
 			std::string        line;
 			bool               keep = false;
@@ -193,6 +203,8 @@ namespace Crossfire
 			return out;
 		}
 
+		std::atomic<bool> gSaveFailed{ false };  // the last save failed and none has worked since (ClashSaveFailed)
+
 		// true when the file was written
 		bool Save(const Core::Config& a_config)
 		{
@@ -209,20 +221,27 @@ namespace Crossfire
 			const std::filesystem::path path(kSettings);
 			// read again now: the player may have edited its rule sections since the load
 			const auto file = SettingsFile::Whole(path);
-			if (file.Unreadable()) {
-				SKSE::log::warn("clash settings not saved: {} is there but {}", kSettings, file.why);
-				return false;
-			}
-			const std::string rules = RuleSections(file.text);
-			if (!Plugin::WriteWhole(path, Core::WriteSettings(a_config) + (rules.empty() ? std::string() : '\n' + rules), std::ios::binary)) {
-				// the clash pages show the notes: a failed save is said there once, beside the log line WriteWhole wrote
+			// the clash pages show the notes: a failed save is said there once, beside its log line
+			const auto noteFailed = [] {
 				constexpr std::string_view kNote = "Crossfire Clashes.ini could not be saved; Crossfire.log says why";
 				std::scoped_lock           notes(gMenuLock);
 				if (std::ranges::find(gNotes, kNote) == gNotes.end()) {
 					gNotes.emplace_back(kNote);
 				}
+			};
+			if (file.Unreadable()) {
+				SKSE::log::warn("clash settings not saved: {} is there but {}", kSettings, file.why);
+				noteFailed();
+				gSaveFailed = true;
 				return false;
 			}
+			const std::string rules = RuleSections(file.text);
+			if (!Plugin::WriteWhole(path, Core::WriteSettings(a_config) + (rules.empty() ? std::string() : '\n' + rules), std::ios::binary)) {
+				noteFailed();
+				gSaveFailed = true;
+				return false;
+			}
+			gSaveFailed = false;
 			return true;
 		}
 
@@ -368,12 +387,12 @@ namespace Crossfire
 		std::uint64_t gen = 0;
 		auto          now = [&] {
 			std::scoped_lock lock(gMenuLock);
-			static float     before = 100.0f;  // the player's own percent comes back when the preset turns the light on again
+			// the player's own percent comes back when the preset turns the light on again, after a restart too (saved)
 			if (gMenu.clashLight > 0.0f) {
-				before = gMenu.clashLight;
+				gMenu.clashLightPreferred = gMenu.clashLight;
 			}
 			gMenu.designs = a_on[0];
-			gMenu.clashLight = a_on[1] ? before : 0.0f;
+			gMenu.clashLight = a_on[1] ? (gMenu.clashLightPreferred > 0.0f ? gMenu.clashLightPreferred : 100.0f) : 0.0f;
 			gMenu.particleLights = a_on[2];
 			gMenu.groundBursts = a_on[3];
 			gMenu.groundSurfaces = a_on[4];
@@ -383,6 +402,8 @@ namespace Crossfire
 		}();
 		Hand(std::move(now), a_save, gen);
 	}
+
+	bool ClashSaveFailed() noexcept { return gSaveFailed.load(std::memory_order_relaxed); }
 
 	std::vector<std::string> LoadNotes()
 	{

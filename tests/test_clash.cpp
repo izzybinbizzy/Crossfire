@@ -1027,8 +1027,8 @@ namespace
 			keys.insert(key);
 			++written;
 		}
-		// 38 before the struggles (2 head on, 3 the designs' light, 1 their size, 1 pair designs lead, 3 the ground clash), 50 of them, 9 of auto lock
-		CHECK(written == 97);
+		// 39 before the struggles (2 head on, 4 the designs' light, 1 their size, 1 pair designs lead, 3 the ground clash), 50 of them, 9 of auto lock
+		CHECK(written == 98);
 		CHECK(keys.size() == written);
 		const Range push = RangeOf("PushTime"), scale = RangeOf("barscale"), source = RangeOf("SkillSource");
 		CHECK(push.lo == 1.0f && push.hi == 30.0f);

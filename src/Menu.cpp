@@ -36,6 +36,10 @@ namespace Plugin
 		constexpr ImGuiMCP::ImVec4 kGold{ 1.0f, 0.86f, 0.55f, 1.0f };
 		constexpr ImGuiMCP::ImVec4 kEmber{ 0.98f, 0.62f, 0.32f, 0.9f };
 		using Translation::T;
+
+		// a widget's label in the reader's language with a fixed ImGui ID: the label may change the frame its translation arrives,
+		// the widget under its KeyId scope keeps its identity (a slider being dragged, an open list)
+		[[nodiscard]] std::string Fixed(const char* a_english) { return std::string(T(a_english)) + "###k"; }
 		// a control's ImGui id from its English key: two lines a language translates alike stay two controls
 		struct KeyId
 		{
@@ -101,8 +105,9 @@ namespace Plugin
 			Dummy(ImVec2{ 0.0f, 3.0f });
 			Text(" ");
 			SameLine(0.0f, 0.0f);
+			const std::string icon = FontAwesome::UnicodeToUtf8(a_icon);  // before the font is pushed: nothing that throws in between
 			FontAwesome::PushSolid();
-			TextColored(kGold, "%s", FontAwesome::UnicodeToUtf8(a_icon).c_str());
+			TextColored(kGold, "%s", icon.c_str());
 			FontAwesome::Pop();
 			SameLine();
 			TextColored(kGold, "%s", T(a_text, Translation::Shown::kText));
@@ -114,7 +119,7 @@ namespace Plugin
 		void Toggle(const char* a_label, bool& a_value, const char* a_tip, bool& a_save)
 		{
 			const KeyId id(a_label);
-			a_save |= ImGuiMCP::Checkbox(T(a_label), &a_value);
+			a_save |= ImGuiMCP::Checkbox(Fixed(a_label).c_str(), &a_value);
 			Tip(a_tip);
 		}
 
@@ -123,7 +128,7 @@ namespace Plugin
 		{
 			int         pct = std::clamp(SettingsText::ToPct(a_share), 0, a_most);
 			const KeyId id(a_label);
-			if (ImGuiMCP::SliderInt(T(a_label), &pct, 0, a_most, "%d%%")) {
+			if (ImGuiMCP::SliderInt(Fixed(a_label).c_str(), &pct, 0, a_most, "%d%%")) {
 				a_share = SettingsText::Pct(pct, 0, a_most);
 			}
 			a_save |= ImGuiMCP::IsItemDeactivatedAfterEdit();
@@ -139,7 +144,7 @@ namespace Plugin
 				shown[i] = T(a_items[i]);
 			}
 			const KeyId id(a_label);
-			return ImGuiMCP::Combo(T(a_label), a_value, shown.data(), n);
+			return ImGuiMCP::Combo(Fixed(a_label).c_str(), a_value, shown.data(), n);
 		}
 
 		template <class E>
@@ -153,6 +158,38 @@ namespace Plugin
 			Tip(a_tip);
 		}
 
+		// the menu's open scopes, counted: a throw caught by a page's guard leaves none open for the next frame (Unwind)
+		int  gDisabledOpen{ 0 }, gWidthOpen{ 0 };
+		void Off(bool a_off)
+		{
+			ImGuiMCP::BeginDisabled(a_off);
+			++gDisabledOpen;
+		}
+		void On()
+		{
+			ImGuiMCP::EndDisabled();
+			--gDisabledOpen;
+		}
+		void Width(float a_width)
+		{
+			ImGuiMCP::PushItemWidth(a_width);
+			++gWidthOpen;
+		}
+		void WidthDone()
+		{
+			ImGuiMCP::PopItemWidth();
+			--gWidthOpen;
+		}
+		void Unwind()
+		{
+			for (; gDisabledOpen > 0; --gDisabledOpen) {
+				ImGuiMCP::EndDisabled();
+			}
+			for (; gWidthOpen > 0; --gWidthOpen) {
+				ImGuiMCP::PopItemWidth();
+			}
+		}
+
 		void DrawSettings()
 		{
 			const HeatStyle style;
@@ -162,10 +199,10 @@ namespace Plugin
 			bool            save = false;
 			bool            presetTaken = false;
 			const float     column = ImGuiMCP::GetContentRegionAvail().x * 0.5f;
-			ImGuiMCP::PushItemWidth(column * 0.9f);
+			Width(column * 0.9f);
 
 			Toggle("Enabled", s.enabled, "Off: no bar builds, no spell is boosted, and other mods' hand lights go back to their own values.", save);
-			ImGuiMCP::BeginDisabled(!s.enabled);
+			Off(!s.enabled);
 
 			// the presets: picking one sets its switches and numbers and is kept in the menu's file; its numbers go under the player's
 			// own lines in the advanced files (Plugin::ApplyPreset); any value changed after it reads Custom
@@ -194,9 +231,10 @@ namespace Plugin
 				static const char* const kNames[] = { TR_MARK("Full (the default)"), TR_MARK("Performance"), TR_MARK("Custom") };
 				int                      pick = now ? *now : 2;
 				if (Pick("Visual preset", &pick, kNames, 3) && pick < 2) {
-					const bool performance = pick == 1;
-					SettingsText::ApplyVisuals(s, performance);
-					Crossfire::SetVisuals(SettingsText::ClashVisuals(s, performance), true);
+					// one operation with DevBench's (ApplyVisualPreset): the key loop below is skipped this frame, as for a preset
+					ApplyVisualPreset(pick == 1, true);
+					s = Config();
+					presetTaken = true;
 					save = true;
 				}
 				Tip("Performance turns the costliest effects off together; the advanced settings file picks which.");
@@ -209,12 +247,12 @@ namespace Plugin
 					"Automatic goes by itself when the bar is full and the Heat allows; Key press waits for the key.",
 					save);
 			}
-			ImGuiMCP::BeginDisabled(t.mode != Heat::SurgeMode::kKey);
+			Off(t.mode != Heat::SurgeMode::kKey);
 			{
 				const std::string name = CapturingKey() ? T("press a key... (Esc cancels)") : SettingsText::KeyName(s.surgeKey);
 				ImGuiMCP::Text(T("Surge key: %s"), name.c_str());
 				ImGuiMCP::SameLine();
-				if (const KeyId id("Set the key"); ImGuiMCP::Button(T("Set the key"))) {
+				if (const KeyId id("Set the key"); ImGuiMCP::Button(Fixed("Set the key").c_str())) {
 					CaptureKey(true);
 				}
 				Tip("Click, then tap any key, mouse button or gamepad button.");
@@ -237,24 +275,24 @@ namespace Plugin
 				}
 				Tip("If tapping a key does not set it, pick one from this list instead.");
 			}
-			ImGuiMCP::EndDisabled();
-			ImGuiMCP::BeginDisabled(t.mode == Heat::SurgeMode::kOff);
+			On();
+			Off(t.mode == Heat::SurgeMode::kOff);
 			Toggle("Heat decides when it goes", t.heatGate,
 				"On: a full bar waits until the Heat allows; off: it goes as soon as the bar is full.",
 				save);
 			// only the key can release Surge too hot: automatic waits for the gate
-			ImGuiMCP::BeginDisabled(!t.heatGate || t.mode != Heat::SurgeMode::kKey);
+			Off(!t.heatGate || t.mode != Heat::SurgeMode::kKey);
 			Toggle("Misfires", t.misfire,
 				"Pressing the key past the red line sputters the spells and drops the Heat.", save);
 			ImGuiMCP::SameLine(column);
-			ImGuiMCP::BeginDisabled(!t.misfire);
+			Off(!t.misfire);
 			Toggle("Backlash", t.backlash, "A misfire also staggers the caster and takes a bite out of the magicka.", save);
-			ImGuiMCP::EndDisabled();
-			ImGuiMCP::EndDisabled();
+			On();
+			On();
 			Toggle("Burnout: slow magicka", t.slowMagicka, "Magicka comes back slower during the burnout.", save);
 			ImGuiMCP::SameLine(column);
 			Toggle("Burnout: weaker spells", t.weaker, "Spells are weaker during the burnout.", save);
-			ImGuiMCP::EndDisabled();
+			On();
 			{
 				static const char* const kBars[] = { TR_MARK("One shared Surge bar"), TR_MARK("One per school") };
 				int                      v = t.perSchool ? 1 : 0;
@@ -269,7 +307,7 @@ namespace Plugin
 			Toggle("Damage bonus", t.bonusOn, "Spells hit harder as the Heat climbs, hardest in Surge.", save);
 			// its own choice on its line, to the right
 			ImGuiMCP::SameLine(column);
-			ImGuiMCP::BeginDisabled(!t.bonusOn);
+			Off(!t.bonusOn);
 			{
 				static const char* const kBoost[] = { TR_MARK("Damage only"), TR_MARK("All harmful spell effects") };
 				ImGuiMCP::SetNextItemWidth(column * 0.55f);
@@ -277,7 +315,7 @@ namespace Plugin
 					"Damage only, or the strength of every harmful effect too.",
 					save);
 			}
-			ImGuiMCP::EndDisabled();
+			On();
 			Toggle("Healing and ward spells count", s.counts.healingAndWards, "Off by default: healing spells and wards fill no bar.", save);
 			ImGuiMCP::SameLine(column);
 			Toggle("Staves and scrolls count", s.counts.stavesAndScrolls, "Staves and scrolls fill the bars and get the bonus.", save);
@@ -285,10 +323,10 @@ namespace Plugin
 				"Enemy mages fill bars of their own and get the same bonus (off by default).",
 				save);
 			ImGuiMCP::SameLine(column);
-			ImGuiMCP::BeginDisabled(!s.enemies || !s.spellGrowth);
+			Off(!s.enemies || !s.spellGrowth);
 			Toggle("Enemy spells grow", s.enemySpellsGrow,
 				"With Enemies build heat on, an enemy mage's spells grow with its own Surge bar (off by default).", save);
-			ImGuiMCP::EndDisabled();
+			On();
 			Toggle("Wards feed Surge", t.wardsFeed,
 				"A spell stopped by a ward held in the hand fills the Surge bar, with or without Dynamic Wards.", save);
 
@@ -307,7 +345,7 @@ namespace Plugin
 				"Spells and the hand lights sputter out and back during the burnout.",
 				save);
 			Toggle("Burnout steam", s.burnoutSteam, "Steam rises off the casting hands as the burnout starts.", save);
-			ImGuiMCP::BeginDisabled(!s.spellGrowth);
+			Off(!s.spellGrowth);
 			Toggle("Impacts grow", s.impactsGrow,
 				"Explosions, runes and walls of grown spells grow too; big explosions cost frames.",
 				save);
@@ -316,7 +354,7 @@ namespace Plugin
 			Share("First-person spell size", s.firstPersonGrowth, 200,
 				"How much bigger the spell in hand may grow in first person, so it never fills the screen (200 caps nothing).",
 				save);
-			ImGuiMCP::EndDisabled();
+			On();
 			Toggle("Wild in the red", s.redZoneWild,
 				"Past the red line outside Surge the spells pulse, stutter and blink out.",
 				save);
@@ -339,37 +377,37 @@ namespace Plugin
 			Toggle("Scorch, frost and shock marks", s.marks,
 				"From Overheating on, fire, frost and shock spells leave a burning, frozen or crackling patch for a few seconds.", save);
 			ImGuiMCP::SameLine(column);
-			ImGuiMCP::BeginDisabled(!s.marks);
+			Off(!s.marks);
 			Toggle("Marks hurt", s.markHurt,
 				"A patch hurts enemies who stand in it, never the player, followers or bystanders.",
 				save);
-			ImGuiMCP::EndDisabled();
+			On();
 			const bool trueHud = TrueHudNow() != TrueHudState::kMissing;
-			ImGuiMCP::BeginDisabled(!trueHud);
+			Off(!trueHud);
 			Toggle("Bar in TrueHUD", s.bar,
 				trueHud ? TR_MARK("The Surge bar as TrueHUD's extra bar, colored by the Heat and flashing when ready.") :
 						  TR_MARK("TrueHUD draws this bar, and it is not installed."),
 				save);
-			ImGuiMCP::EndDisabled();
+			On();
 			ImGuiMCP::SameLine(column);
-			ImGuiMCP::BeginDisabled(!ArcBarTaken());
+			Off(!ArcBarTaken());
 			Toggle("Bars in Reticle Arcs", s.arcHeat,
 				ArcBarTaken()   ? TR_MARK("Both bars as arcs round the crosshair, in Reticle Arcs' own look.") :
 				ArcsInstalled() ? TR_MARK("Reticle Arcs is too old to take these bars; its log says why.") :
 								  TR_MARK("Reticle Arcs draws these bars, and it is not installed."),
 				save);
-			ImGuiMCP::EndDisabled();
-			ImGuiMCP::BeginDisabled(!ArcColorsOffered());
+			On();
+			Off(!ArcColorsOffered());
 			Toggle("Heat colors on Reticle Arcs' spell arcs", s.arcColors,
 				ArcColorsOffered() ? TR_MARK("Reticle Arcs' spell arcs take the Heat's color while casting (an Add-on color in its menu).") :
 				ArcsInstalled()    ? TR_MARK("Needs Reticle Arcs 2.0 or newer.") :
 									 TR_MARK("Reticle Arcs draws these arcs, and it is not installed."),
 				save);
-			ImGuiMCP::EndDisabled();
+			On();
 			ImGuiMCP::SameLine(column);
-			ImGuiMCP::BeginDisabled(!ArcBarTaken() || !s.arcHeat);
+			Off(!ArcBarTaken() || !s.arcHeat);
 			Toggle("Only with a spell drawn", s.arcOnlyDrawn, "The Reticle Arcs bars hide while no spell is drawn; Surge and the burnout always show.", save);
-			ImGuiMCP::EndDisabled();
+			On();
 
 			// the game's own sounds at each beat of the cycle (Cues.cpp), each its own switch
 			Heading(Icon::kBolt, "Sounds");
@@ -381,7 +419,7 @@ namespace Plugin
 			Toggle("Burnout sound", s.soundBurnout, "A fading whoosh as the burnout starts.", save);
 			Toggle("Shove sound", s.soundShove, "A ping when Surge Breakpoint shoves a spell struggle.", save);
 
-			ImGuiMCP::EndDisabled();
+			On();
 
 			Heading(Icon::kWand, "Every number");
 			ImGuiMCP::TextWrapped("%s", T(
@@ -389,12 +427,15 @@ namespace Plugin
 											"are in Data\\SKSE\\Plugins\\Crossfire - Advanced Settings.ini, each line explained. Changed lines "
 											"kept in Crossfire - Advanced Settings - Custom.ini beside it outlast every update.",
 											Translation::Shown::kText));
-			if (const KeyId id("Read the advanced files again"); ImGuiMCP::Button(T("Read the advanced files again"))) {
+			if (const KeyId id("Read the advanced files again"); ImGuiMCP::Button(Fixed("Read the advanced files again").c_str())) {
 				static_cast<void>(ReloadAdvanced());
 			}
 			Tip("After editing either file while the game runs.");
 			if (AdvancedFilesUnread()) {
 				ImGuiMCP::TextWrapped("%s", T("An advanced settings file could not be read, so its numbers are not in use; Crossfire.log names it. Fix or delete that file, then read the files again.", Translation::Shown::kText));
+			}
+			if (Crossfire::ClashSaveFailed()) {
+				ImGuiMCP::TextWrapped("%s", T("The last change could not be saved to Crossfire Clashes.ini; Crossfire.log says why. It is in use until the game closes, and the next change tries again.", Translation::Shown::kText));
 			}
 			if (SaveFailed() && !MenuFileUnread()) {
 				ImGuiMCP::TextWrapped("%s", T("The last change could not be saved to Crossfire.ini; Crossfire.log says why. It is in use until the game closes.", Translation::Shown::kText));
@@ -403,7 +444,7 @@ namespace Plugin
 				ImGuiMCP::TextWrapped("%s", T("Crossfire.ini could not be read cleanly at the start (Crossfire.log says why): changes here are not saved this session. Fix or delete Crossfire.ini, then restart the game.", Translation::Shown::kText));
 			}
 
-			ImGuiMCP::PopItemWidth();
+			WidthDone();
 
 			// only what changed on this page goes back, key by key: a change DevBench or the key capture made meanwhile is kept
 			for (const auto& k : SettingsText::kKeys) {
@@ -481,13 +522,13 @@ namespace Plugin
 			ImGuiMCP::SetNextItemWidth(200.0f);
 			ImGuiMCP::SliderInt("##charge", &charge, 0, 100, T("Surge bar %d"));
 			ImGuiMCP::SameLine();
-			if (const KeyId id("Set the Surge bar"); ImGuiMCP::Button(T("Set the Surge bar"))) {
+			if (const KeyId id("Set the Surge bar"); ImGuiMCP::Button(Fixed("Set the Surge bar").c_str())) {
 				BenchSetCharge(static_cast<float>(charge));
 			}
 			ImGuiMCP::SetNextItemWidth(200.0f);
 			ImGuiMCP::SliderInt("##heat", &heat, 0, 100, T("Heat %d"));
 			ImGuiMCP::SameLine();
-			if (const KeyId id("Set the Heat"); ImGuiMCP::Button(T("Set the Heat"))) {
+			if (const KeyId id("Set the Heat"); ImGuiMCP::Button(Fixed("Set the Heat").c_str())) {
 				BenchSetHeat(static_cast<float>(heat));
 			}
 			Tip("Sets the player's bars now, to try the gate, the bonus and the hand lights; the Heat cools again at once.");
@@ -502,8 +543,16 @@ namespace Plugin
 			Tip("Puts the player's Heat at the start of this stage now (Surge starts it, gate or not).");
 		}
 
-		void __stdcall RenderSettings() { Safe::Guarded("the Settings page", DrawSettings); }
-		void __stdcall RenderDebug() { Safe::Guarded("the Debug page", DrawDebug); }
+		void __stdcall RenderSettings()
+		{
+			Safe::Guarded("the Settings page", DrawSettings);
+			Unwind();
+		}
+		void __stdcall RenderDebug()
+		{
+			Safe::Guarded("the Debug page", DrawDebug);
+			Unwind();
+		}
 	}
 
 	void RegisterMenu()

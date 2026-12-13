@@ -219,6 +219,19 @@ namespace
 		auto band = full(t, 60.0f);
 		band.Tick(t, kFrame);
 		CHECK(band.Now() == Meter::State::kSurge);
+		// already in the sweet spot as a long step starts (fast cooling): a quarter second at once and a 1 ms step first both go,
+		// the step's cooling never carries the Heat below the band before the gate is asked
+		{
+			Tuning fast;
+			fast.cool = 1.0f;
+			fast.heatDown = 3.0f;
+			auto whole = full(fast, 55.0f);
+			whole.Advance(fast, 0.25f);
+			auto split = full(fast, 55.0f);
+			split.Advance(fast, 0.001f);
+			split.Advance(fast, 0.249f);
+			CHECK(whole.Now() == Meter::State::kSurge && split.Now() == Meter::State::kSurge);
+		}
 		Run(band, t, 3.0f);  // the heat is spent with the burst: half of it left at its middle
 		CHECK(Near(band.HeatNow(), 30.0f, 1.5f));
 		Run(band, t, 3.1f);

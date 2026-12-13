@@ -489,9 +489,13 @@ namespace Plugin
 			const ::FrameCost::Scope cost{ 0, "the bars: casts, held spells, the key, the clocks" };
 			// the time slept passes BEFORE this frame's casts, key and bench land: a cast made now is not cooled by the second
 			// slept before it, and its grace starts now (A6 2026-12-01)
+			// ... under the tuning the pass went to sleep with: a setting changed during the sleep (its change is what woke the pass)
+			// takes effect from the wake on, never over the time slept before it
+			static std::optional<Heat::Tuning> sleptWith;
 			if (slept) {
-				gPlayer.meter.Advance(t, wake.slept);
+				gPlayer.meter.Advance(sleptWith ? *sleptWith : t, wake.slept);
 			}
+			sleptWith = t;
 			for (const auto& c : gCastsNow) {
 				auto*       actor = RE::TESForm::LookupByID<RE::Actor>(c.actor);
 				const auto* item = RE::TESForm::LookupByID<RE::MagicItem>(c.item);
@@ -569,9 +573,10 @@ namespace Plugin
 					it = gEnemies.erase(it);
 					continue;
 				}
-				// one no longer hostile (calmed, yielded) or dead loses its meter before anything of this frame is charged to it, so its
-				// spells stop taking the bonus (Multiplier): the factions are asked when the game says it left combat or died
-				if (std::ranges::find(gLeftNow, actor->GetFormID()) != gLeftNow.end() && !Heats(actor, s)) {
+				// one no longer hostile (calmed, yielded, made a follower) or dead loses its meter before anything of this frame is charged
+				// to it, so its spells stop taking the bonus (Multiplier). Asked of every tracked enemy each pass of the meters, not only
+				// after a combat or death event (those still wake the pass, gLeft): a change of side can come without one
+				if (!Heats(actor, s)) {
 					it = gEnemies.erase(it);
 					continue;
 				}

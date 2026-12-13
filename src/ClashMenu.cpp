@@ -36,6 +36,10 @@ namespace Crossfire
 	{
 		constexpr ImGuiMCP::ImVec4 kDim{ 0.75f, 0.72f, 0.66f, 1.0f };
 		using Translation::T;
+
+		// a widget's label in the reader's language with a fixed ImGui ID: the label may change the frame its translation arrives,
+		// the widget under its KeyId scope keeps its identity (a slider being dragged, an open list)
+		[[nodiscard]] std::string Fixed(const char* a_english) { return std::string(T(a_english)) + "###k"; }
 		// a control's ImGui id from its English key: two lines a language translates alike stay two controls
 		struct KeyId
 		{
@@ -124,7 +128,7 @@ namespace Crossfire
 		void Check(Edit& a_e, const char* a_label, bool& a_value, const char* a_tip)
 		{
 			const KeyId id(a_label);
-			a_e.After(ImGuiMCP::Checkbox(T(a_label), &a_value));
+			a_e.After(ImGuiMCP::Checkbox(Fixed(a_label).c_str(), &a_value));
 			ImGuiMCP::SetItemTooltip("%s", T(a_tip, Translation::Shown::kText));
 		}
 
@@ -133,7 +137,7 @@ namespace Crossfire
 		{
 			int         pct = static_cast<int>(std::lround(std::clamp(a_value, 0.0f, 300.0f)));
 			const KeyId id(a_label);
-			const bool  moved = ImGuiMCP::SliderInt(T(a_label), &pct, 0, 300, "%d%%");
+			const bool  moved = ImGuiMCP::SliderInt(Fixed(a_label).c_str(), &pct, 0, 300, "%d%%");
 			a_value = static_cast<float>(pct);
 			a_e.Dragged(moved);
 			ImGuiMCP::SetItemTooltip("%s", T(a_tip, Translation::Shown::kText));
@@ -225,7 +229,7 @@ namespace Crossfire
 				const char* who[]{ T("Everyone's projectiles"), T("Only with the player's") };
 				{
 					const KeyId id("Projectiles");
-					e.After(ImGuiMCP::Combo(T("Projectiles"), &c.who, who, 2));
+					e.After(ImGuiMCP::Combo(Fixed("Projectiles").c_str(), &c.who, who, 2));
 				}
 				ImGuiMCP::SetItemTooltip("%s", T("Everyone's, or only clashes that involve the player's projectiles.", Translation::Shown::kText));
 			}
@@ -277,7 +281,7 @@ namespace Crossfire
 			Heading(Icon::kList, "What meets what");
 			ImGuiMCP::TextDisabled("%s", T("Row against column. Clash: the stronger wins if it is enough stronger, else both go. Edit Crossfire Clash Rules.ini to change.", Translation::Shown::kText));
 			DrawTable(c);
-			if (const KeyId id("Reload the files"); ImGuiMCP::Button(T("Reload the files"))) {
+			if (const KeyId id("Reload the files"); ImGuiMCP::Button(Fixed("Reload the files").c_str())) {
 				ReloadSoon();
 			}
 			ImGuiMCP::SetItemTooltip("%s", T("Read Crossfire Clash Rules.ini, the Crossfire Clash folder and Crossfire Clashes.ini again.", Translation::Shown::kText));
@@ -327,7 +331,7 @@ namespace Crossfire
 			Heading(Icon::kEye, "The struggle bar");
 			Check(e, "Struggle bar", s.bar, "During a lock, a bar shows who is pushing, with the Surge bar as a ring at the player's end.");
 			layout.Beside();
-			if (const KeyId id("Preview the bar"); ImGuiMCP::Button(T("Preview the bar"))) {
+			if (const KeyId id("Preview the bar"); ImGuiMCP::Button(Fixed("Preview the bar").c_str())) {
 				(void)RequestBarPreview();  // the menu's own button: the menu draws, so the HUD element is there
 			}
 			ImGuiMCP::SetItemTooltip("%s", T("Plays a few seconds of the bar: a lock, the Surge filling, then released on the pulse.", Translation::Shown::kText));

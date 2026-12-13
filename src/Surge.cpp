@@ -137,7 +137,6 @@ namespace Plugin
 		// once, on the main thread: which of our effect models are installed (loose or in an archive)
 		void FindModels()
 		{
-			gModelsRead = true;
 			std::uint32_t found = 0;
 			for (std::size_t e = 0; e < kEffectNames.size(); ++e) {
 				for (std::size_t l = 0; l < (e == kVent ? 1 : kLookNames.size()); ++l) {
@@ -149,6 +148,8 @@ namespace Plugin
 				}
 			}
 			gModelsFound = found;
+			// marked read only here: a scan a throw broke off is tried again by the next call; a missing model stays missing
+			gModelsRead = true;
 			SKSE::log::info("effect models found: {} of {}", found, kModelCount);
 		}
 
@@ -280,8 +281,9 @@ namespace Plugin
 			// on the third-person hand in both views: the caster's own node is the first-person one in first person
 			if (a_s.handAfterglow) {
 				if (auto* node = HandLightNode(a_player, a_hand)) {
-					Crossfire::LightAfterglow(node, sl.color, 180.0f + 120.0f * k, 0.8f + 0.8f * k, 0.8f + 1.4f * k);
-					++gAfterglows;
+					if (Crossfire::LightAfterglow(node, sl.color, 180.0f + 120.0f * k, 0.8f + 0.8f * k, 0.8f + 1.4f * k)) {
+						++gAfterglows;
+					}
 				}
 			}
 		}
@@ -320,8 +322,9 @@ namespace Plugin
 				const auto sl = Crossfire::LookOfSpell(spell);
 				if (auto* node = a_s.hitAfterglow ? at->AsNode() : nullptr) {
 					// it hangs at the chest, higher than a hand: brighter and wider than the hand's to reach the ground round them
-					Crossfire::LightAfterglow(node, sl.color, 240.0f + 120.0f * k, (1.4f + 1.0f * k) * a_s.hitGlowStrength, 1.2f + 1.5f * k);
-					++gHitGlows;
+					if (Crossfire::LightAfterglow(node, sl.color, 240.0f + 120.0f * k, (1.4f + 1.0f * k) * a_s.hitGlowStrength, 1.2f + 1.5f * k)) {
+						++gHitGlows;
+					}
 				}
 				if (a_s.smoulder && gLingering.size() < kMostLingering) {
 					gLingering.push_back({ RE::NiPointer<RE::NiAVObject>(at), 2, Crossfire::Core::HandShape(sl.look), 0.5f + 0.3f * k, gTime,
@@ -960,9 +963,11 @@ namespace Plugin
 		}
 		std::scoped_lock lock(gSpellLock);
 		auto&            noted = shooter == me ? gNotedSpells : gNotedTheirs;  // an enemy's whose spells grow (Enemy spells grow)
-		if (noted.size() < kMostSpells) {
-			noted.push_back(a_projectile->GetFormID());
+		// the newest kept: a long cold stretch of noting must not fill the list with spent ids and shut new ones out
+		if (noted.size() >= kMostSpells) {
+			noted.erase(noted.begin());
 		}
+		noted.push_back(a_projectile->GetFormID());
 	}
 
 	void ReleaseSpellsNow()
@@ -1095,8 +1100,9 @@ namespace Plugin
 						}
 						// the mod's biggest moment gets a light of its own: a flash in the spell's color that fades out
 						if (auto* node = HandLightNode(player, hand)) {
-							Crossfire::LightAfterglow(node, sl.color, 340.0f, 2.4f, 0.7f);
-							++gFlashes;
+							if (Crossfire::LightAfterglow(node, sl.color, 340.0f, 2.4f, 0.7f)) {
+								++gFlashes;
+							}
 						}
 					}
 				}
@@ -1169,9 +1175,9 @@ namespace Plugin
 		const bool impactsOn = player && growing && a_s.impactsGrow;
 		gNoteHitArt = impactsOn;
 		gMyNative = player ? player->GetHandle().native_handle() : 0;
-		// only while a spell of hers is grown or growing (or an enemy's grows): a cold bar notes nothing, so a sleeping mod's hook
-		// takes no lock for her projectiles
-		gNoteSpells = player && growing && (gPower != 1.0f || gTarget != 1.0f || gShootersShown != 0);
+		// while spell growth is on: her spells in flight are known when the bar starts growing them (a projectile launched just
+		// before would keep its size otherwise); a switched-off mod or growth notes nothing
+		gNoteSpells = player && growing;
 		// a new copy of a hand's art is made at the size the art has now (the red zone's beat is the pass's own, frame by frame);
 		// the hands whose art awaits its copy, for the copy hook's thread
 		for (std::size_t hand = 0; hand < 2; ++hand) {

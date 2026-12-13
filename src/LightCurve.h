@@ -71,6 +71,8 @@ namespace LightCurve
 			const float t = life * static_cast<float>(i) / static_cast<float>(kKeys - 1);
 			k[i] = { t, peak * Glow(t, life) };
 		}
+		// float rounding of life * 11 / 11 can land short of life: the last key is the cleanup's own end, dark
+		k[kKeys - 1] = { life, 0.0f };
 		return k;
 	}
 
