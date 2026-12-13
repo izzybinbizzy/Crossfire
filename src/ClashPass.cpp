@@ -1228,9 +1228,12 @@ namespace Crossfire
 				const auto       p = player->GetPosition();
 				const Core::Vec3 at{ p.x + a_ahead * std::sin(heading), p.y + a_ahead * std::cos(heading), p.z + a_up };
 				const char*      art = pair.empty() ? ClashArt(look) : PairArtFor(look, pair, pair == "Resonance");
+				// tinted as a real clash tints it (ShowPair): a look's design and Resonance in the look's color, any other pair's design
+				// in its own colors unless one is asked for
+				const bool tinted = pair.empty() || pair == "Resonance";
+				const auto color = a_color ? a_color : (tinted ? std::optional(Core::LookTint(look)) : std::nullopt);
 				// the ground node is in the model's own units: the world offset divided by the scale it is shown at (ModelHere's, clamped)
-				Arrive(ModelHere(art, at, size, nullptr, heading), a_color ? a_color : std::optional(Core::LookTint(look)),
-					(std::max)(-a_up, -400.0f) / Scale(size), size, pair.empty());
+				Arrive(ModelHere(art, at, size, nullptr, heading), color, (std::max)(-a_up, -400.0f) / Scale(size), size, pair.empty());
 			});
 		});
 		return true;
