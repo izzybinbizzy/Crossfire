@@ -245,6 +245,9 @@ namespace Crossfire
 			Check(e, "Pair designs lead", c.pairsLead,
 				"Where two kinds of spell have a design of their own together, both spells' own bursts play smaller and dimmer, so the meeting itself is what you see.");
 			ImGuiMCP::EndDisabled();
+			ImGuiMCP::EndDisabled();
+			// the light and the particle lights serve the ground bursts too: usable while any burst that wears them is on
+			ImGuiMCP::BeginDisabled(!(c.explosions || c.groundBursts || c.groundSurfaces || c.groundSurge));
 			Percent(e, "Clash light", c.clashLight,
 				"The light a clash casts in the spell's color; 0% turns it off.");
 			Check(e, "Particle lights", c.particleLights,
@@ -490,7 +493,8 @@ namespace Crossfire
 			auto         v = StruggleNow();
 			auto         me = Plugin::PlayerView();
 			const double sinceAsked = GetTime() - previewFrom;
-			const bool   preview = !v.active && sinceAsked >= 0.0 && sinceAsked < kPreview;
+			// asked for, it shows its six seconds even over a live lock (one a pausing menu would hide anyway), then the live view returns
+			const bool preview = sinceAsked >= 0.0 && sinceAsked < kPreview;
 			if (preview) {
 				// the menu's sample: a Flames against Frostbite lock, your Surge filling, released on the pulse at 2.4 s
 				const auto  cfg = MenuCopy().struggle;
@@ -516,6 +520,7 @@ namespace Crossfire
 				std::snprintf(v.school, sizeof(v.school), "%s", "Destruction");
 				std::snprintf(v.theirSchool, sizeof(v.theirSchool), "%s", "Destruction");
 				std::snprintf(v.foe, sizeof(v.foe), "%s", T("Bandit Mage"));
+				std::snprintf(v.me, sizeof(v.me), "%s", T("Dragonborn"));
 				me.charge = t < release ? 25.0f + 75.0f * t / release : (std::max)(100.0f - (t - release) * 100.0f / 6.0f, 0.0f);
 				me.state = t < release ? Heat::Meter::State::kBuilding : Heat::Meter::State::kSurge;
 				me.ready = t >= release - 0.4f && t < release;

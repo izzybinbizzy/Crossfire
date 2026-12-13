@@ -16,6 +16,7 @@
 #include "Plugin.h"
 #include "Po3Tweaks.h"
 
+#include <algorithm>
 #include <initializer_list>
 #include <string>
 
@@ -485,8 +486,12 @@ namespace Crossfire
 				if (!file || (vanillaOnly && _stricmp(std::string(file->GetFilename()).c_str(), "Skyrim.esm") != 0)) {
 					continue;
 				}
+				// a fear spell and nothing else: an overhaul's spell that also hurts would hurt every enemy the finisher scares
 				const auto* top = s->GetCostliestEffectItem();
-				if (!top || !top->baseEffect || top->baseEffect->data.archetype != RE::EffectArchetypes::ArchetypeID::kDemoralize) {
+				const bool  onlyFear = !s->effects.empty() && std::ranges::all_of(s->effects, [](const RE::Effect* a_e) {
+					return a_e && a_e->baseEffect && a_e->baseEffect->data.archetype == RE::EffectArchetypes::ArchetypeID::kDemoralize;
+				});
+				if (!top || !top->baseEffect || !onlyFear) {
 					continue;
 				}
 				const float cost = CostOf(s);

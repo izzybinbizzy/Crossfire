@@ -103,7 +103,12 @@ namespace Crossfire
 				using replace_t = void(RE::NiFloatData*, RE::NiFloatKey*, std::uint32_t, RE::NiFloatData::KeyType);
 				REL::Relocation<keys_t>    newKeys{ RELOCATION_ID(72540, 74222) };
 				REL::Relocation<replace_t> replaceAnim{ RELOCATION_ID(71071, 72669) };
-				replaceAnim(data.get(), newKeys(LightCurve::kKeys), LightCurve::kKeys, RE::NiFloatData::KeyType::kLink);
+				// no keys from the game: no dimmer, so the light fades by our own look (UpdateLights) as on an older VR library
+				auto* keys = newKeys(LightCurve::kKeys);
+				if (!keys) {
+					return nullptr;
+				}
+				replaceAnim(data.get(), keys, LightCurve::kKeys, RE::NiFloatData::KeyType::kLink);
 				interpolator->floatData = data;
 				dimmer->SetInterpolator(interpolator.get(), 0);
 				using Flag = RE::NiTimeController::Flag;

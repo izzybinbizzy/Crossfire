@@ -43,9 +43,9 @@ namespace Plugin
 
 		struct Cast
 		{
-			RE::FormID           actor{ 0 };  // a form id: the event's thread makes no handle
-			const RE::MagicItem* item{ nullptr };
-			bool                 dual{ false };
+			RE::FormID actor{ 0 };  // a form id: the event's thread makes no handle
+			RE::FormID item{ 0 };   // a form id too: a spell made at run time may be gone by the frame that reads it
+			bool       dual{ false };
 		};
 
 		// the main thread's: the pass asks the game about these actors, so no other thread may ever wait on them
@@ -328,7 +328,7 @@ namespace Plugin
 		{
 			std::lock_guard lock(gInLock);
 			if (gCasts.size() < 256) {
-				gCasts.push_back({ a_caster->GetFormID(), item, dual });
+				gCasts.push_back({ a_caster->GetFormID(), a_spell, dual });
 			}
 		}
 		if (player) {
@@ -493,15 +493,19 @@ namespace Plugin
 				gPlayer.meter.Advance(t, wake.slept);
 			}
 			for (const auto& c : gCastsNow) {
-				auto*      actor = RE::TESForm::LookupByID<RE::Actor>(c.actor);
-				const auto info = Read(c.item);
+				auto*       actor = RE::TESForm::LookupByID<RE::Actor>(c.actor);
+				const auto* item = RE::TESForm::LookupByID<RE::MagicItem>(c.item);
+				if (!item) {
+					continue;
+				}
+				const auto info = Read(item);
 				if (info.held || !Counts(info, s)) {
 					continue;
 				}
 				if (auto* track = TrackOf(actor, s)) {
-					track->meter.Cast(track == &gPlayer ? t : enemyTuning, info.school, CostOf(c.item, actor), info.element, c.dual);
+					track->meter.Cast(track == &gPlayer ? t : enemyTuning, info.school, CostOf(item, actor), info.element, c.dual);
 					if (s.debugLog && track == &gPlayer) {
-						SKSE::log::info("cast {} ({}{}): charge {:.0f}, heat {:.0f}, {}", c.item->GetName(), Heat::SchoolName(info.school), c.dual ? ", dual" : "",
+						SKSE::log::info("cast {} ({}{}): charge {:.0f}, heat {:.0f}, {}", item->GetName(), Heat::SchoolName(info.school), c.dual ? ", dual" : "",
 							gPlayer.meter.Charge(t), gPlayer.meter.HeatNow(), Heat::StageName(gPlayer.meter.StageNow(t)));
 					}
 				}
@@ -559,17 +563,20 @@ namespace Plugin
 				const auto actorPtr = it->second.actor.get();
 				auto*      actor = actorPtr.get();
 				auto&      track = it->second;
-				if (actor) {
-					Held(actor, track, enemyTuning, s, dt);
-					track.meter.Advance(enemyTuning, dt);
-					if (const float back = Regen(actor, track, enemyTuning, dt); back > 0.0f) {
-						takeBack.emplace_back(actorPtr, back);
-					}
+				// enemy meters switched off (or the actor gone): let go before anything of this frame is charged to it
+				if (!actor || !s.enemies) {
+					it = gEnemies.erase(it);
+					continue;
+				}
+				Held(actor, track, enemyTuning, s, dt);
+				track.meter.Advance(enemyTuning, dt);
+				if (const float back = Regen(actor, track, enemyTuning, dt); back > 0.0f) {
+					takeBack.emplace_back(actorPtr, back);
 				}
 				// one no longer hostile (calmed, yielded) or dead loses its meter, so its spells stop taking the bonus (Multiplier): the
 				// factions are asked when the game says it left combat or died. An idle meter holds nothing: its next cast makes it anew
-				const bool left = actor && std::ranges::find(gLeftNow, actor->GetFormID()) != gLeftNow.end();
-				if (!actor || !s.enemies || track.meter.Idle() || (left && !Heats(actor, s))) {
+				const bool left = std::ranges::find(gLeftNow, actor->GetFormID()) != gLeftNow.end();
+				if (track.meter.Idle() || (left && !Heats(actor, s))) {
 					it = gEnemies.erase(it);
 				} else {
 					NoteEnemyGrowth(actorPtr, track, enemyTuning, s);

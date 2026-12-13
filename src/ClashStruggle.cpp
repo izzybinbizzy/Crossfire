@@ -786,20 +786,7 @@ namespace Crossfire
 					gone.push_back(key);  // cannot happen; forget it
 					continue;
 				}
-				Rec& r = rit->second;
-				if (released && meHandle && s.phase == Core::Phase::kLocked && (s.a == meHandle || s.b == meHandle)) {
-					if (const float shove = Core::Breakpoint(s, s.a == meHandle, mine.timer, sc); shove > 0.0f) {
-						Plugin::PlayCue(Plugin::Cue::kShove);
-						if (const auto f = Core::FrontOf(s); f.valid) {
-							BurstFor(s.a, s.b, f.point, key, a_cfg);
-							Shake(0.4f + shove, me, 0.4f, a_cfg);
-						}
-						StruggleEvent(s.shoveOnBeat ? "breakpoint on the beat" : "breakpoint", r.a.name, r.b.name, s.balance, s.age);
-						if (a_cfg.debugLog) {
-							SKSE::log::info("Surge Breakpoint: the lock shoved {:.2f}{} at {:.1f} s", shove, s.shoveOnBeat ? " (on the beat)" : "", s.age);
-						}
-					}
-				}
+				Rec&         r = rit->second;
 				auto         actorA = ActorOf(r.a.ref);
 				auto         actorB = ActorOf(r.b.ref);
 				Core::Sight  sight;
@@ -831,6 +818,20 @@ namespace Crossfire
 						valid = D >= Core::KeepGap(sc) && Core::InReach(D, s.reachA, s.reachB);
 					}
 					sight.valid = valid;
+					// Surge Breakpoint: only a lock that may go on, its streams placed where they are now, so the burst lands at this front
+					if (valid && released && meHandle && (s.a == meHandle || s.b == meHandle)) {
+						if (const float shove = Core::Breakpoint(s, s.a == meHandle, mine.timer, sc); shove > 0.0f) {
+							Plugin::PlayCue(Plugin::Cue::kShove);
+							if (const auto f = Core::FrontOf(s); f.valid) {
+								BurstFor(s.a, s.b, f.point, key, a_cfg);
+								Shake(0.4f + shove, me, 0.4f, a_cfg);
+							}
+							StruggleEvent(s.shoveOnBeat ? "breakpoint on the beat" : "breakpoint", r.a.name, r.b.name, s.balance, s.age);
+							if (a_cfg.debugLog) {
+								SKSE::log::info("Surge Breakpoint: the lock shoved {:.2f}{} at {:.1f} s", shove, s.shoveOnBeat ? " (on the beat)" : "", s.age);
+							}
+						}
+					}
 					if (valid) {
 						// c. seen
 						const Seen sa = Look(s.a, s.muzzleA, s.muzzleB);

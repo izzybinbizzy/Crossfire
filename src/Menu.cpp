@@ -380,7 +380,7 @@ namespace Plugin
 				ImGuiMCP::TextWrapped("%s", T("The last change could not be saved to Crossfire.ini; Crossfire.log says why. It is in use until the game closes."));
 			}
 			if (MenuFileUnread()) {
-				ImGuiMCP::TextWrapped("%s", T("Crossfire.ini could not be read at the start: the defaults are in use and changes here are not saved. Fix or delete Crossfire.ini, then restart the game."));
+				ImGuiMCP::TextWrapped("%s", T("Crossfire.ini could not be read cleanly at the start (Crossfire.log says why): changes here are not saved this session. Fix or delete Crossfire.ini, then restart the game."));
 			}
 
 			ImGuiMCP::EndDisabled();

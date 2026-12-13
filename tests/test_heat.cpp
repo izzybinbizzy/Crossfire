@@ -1211,6 +1211,8 @@ namespace
 				const int every = run(false, frame, hurtsEvery, endEvery);
 				const int asleep = run(true, frame, hurtsAsleep, endAsleep);
 				CHECK(hurtsEvery == 15 && hurtsAsleep == 15);  // a hurt each 0.5 s, 0.5 to 7.5
+				// both runs saw the mark end, at its life (never the 20 s cap with no end at all)
+				CHECK(std::abs(endEvery - life.life) <= frame + 1e-4f && std::abs(endAsleep - life.life) <= frame + 1e-4f);
 				CHECK(std::abs(endAsleep - endEvery) <= frame + 1e-4f);
 				CHECK(frame > 0.1f || asleep * 4 < every);  // at 60 fps 7.75 s of a mark is 465 frames
 				std::printf("  a sleeping mark at %.0f fps: %d wakes over its 7.75 s (every frame: %d), hurts %d asleep / %d every frame\n", 1.0f / frame, asleep,

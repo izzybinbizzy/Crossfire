@@ -133,6 +133,8 @@ namespace Plugin
 			Take();
 		} else if (!want && gOwned) {
 			Let();
+		} else if (!want) {
+			gAskedAtCast = kAskAtOnce;  // refused before and switched off: switched on again, it asks at once
 		}
 		if (!gOwned) {
 			gState = static_cast<int>(want ? TrueHudState::kTaken : TrueHudState::kOff);

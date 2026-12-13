@@ -27,13 +27,14 @@ namespace Plugin
 
 		Marks::Pool                                                        gPool;
 		std::unordered_map<std::uint32_t, RE::NiPointer<RE::BSTempEffect>> gLooks;  // a mark's id -> its temporary effect
-		// an impact as the game reported it, on whatever thread: all a mark needs, read while the projectile surely lives
+		// an impact as the game reported it, on whatever thread: all a mark needs, read while the projectile surely lives - its spell
+		// and cell as form ids, looked up again on the main thread (a spell made in play, or a game load, may have freed them)
 		struct NotedImpact
 		{
-			RE::NiPoint3         at;
-			const RE::MagicItem* spell{ nullptr };
-			std::uint64_t        place{ 0 };
-			RE::TESObjectCELL*   cell{ nullptr };
+			RE::NiPoint3  at;
+			RE::FormID    spell{ 0 };
+			std::uint64_t place{ 0 };
+			RE::FormID    cell{ 0 };
 		};
 		std::mutex                 gNotedLock;
 		std::vector<NotedImpact>   gNoted;                 // gNotedLock
@@ -46,9 +47,9 @@ namespace Plugin
 		// a shock mark's crackle: where it lies and when it crackles next (it has no hazard model to keep it alive)
 		struct MarkSparks
 		{
-			RE::NiPoint3       at;
-			RE::TESObjectCELL* cell{ nullptr };
-			float              next{ 0.0f };
+			RE::NiPoint3 at;
+			RE::FormID   cell{ 0 };  // looked up at each crackle, never kept as a pointer
+			float        next{ 0.0f };
 		};
 		std::unordered_map<std::uint32_t, MarkSparks> gCrackles;      // a shock mark's id -> its crackle
 		float                                         gClock = 0.0f;  // the marks' own seconds, for the crackles
@@ -118,7 +119,7 @@ namespace Plugin
 			}
 			if (a_element == kShock) {
 				// no hazard model of the game's: it crackles from the next frame on (UpdateMarks)
-				gCrackles[a_added.id] = { a_at, a_cell, gClock };
+				gCrackles[a_added.id] = { a_at, a_cell->GetFormID(), gClock };
 				return;
 			}
 			// fire and frost have the game's hazard models; any other element shows none
@@ -142,14 +143,16 @@ namespace Plugin
 				now.swap(gNoted);
 			}
 			for (const auto& n : now) {
-				const int element = Read(n.spell).element;
+				const auto* spell = RE::TESForm::LookupByID<RE::MagicItem>(n.spell);
+				auto*       cell = n.cell ? RE::TESForm::LookupByID<RE::TESObjectCELL>(n.cell) : nullptr;
+				const int   element = spell ? Read(spell).element : 0;
 				// a load door since the impact: its cell is gone, and the mark would end at once anyway (DropElsewhere)
-				if (element < 1 || element > kShock || (n.cell && !n.cell->IsAttached())) {
+				if (element < 1 || element > kShock || (n.cell && (!cell || !cell->IsAttached()))) {
 					continue;
 				}
 				const auto added = gPool.Add(PointOf(n.at), element, a_r, n.place, a_size);
 				if (added.id) {
-					Show(added, n.at, element, a_r.life, n.cell ? n.cell : a_player->GetParentCell(), a_size);
+					Show(added, n.at, element, a_r.life, cell ? cell : a_player->GetParentCell(), a_size);
 				}
 			}
 		}
@@ -177,8 +180,8 @@ namespace Plugin
 			return true;
 		}
 
-		void HurtAround(const std::vector<std::uint32_t>& a_ticked, const Marks::Rules& a_r, const Settings& a_s, bool a_surge,
-			RE::PlayerCharacter* a_player)
+		void HurtAround(const std::vector<std::uint32_t>& a_ticked, const std::vector<Marks::Mark>& a_before, const Marks::Rules& a_r, const Settings& a_s,
+			bool a_surge, RE::PlayerCharacter* a_player)
 		{
 			auto* lists = RE::ProcessLists::GetSingleton();
 			if (!lists || a_ticked.empty()) {
@@ -199,6 +202,10 @@ namespace Plugin
 			hurtable.assign(actors.size(), -1);
 			for (const auto id : a_ticked) {
 				const auto* mark = gPool.Find(id);
+				if (!mark) {
+					const auto it = std::ranges::find(a_before, id, &Marks::Mark::id);
+					mark = it != a_before.end() ? &*it : nullptr;
+				}
 				if (!mark) {
 					continue;
 				}
@@ -239,7 +246,8 @@ namespace Plugin
 		if (!rd.spell || rd.shooter.native_handle() != gPlayerNative.load(std::memory_order_relaxed)) {
 			return;
 		}
-		NotedImpact n{ a_impact->desiredTargetLoc, rd.spell, PlaceOf(a_projectile), a_projectile->GetParentCell() };
+		const auto* cell = a_projectile->GetParentCell();
+		NotedImpact n{ a_impact->desiredTargetLoc, rd.spell->GetFormID(), PlaceOf(a_projectile), cell ? cell->GetFormID() : 0 };
 		// a spell that struck someone hit them at chest height: the mark goes on the ground at their feet, where it burns and where
 		// its reach finds them
 		if (const auto hit = a_impact->collidee.get(); hit && hit->As<RE::Actor>()) {
@@ -318,6 +326,9 @@ namespace Plugin
 				EndLook(id);
 			}
 		}
+		// a mark that ticks and then ends within one span still hurts with that tick: its place, element and size from before
+		static std::vector<Marks::Mark> before;
+		before.assign(gPool.All().begin(), gPool.All().end());
 		gPool.AdvanceSpan(a_dt, r, ended, ticked);
 		for (const auto id : ended) {
 			EndLook(id);
@@ -330,8 +341,9 @@ namespace Plugin
 			}
 			c.next = gClock + 0.5f;
 			const auto* mark = gPool.Find(id);
-			if (mark && c.cell && c.cell->IsAttached()) {
-				PlaySparksAt(c.at, c.cell, kShock, 1.6f * mark->size);
+			auto*       cell = c.cell ? RE::TESForm::LookupByID<RE::TESObjectCELL>(c.cell) : nullptr;
+			if (mark && cell && cell->IsAttached()) {
+				PlaySparksAt(c.at, cell, kShock, 1.6f * mark->size);
 			}
 		}
 		float largest = 1.0f;
@@ -348,7 +360,7 @@ namespace Plugin
 			}
 		}
 		if (a_s.markHurt) {
-			HurtAround(ticked, r, a_s, surge, player);
+			HurtAround(ticked, before, r, a_s, surge, player);
 		}
 		gAlive = static_cast<std::uint32_t>(gPool.All().size());
 	}

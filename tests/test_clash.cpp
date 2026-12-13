@@ -1665,6 +1665,16 @@ namespace
 		CHECK(d.balance == 1.0f);
 		const StruggleStep broke = Advance(d, Mage(50), Mage(50), kBoth, 0.05f, k);
 		CHECK(broke.event == StruggleEvent::kOverwhelmed && broke.aWon);
+		// ... even against a stronger caster whose push that step would move the front back off the hands
+		StruggleConfig weak = k;
+		weak.breakpointPower = 1.0f;
+		Struggle d2 = Locked(weak);
+		d2.age = 1.0f;
+		d2.balance = 0.95f;
+		(void)Breakpoint(d2, true, 6.0f, weak);
+		CHECK(d2.balance == 1.0f);
+		const StruggleStep held = Advance(d2, Mage(10), Mage(100), kBoth, 0.2f, weak);
+		CHECK(held.event == StruggleEvent::kOverwhelmed && held.aWon);
 		// switched off, or not locked: nothing moves
 		StruggleConfig off;
 		off.breakpoint = false;
@@ -2922,10 +2932,9 @@ void TestFirstTouchReference()
 		}
 		const bool   still = A.shape != Shape::kSphere && B.shape != Shape::kSphere;
 		const double dAt = Reference::Dist(A, B, still ? 0.0 : t.t);
+		// a touch between two sample times is still a touch: the samples' closest look cannot disprove the one at the returned time
 		if (dAt > r + tol) {
 			report("FirstTouch's time is not touching", A, B, t.t, dAt - r);
-		} else if (minD > r + tol) {
-			report("FirstTouch says yes, the reference never comes close", A, B, t.t, minD - r);
 		} else if (refFirst >= 0.0 && t.t > refFirst + 1.0 / kSamples + 1e-4) {
 			report("FirstTouch is later than the first touch", A, B, t.t, refFirst);
 		}

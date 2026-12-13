@@ -26,26 +26,13 @@ namespace Plugin
 {
 	bool WriteWhole(const std::filesystem::path& a_path, std::string_view a_text, std::ios::openmode a_mode)
 	{
-		auto            tmp = a_path;
-		std::error_code ec;
-		tmp += ".tmp";
-		bool ok = false;
-		int  cause = 0;
-		{
-			errno = 0;
-			std::ofstream out(tmp, a_mode | std::ios::trunc);
-			ok = out && out.write(a_text.data(), static_cast<std::streamsize>(a_text.size())) && out.flush();
-			cause = errno;
+		// the shared writer: staged in a file of this process's and call's own, made exclusively, and moved over the old one only once
+		// closed whole - two saves, in one game or two, never write over each other's staging
+		const int cause = SettingsFile::WriteText(a_path, a_text, (a_mode & std::ios::binary) == 0);
+		if (cause != 0) {
+			SKSE::log::warn("settings: {} could not be written ({})", Crossfire::Core::PathText(a_path.filename()), SettingsFile::Cause(cause));
 		}
-		if (!ok) {
-			SKSE::log::warn("settings: {} could not be written ({})", a_path.filename().string(),
-				cause != 0 ? std::generic_category().message(cause) : std::string("no cause given"));
-		} else if (std::filesystem::rename(tmp, a_path, ec); ec) {
-			SKSE::log::warn("settings: {} could not be replaced ({})", a_path.filename().string(), ec.message());
-			ok = false;
-		}
-		std::filesystem::remove(tmp, ec);  // nothing left behind when the move failed
-		return ok;
+		return cause == 0;
 	}
 
 	namespace
@@ -78,9 +65,13 @@ namespace Plugin
 		{
 			const auto file = SettingsFile::Whole(SettingsText::kMenuFile);
 			gMenuUnread.store(file.Unreadable(), std::memory_order_relaxed);
-			if (file.Unreadable()) {
+			if (file.state == SettingsFile::State::kUnreadable) {
 				SKSE::log::warn("settings: {} is there but {}: the defaults are used this session and the file is left as it is", SettingsText::kMenuFile, file.why);
 				return -1;
+			}
+			// damaged (a few bytes that are not UTF-8): its values are read and hold, and no save writes over it this session
+			if (file.Damaged()) {
+				SKSE::log::warn("settings: {} is read but {}: its values are used and the file is left as it is this session", SettingsText::kMenuFile, file.why);
 			}
 			if (file.state == SettingsFile::State::kAbsent) {
 				return -1;

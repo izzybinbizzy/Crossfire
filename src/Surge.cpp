@@ -77,6 +77,7 @@ namespace Plugin
 			bool                          culled{ false };  // we hid it (the sputter)
 			std::uint32_t                 frame{ 0 };
 			int                           sizeStep{ -1 }, speedStep{ -1 };  // the 1 % steps last written (Surge::SizeStep)
+			float                         speed{ 1.0f };                    // the ferocity last written, exactly
 			bool                          shown{ true };
 		};
 
@@ -111,9 +112,16 @@ namespace Plugin
 		float        gFocusFrom = -1.0f;
 		Surge::Phase gPhase = Surge::Phase::kBuilding;
 
+		// from the hooks, any thread: form ids, never a handle made there, each with the impact size the pass published when it was made
+		struct NotedSpawn
+		{
+			RE::FormID id{ 0 };
+			float      size{ 1.0f };
+		};
 		std::mutex              gNoteLock;
-		std::vector<RE::FormID> gNoted;    // from the hooks, any thread: form ids, never a handle made there
-		std::vector<Spawned>    gSpawned;  // main thread
+		std::vector<NotedSpawn> gNoted;
+		std::vector<Spawned>    gSpawned;            // main thread
+		std::atomic<float>      gImpactNow{ 1.0f };  // the size an explosion or hazard of hers made now takes (Surge::ImpactSize)
 
 		float                      gSparkAt[2]{ -10.0f, -10.0f };  // when each hand last spat sparks
 		std::uint32_t              gSparkTick[2]{ 0, 0 };          // the red zone's step each hand last looked at
@@ -415,7 +423,21 @@ namespace Plugin
 		// every time controller under a model: on its nodes, its geometry (a particle system's emitters) and their shaders
 		void SpeedAll(RE::NiAVObject* a_root, float a_ferocity)
 		{
-			if (!a_root || a_ferocity == 1.0f) {
+			if (!a_root) {
+				return;
+			}
+			// back at the game's own speed: what was sped under this model is given its own clock back now, not left a step off it
+			if (a_ferocity == 1.0f) {
+				std::erase_if(gControllers, [a_root](auto& a_kv) {
+					auto& s = a_kv.second;
+					if (s.root != a_root) {
+						return false;
+					}
+					if (s.ctrl && s.ctrl->frequency == s.written) {
+						Retime(s.ctrl.get(), s.base);
+					}
+					return true;
+				});
 				return;
 			}
 			RE::BSVisit::TraverseScenegraphObjects(a_root, [&](RE::NiAVObject* a_obj) {
@@ -451,6 +473,10 @@ namespace Plugin
 				return false;
 			}
 			auto& g = it->second;
+			// the 1 % steps hold a model grown a step off its own; neutral is put back exactly
+			if ((a_size == 1.0f && g.written != g.base) || (a_speed == 1.0f && g.speed != 1.0f)) {
+				return false;
+			}
 			if (g.sizeStep != Surge::SizeStep(a_size) || g.speedStep != Surge::SizeStep(a_speed) || g.shown != a_shows ||
 				a_node->local.scale != g.written) {
 				return false;
@@ -464,6 +490,7 @@ namespace Plugin
 			if (const auto it = a_node ? gNodes.find(a_node) : gNodes.end(); it != gNodes.end()) {
 				it->second.sizeStep = Surge::SizeStep(a_size);
 				it->second.speedStep = Surge::SizeStep(a_speed);
+				it->second.speed = a_speed;
 				it->second.shown = a_shows;
 			}
 		}
@@ -692,16 +719,16 @@ namespace Plugin
 
 		[[nodiscard]] std::uint32_t SeedOf(const void* a_ptr) noexcept { return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(a_ptr) >> 4); }
 
-		// the explosions and hazards made since the last frame take a_size (only while it is over 1); the player's are grown
-		// until they are gone, the rest dropped. -> how many were grown this frame
-		std::size_t GrowSpawned(RE::PlayerCharacter* a_player, float a_size)
+		// the explosions and hazards made since the last frame take the size they were made at (only while it is over 1 and impacts
+		// grow); the player's are grown until they are gone, the rest dropped. -> how many were grown this frame
+		std::size_t GrowSpawned(RE::PlayerCharacter* a_player, bool a_on)
 		{
 			{
 				std::scoped_lock lock(gNoteLock);
-				for (const auto id : gNoted) {
-					const bool known = std::ranges::any_of(gSpawned, [id](const Spawned& a_sp) { return a_sp.id == id; });
-					if (a_size > 1.001f && !known && gSpawned.size() < kMostSpawned) {
-						gSpawned.push_back({ id, {}, a_size });
+				for (const auto& n : gNoted) {
+					const bool known = std::ranges::any_of(gSpawned, [&n](const Spawned& a_sp) { return a_sp.id == n.id; });
+					if (a_on && n.size > 1.001f && !known && gSpawned.size() < kMostSpawned) {
+						gSpawned.push_back({ n.id, {}, n.size });
 					}
 				}
 				gNoted.clear();
@@ -898,8 +925,9 @@ namespace Plugin
 			return;
 		}
 		std::scoped_lock lock(gCopyLock);
-		// nothing is sized that is not remembered: a full list leaves the copy as the game made it (the pass grows it)
-		if (gCopies.size() >= kMostCopies) {
+		// nothing is sized that is not remembered: a full list leaves the copy as the game made it (the pass grows it). DropCopies
+		// clears the switch before it takes this lock, so a copy whose size was read before a reset is left as the game made it
+		if (gCopies.size() >= kMostCopies || !gSizeArt.load(std::memory_order_relaxed) || gCopySize.load(std::memory_order_relaxed) != size) {
 			return;
 		}
 		// the copy is this thread's alone until the game attaches it: written before anyone shows it
@@ -936,8 +964,9 @@ namespace Plugin
 
 	void NoteSpawned(RE::TESObjectREFR* a_ref)
 	{
-		if (!a_ref || gPowerNow.load(std::memory_order_relaxed) <= 1.001f) {
-			return;  // the spells are not grown: nothing made now would be either
+		const float size = gImpactNow.load(std::memory_order_relaxed);
+		if (!a_ref || !(size > 1.001f)) {
+			return;  // impacts are not grown now: nothing made now would be either
 		}
 		const auto id = a_ref->GetFormID();
 		if (id == 0) {
@@ -945,7 +974,7 @@ namespace Plugin
 		}
 		std::scoped_lock lock(gNoteLock);
 		if (gNoted.size() < 256) {
-			gNoted.push_back(id);
+			gNoted.push_back({ id, size });
 		}
 	}
 
@@ -1144,7 +1173,8 @@ namespace Plugin
 			gSpawned.clear();  // switched off: what was grown goes back (PutBack, below)
 			ClearHitArt();
 		}
-		impacts = GrowSpawned(player, impactsOn ? Surge::ImpactSize(gPower * pull, a_s.impactGrowth) : 1.0f);
+		impacts = GrowSpawned(player, impactsOn);
+		gImpactNow = impactsOn ? Surge::ImpactSize(gPower * pull, a_s.impactGrowth) : 1.0f;
 		PutBack();
 		gPowerNow = gPower;
 		gWildNow = gWild;
@@ -1192,6 +1222,7 @@ namespace Plugin
 		gWild = 0.0f;
 		gPhase = Surge::Phase::kBuilding;
 		gPowerNow = 1.0f;
+		gImpactNow = 1.0f;
 		gWildNow = 0.0f;
 		gPullNow = 1.0f;
 		gLight[0] = 1.0f;

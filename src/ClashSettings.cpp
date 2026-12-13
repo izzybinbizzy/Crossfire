@@ -40,6 +40,8 @@ namespace Crossfire
 		Core::Config             gMenu;
 		std::vector<std::string> gNotes;
 		std::uint64_t            gMenuGen{ 0 };  // counts the changes to gMenu, so a copy can tell it went stale
+		// main thread: the menu change gLive last took - a change handed over later but made earlier never goes over a newer one
+		std::uint64_t gLiveGen{ 0 };
 
 		// main thread: gLive's switches published for the other threads' hooks, from wherever gLive is taken
 		void Publish()
@@ -248,7 +250,7 @@ namespace Crossfire
 				std::scoped_lock lock(gMenuLock);
 				gMenu = config;
 				gNotes = std::move(notes);
-				++gMenuGen;
+				gLiveGen = ++gMenuGen;
 			}
 			std::size_t keywords = 0;
 			for (const auto& list : config.keywords) {
@@ -286,8 +288,9 @@ namespace Crossfire
 
 	namespace
 	{
-		// the menu's copy, as it stands after a change, goes to the main thread (tasks run in order: the last one wins)
-		void Hand(Core::Config a_config, bool a_save)
+		// the menu's copy, as it stands after change a_gen, goes to the main thread. Two threads may hand over in either order, so
+		// both the file and the live copy take a change only when it is newer than the one they hold
+		void Hand(Core::Config a_config, bool a_save, std::uint64_t a_gen)
 		{
 			auto* tasks = SKSE::GetTaskInterface();
 			if (!tasks) {
@@ -297,10 +300,20 @@ namespace Crossfire
 			// (TakeSettings keeps only the rules, which the file's own rule sections carry over), so no disk work is done in the
 			// main thread's task
 			if (a_save) {
-				Safe::Guarded("the clash settings saved", [&a_config] { Save(a_config); });
+				static std::mutex    saving;
+				static std::uint64_t saved = 0;
+				std::scoped_lock     lock(saving);
+				if (a_gen > saved) {
+					saved = a_gen;
+					Safe::Guarded("the clash settings saved", [&a_config] { Save(a_config); });
+				}
 			}
-			tasks->AddTask([config = std::move(a_config)]() {
+			tasks->AddTask([config = std::move(a_config), a_gen]() {
 				Safe::Guarded("the clash settings taken", [&] {
+					if (a_gen < gLiveGen) {
+						return;
+					}
+					gLiveGen = a_gen;
 					const bool wasOn = gLive.enabled;
 					TakeSettings(gLive, config);
 					Publish();
@@ -324,23 +337,23 @@ namespace Crossfire
 
 	void SetVisuals(const std::array<bool, 6>& a_on, bool a_save)
 	{
-		Hand(
-			[&] {
-				std::scoped_lock lock(gMenuLock);
-				static float     before = 100.0f;  // the player's own percent comes back when the preset turns the light on again
-				if (gMenu.clashLight > 0.0f) {
-					before = gMenu.clashLight;
-				}
-				gMenu.designs = a_on[0];
-				gMenu.clashLight = a_on[1] ? before : 0.0f;
-				gMenu.particleLights = a_on[2];
-				gMenu.groundBursts = a_on[3];
-				gMenu.groundSurfaces = a_on[4];
-				gMenu.groundSurge = a_on[5];
-				++gMenuGen;
-				return gMenu;
-			}(),
-			a_save);
+		std::uint64_t gen = 0;
+		auto          now = [&] {
+			std::scoped_lock lock(gMenuLock);
+			static float     before = 100.0f;  // the player's own percent comes back when the preset turns the light on again
+			if (gMenu.clashLight > 0.0f) {
+				before = gMenu.clashLight;
+			}
+			gMenu.designs = a_on[0];
+			gMenu.clashLight = a_on[1] ? before : 0.0f;
+			gMenu.particleLights = a_on[2];
+			gMenu.groundBursts = a_on[3];
+			gMenu.groundSurfaces = a_on[4];
+			gMenu.groundSurge = a_on[5];
+			gen = ++gMenuGen;
+			return gMenu;
+		}();
+		Hand(std::move(now), a_save, gen);
 	}
 
 	std::vector<std::string> LoadNotes()
@@ -351,30 +364,32 @@ namespace Crossfire
 
 	void Submit(const Core::Config& a_config, bool a_save)
 	{
-		Hand(
-			[&] {
-				std::scoped_lock lock(gMenuLock);
-				TakeSettings(gMenu, a_config);
-				++gMenuGen;
-				return gMenu;
-			}(),
-			a_save);
+		std::uint64_t gen = 0;
+		auto          now = [&] {
+			std::scoped_lock lock(gMenuLock);
+			TakeSettings(gMenu, a_config);
+			gen = ++gMenuGen;
+			return gMenu;
+		}();
+		Hand(std::move(now), a_save, gen);
 	}
 
 	bool SubmitIf(const Core::Config& a_config, bool a_save, std::uint64_t a_gen)
 	{
-		bool taken = false;
-		auto now = [&] {
+		bool          taken = false;
+		std::uint64_t gen = 0;
+		auto          now = [&] {
 			std::scoped_lock lock(gMenuLock);
 			taken = gMenuGen == a_gen;
 			if (taken) {
 				TakeSettings(gMenu, a_config);
 				++gMenuGen;
 			}
+			gen = gMenuGen;
 			return gMenu;
 		}();
 		if (taken || a_save) {
-			Hand(std::move(now), a_save);
+			Hand(std::move(now), a_save, gen);
 		}
 		return taken;
 	}
@@ -385,13 +400,26 @@ namespace Crossfire
 		if (!tasks) {
 			return;
 		}
-		// the disk work here, on the menu's or DevBench's thread; the main thread only takes what was read
+		// the disk work here, on the menu's or DevBench's thread; the main thread only takes what was read - unless a menu change was
+		// made after the read, which the reload would otherwise throw away
+		std::uint64_t at = 0;
+		{
+			std::scoped_lock lock(gMenuLock);
+			at = gMenuGen;
+		}
 		auto loaded = Safe::Guarded("the clash settings read again", std::optional<Loaded>{}, [] { return std::optional<Loaded>(ReadAll()); });
 		if (!loaded) {
 			return;
 		}
-		tasks->AddTask([loaded = std::move(*loaded)]() mutable {
+		tasks->AddTask([loaded = std::move(*loaded), at]() mutable {
 			Safe::Guarded("the clash settings reloaded", [&] {
+				{
+					std::scoped_lock lock(gMenuLock);
+					if (gMenuGen != at) {
+						SKSE::log::info("settings reload skipped: a menu change came after it was read");
+						return;
+					}
+				}
 				Take(std::move(loaded));
 				Wake();
 				SKSE::log::info("settings reloaded from the menu");

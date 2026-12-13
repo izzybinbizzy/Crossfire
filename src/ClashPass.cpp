@@ -108,12 +108,12 @@ namespace Crossfire
 		// thread (NoteGroundHit) and played here on the main thread
 		struct GroundHit
 		{
-			const RE::MagicItem* spell{ nullptr };
-			RE::NiPoint3         at{};
-			RE::NiPoint3         back{};  // the impact's negative velocity: the burst faces where the spell came from
-			RE::ObjectRefHandle  collidee{};
-			std::uint32_t        material{ 0 };
-			std::uintptr_t       projectile{ 0 };
+			RE::FormID          spell{ 0 };  // looked up on the main thread: a spell made in play may be gone by then
+			RE::NiPoint3        at{};
+			RE::NiPoint3        back{};  // the impact's negative velocity: the burst faces where the spell came from
+			RE::ObjectRefHandle collidee{};
+			std::uint32_t       material{ 0 };
+			std::uintptr_t      projectile{ 0 };
 		};
 		std::mutex                                 gGroundLock;
 		std::vector<GroundHit>                     gGroundNoted, gGroundNow;
@@ -433,14 +433,16 @@ namespace Crossfire
 		// a_size: the designs' size by the spells' strength (Core::DesignSize); the burst itself keeps its own
 		// a_back: the share of size and light the burst and its designs keep (StepBack: below 1 under a pair design)
 		bool ShowBurst(RE::Projectile* a_p, const RE::BGSProjectile* a_base, const Info& a_info, Vec3 a_at, std::uint64_t a_pair,
-			const Core::Config& a_cfg, const Info* a_also = nullptr, bool a_design = true, float a_size = 1.0f, float a_back = 1.0f)
+			const Core::Config& a_cfg, const Info* a_also = nullptr, bool a_design = true, float a_size = 1.0f, float a_back = 1.0f,
+			bool a_pairArt = false)
 		{
 			auto*       explosion = BurstOf(a_p, a_base, a_info.element, a_cfg);
 			const char* model = !explosion && a_cfg.standInBursts ? StandInModel(a_info.element) : nullptr;
 			const bool  designs = a_design && a_cfg.designs;
 			const char* art = designs ? ClashArt(a_info.look) : nullptr;
 			const char* also = designs && a_also && a_also->look != a_info.look ? ClashArt(a_also->look) : nullptr;
-			if ((!explosion && !model && !art && !also) || !gBursts.Allow(a_pair)) {
+			// a_pairArt: the pair's own design will play (ShowPair), so this clash has something to show with no other art at all
+			if ((!explosion && !model && !art && !also && !a_pairArt) || !gBursts.Allow(a_pair)) {
 				return false;
 			}
 			if (explosion) {
@@ -506,7 +508,11 @@ namespace Crossfire
 				const Vec3  at{ h.at.x, h.at.y, h.at.z };
 				const float heading = std::atan2(h.back.x, h.back.y);
 				const float ground = GroundBelow(nullptr, at, scale);
-				const auto  look = LookOfSpell(h.spell);
+				const auto* spell = RE::TESForm::LookupByID<RE::MagicItem>(h.spell);
+				if (!spell) {
+					continue;
+				}
+				const auto look = LookOfSpell(spell);
 				if (spellBurst) {
 					Arrive(ModelHere(ClashArt(look.look), at, scale, nullptr, heading), look.color, ground, scale, true);
 				}
@@ -553,14 +559,14 @@ namespace Crossfire
 		// true when it burst where it went
 		// a_also: the other projectile's look, when it dies in the same clash (one burst shows both designs)
 		bool Settle(Entry& a_e, bool a_kill, float a_before, float a_after, Vec3 a_at, std::uint64_t a_pair, const Core::Config& a_cfg, float a_size,
-			const Info* a_also = nullptr, float a_back = 1.0f)
+			const Info* a_also = nullptr, float a_back = 1.0f, bool a_pairArt = false)
 		{
 			auto* p = a_e.ref.get();
 			if (a_e.ghost || !p) {
 				return false;  // a bolt's line kept after its projectile went: immune, nothing to change
 			}
 			if (a_kill) {
-				const bool burst = a_cfg.explosions && ShowBurst(p, a_e.base, a_e.info, a_at, a_pair, a_cfg, a_also, true, a_size, a_back);
+				const bool burst = a_cfg.explosions && ShowBurst(p, a_e.base, a_e.info, a_at, a_pair, a_cfg, a_also, true, a_size, a_back, a_pairArt);
 				KillEntry(a_e, gStats.destroyed);
 				return burst;
 			}
@@ -672,7 +678,7 @@ namespace Crossfire
 		if (!rd.spell || !me || rd.shooter.native_handle() != me) {
 			return;
 		}
-		GroundHit hit{ rd.spell, a_impact->desiredTargetLoc, a_impact->negativeVelocity, a_impact->collidee,
+		GroundHit hit{ rd.spell->GetFormID(), a_impact->desiredTargetLoc, a_impact->negativeVelocity, a_impact->collidee,
 			a_impact->material ? static_cast<std::uint32_t>(a_impact->material->materialID) : 0u, reinterpret_cast<std::uintptr_t>(a_projectile) };
 		{
 			std::scoped_lock lock(gGroundLock);
@@ -734,6 +740,9 @@ namespace Crossfire
 				Struggles::Reset(true);  // held beams get their range back first, while their handles still mean something
 				Reset();                 // off: whatever we remembered is stale when it is switched on again
 			}
+			// a ground hit noted just before the switch went off is never played when it comes back on
+			std::scoped_lock lock(gGroundLock);
+			gGroundNoted.clear();
 			return;
 		}
 		PlayGround(cfg);
@@ -1080,7 +1089,7 @@ namespace Crossfire
 					const Entry& shown = live ? *live : a;
 					const Entry& other = &shown == &a ? b : a;
 					if (ShowBurst(live ? live->ref.get() : nullptr, shown.base, shown.info, c.touch.point, pair, cfg, &other.info, true, size,
-							StepBack(a.info, b.info, cfg))) {
+							StepBack(a.info, b.info, cfg), PairArtOf(a.info, b.info, cfg) != nullptr)) {
 						ShowPair(a.info, b.info, c.touch.point, live ? live->ref.get() : nullptr, live == &a, a.dir, cfg, size);
 					}
 				}
@@ -1114,8 +1123,9 @@ namespace Crossfire
 			RE::Projectile* at = !a.ghost && a.ref ? a.ref.get() : (!b.ghost && b.ref ? b.ref.get() : nullptr);
 			// both destroyed: the first burst carries both designs - the burst limiter would hold the second back
 			const float back = StepBack(a.info, b.info, cfg);
-			const bool  burstA = Settle(a, o.killA, sa, o.strengthA, c.touch.point, pair, cfg, size, o.killB ? &b.info : nullptr, back);
-			const bool  burstB = Settle(b, o.killB, sb, o.strengthB, c.touch.point, pair, cfg, size, o.killA ? &a.info : nullptr, back);
+			const bool  pairArt = PairArtOf(a.info, b.info, cfg) != nullptr;
+			const bool  burstA = Settle(a, o.killA, sa, o.strengthA, c.touch.point, pair, cfg, size, o.killB ? &b.info : nullptr, back, pairArt);
+			const bool  burstB = Settle(b, o.killB, sb, o.strengthB, c.touch.point, pair, cfg, size, o.killA ? &a.info : nullptr, back, pairArt);
 			if (burstA || burstB) {
 				ShowPair(a.info, b.info, c.touch.point, at, !a.ghost && a.ref, a.dir, cfg, size);
 			}
@@ -1197,8 +1207,9 @@ namespace Crossfire
 				const auto       p = player->GetPosition();
 				const Core::Vec3 at{ p.x + a_ahead * std::sin(heading), p.y + a_ahead * std::cos(heading), p.z + a_up };
 				const char*      art = pair.empty() ? ClashArt(look) : PairArtFor(look, pair, pair == "Resonance");
-				Arrive(ModelHere(art, at, size, nullptr, heading), a_color ? a_color : std::optional(Core::LookTint(look)), (std::max)(-a_up, -400.0f),
-					size, pair.empty());
+				// the ground node is in the model's own units: the world offset divided by the scale it is shown at (ModelHere's, clamped)
+				Arrive(ModelHere(art, at, size, nullptr, heading), a_color ? a_color : std::optional(Core::LookTint(look)),
+					(std::max)(-a_up, -400.0f) / Scale(size), size, pair.empty());
 			});
 		});
 		return true;

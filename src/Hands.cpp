@@ -336,6 +336,9 @@ namespace Plugin
 			if (!gLights.empty() || gOwn[0].light || gOwn[1].light) {
 				PutAllBack();
 			}
+			// the published factors go back to neutral too, also when no light was there to put back
+			gFactor[0] = 1.0f;
+			gFactor[1] = 1.0f;
 			HandOn(0, 1.0f);
 			HandOn(1, 1.0f);
 			return;

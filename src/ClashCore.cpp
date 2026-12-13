@@ -1522,6 +1522,12 @@ namespace Crossfire::Core
 			End(a_s, step, StruggleEvent::kCalledOff, false, a_config);
 			return step;
 		}
+		// a Breakpoint shove that reached the hands breaks through now, before this step's push can move the front back (a step
+		// that pushes there itself ends below, the same step)
+		if (std::abs(a_s.balance) >= 1.0f) {
+			End(a_s, step, StruggleEvent::kOverwhelmed, a_s.balance > 0.0f, a_config);
+			return step;
+		}
 		a_s.age += dt;
 		a_s.quietA = a_sight.seenA ? 0.0f : a_s.quietA + dt;
 		a_s.quietB = a_sight.seenB ? 0.0f : a_s.quietB + dt;

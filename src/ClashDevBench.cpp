@@ -102,7 +102,7 @@ namespace Crossfire
 				if (!ShowDesign(look, pair, color, ahead, up, size)) {
 					return DevBenchGlue::Refusal("no such look '" + look + "' or pair '" + pair + "'");
 				}
-				return json{ { "ok", true }, { "look", look }, { "pair", pair }, { "note", "played on the main thread; models / tinted / pairs count it" } };
+				return json{ { "ok", true }, { "look", look }, { "pair", pair }, { "queued", true }, { "note", "queued for the main thread; models (and tinted, when tinted) rising proves it played" } };
 			}
 			if (action == "bar") {
 				RequestBarPreview();

@@ -59,10 +59,12 @@ namespace Plugin
 			out["focus"] = v.focus;
 			out["misfire"] = v.misfire;
 			out["misfires"] = v.misfires;
-			const auto preset = SettingsText::PresetOf(Config());
+			// one copy of the settings for the whole reply, so its labels describe the values it holds
+			const auto s = Config();
+			const auto preset = SettingsText::PresetOf(s);
 			out["preset"] = preset ? SettingsText::kPresets[*preset].name : "Custom";
 			static constexpr const char* kVisualNames[]{ "Full", "Performance" };
-			const auto                   visuals = SettingsText::VisualsOf(Config(), Crossfire::VisualsNow());
+			const auto                   visuals = SettingsText::VisualsOf(s, Crossfire::VisualsNow());
 			out["visuals"] = visuals ? kVisualNames[*visuals] : "Custom";
 			out["lastSchool"] = std::string(Heat::SchoolName(v.last));
 			out["spellPower"] = v.bonus;
@@ -70,7 +72,7 @@ namespace Plugin
 			out["boosted"] = v.boosted;
 			out["enemies"] = v.enemies;
 			out["handLights"] = { { "scaled", h.scaled }, { "heldSteady", h.frozen }, { "own", h.own }, { "owned", h.owned }, { "left", h.factor[0] }, { "right", h.factor[1] } };
-			out["surgeKey"] = SettingsText::KeyName(Config().surgeKey);
+			out["surgeKey"] = SettingsText::KeyName(s.surgeKey);
 			const auto ov = SurgeNow();
 			const auto mk = MarksNow();
 			out["marks"] = { { "alive", mk.alive }, { "made", mk.made }, { "hurt", mk.hurt }, { "size", mk.size } };
@@ -94,8 +96,7 @@ namespace Plugin
 				{ "pull", ov.pull }, { "impacts", ov.impacts }, { "hits", ov.hits }, { "explosions", ov.explosions }, { "hazards", ov.hazards },
 				{ "flares", ov.flares }, { "flashes", ov.flashes }, { "vents", ov.vents }, { "sparks", ov.sparks }, { "effectModels", ov.effectModels }, { "embers", ov.embers },
 				{ "afterglows", ov.afterglows }, { "hitGlows", ov.hitGlows }, { "smoulders", ov.smoulders }, { "copiesSized", ov.copiesSized } };
-			json       settings;
-			const auto s = Config();
+			json settings;
 			for (const auto& k : SettingsText::kKeys) {
 				settings[k.name] = k.get(s);
 			}
@@ -127,7 +128,9 @@ namespace Plugin
 			bool       ok = true;
 			float      number = 0.0f;
 			const auto text = Field(args, "value");
-			const bool haveNumber = !text.empty() && std::from_chars(text.data(), text.data() + text.size(), number).ec == std::errc{} && std::isfinite(number);
+			// the whole value a number: "1junk" is no 1
+			const auto read = text.empty() ? std::from_chars_result{} : std::from_chars(text.data(), text.data() + text.size(), number);
+			const bool haveNumber = !text.empty() && read.ec == std::errc{} && read.ptr == text.data() + text.size() && std::isfinite(number);
 			if (set == "charge" && haveNumber) {
 				BenchSetCharge(number);
 			} else if (set == "heat" && haveNumber) {

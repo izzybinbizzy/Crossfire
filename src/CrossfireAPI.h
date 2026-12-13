@@ -4,14 +4,18 @@
 //
 // For other SKSE plugins: Crossfire tells every plugin listening to it (SKSE's messaging interface,
 // RegisterListener("Crossfire", ...)) about each clash, the moment it is settled, on the game's main thread.
-// Copy this header; it depends on nothing.
+// Copy this header; it depends on nothing. Register once every plugin is loaded (SKSE's kPostLoad message to your own listener),
+// so Crossfire is there to listen to; RegisterListener returns false when it is not installed.
 //
-//   SKSE::GetMessagingInterface()->RegisterListener("Crossfire", [](SKSE::MessagingInterface::Message* a_msg) {
-//       if (a_msg && a_msg->type == CrossfireAPI::kClash && a_msg->dataLen >= sizeof(CrossfireAPI::Clash)) {
-//           const auto* clash = static_cast<const CrossfireAPI::Clash*>(a_msg->data);
-//           ...
-//       }
-//   });
+//   // in your listener, on SKSE::MessagingInterface::kPostLoad:
+//   if (!SKSE::GetMessagingInterface()->RegisterListener("Crossfire", [](SKSE::MessagingInterface::Message* a_msg) {
+//           if (a_msg && a_msg->type == CrossfireAPI::kClash && a_msg->dataLen >= sizeof(CrossfireAPI::Clash)) {
+//               const auto* clash = static_cast<const CrossfireAPI::Clash*>(a_msg->data);
+//               ...
+//           }
+//       })) {
+//       // Crossfire is not installed
+//   }
 //
 // Papyrus gets the mod event "Crossfire_Clash" (see README.md).
 

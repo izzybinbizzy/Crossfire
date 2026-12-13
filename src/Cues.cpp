@@ -73,9 +73,9 @@ namespace Plugin
 				return;
 			}
 			handle.SetVolume(std::clamp(s.soundVolume, 0.0f, 1.0f));
-			// it follows the player, so it stays with the hands that made it
-			if (auto* player = RE::PlayerCharacter::GetSingleton(); player && player->Get3D()) {
-				handle.SetObjectToFollow(player->Get3D());
+			// played where the player stands: a cue lasts a moment, and no node of hers is handed to the audio thread to outlive a rebuild
+			if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+				handle.SetPosition(player->GetPosition());
 			}
 			if (handle.Play()) {
 				++gPlayed;

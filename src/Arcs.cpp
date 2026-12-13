@@ -50,14 +50,16 @@ namespace Plugin
 		ReticleArcsAPI::IReticleArcs* gColorArcs{ nullptr };  // interface 2 (set at post-load, main thread); null before Reticle Arcs 2.0
 		std::atomic<bool>             gOffered{ false };      // gColorArcs is set, for the menu's thread
 		std::atomic<std::uint32_t>    gHeatColor{ 0 };        // the Heat's color now, 0xRRGGBB
-		bool                          gColoring{ false };     // main thread: our color provider is Reticle Arcs' now
+		bool                          gColoring{ false };     // main thread: Heat colors on (our provider set, answering)
+		std::atomic<bool>             gColorWanted{ false };  // the provider's own switch: off, it answers false
 
 		// Reticle Arcs asks this on the main thread for each of its own arcs drawn in an Add-on color: the two spell arcs take
 		// the Heat's; the shout and bow arcs keep the player's own
 		bool SpellArcColor(const ReticleArcsAPI::ColorQuery& a_query, std::uint32_t& a_rgb)
 		{
 			return Safe::Guarded("the Reticle Arcs spell color", false, [&a_query, &a_rgb] {
-				if (a_query.bar != ReticleArcsAPI::Bar::kLeftSpell && a_query.bar != ReticleArcsAPI::Bar::kRightSpell) {
+				if (!gColorWanted.load(std::memory_order_relaxed) ||
+					(a_query.bar != ReticleArcsAPI::Bar::kLeftSpell && a_query.bar != ReticleArcsAPI::Bar::kRightSpell)) {
 					return false;
 				}
 				a_rgb = gHeatColor.load(std::memory_order_relaxed);
@@ -229,12 +231,15 @@ namespace Plugin
 	{
 		gHeatColor.store(HeatColor(a_v), std::memory_order_relaxed);
 		const bool want = gColorArcs && a_s.enabled && a_s.arcColors;
+		gColorWanted.store(want, std::memory_order_relaxed);
 		if (want == gColoring) {
 			return;
 		}
-		// one provider at a time in Reticle Arcs, the last set wins: ours is set only while wanted, and clearing it clears the
-		// slot (Reticle Arcs cannot say whose is current)
-		gColorArcs->SetColorProvider(want ? &SpellArcColor : nullptr);
+		// one provider at a time in Reticle Arcs, the last set wins, and it cannot say whose is current: ours is set when wanted and
+		// never cleared - switched off it answers false (the player's own colors), so another add-on's provider set since is kept
+		if (want) {
+			gColorArcs->SetColorProvider(&SpellArcColor);
+		}
 		gColoring = want;
 		SKSE::log::info("Reticle Arcs' spell arcs: {}", want ? "in the Heat's color" : "back in the player's own colors");
 	}
