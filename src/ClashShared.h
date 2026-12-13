@@ -1,4 +1,4 @@
-// Arcane Overdrive - SKSE plugin: the clashes and spell struggles (Crossfire's code, brought home)
+// Crossfire - SKSE plugin: the clashes and spell struggles
 // Copyright (C) 2026 izzydoingit
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
@@ -16,8 +16,8 @@ namespace Crossfire
 
 	// ------------------------------------------------------------------ ClashSettings.cpp: the files
 	//
-	// Read in this order, each on top of the last: SpellMasteryHeat Clash Rules.ini (shipped: elements, reactions,
-	// exclusions), every SpellMasteryHeat Clash\*.ini (patches, alphabetical), SpellMasteryHeat Clashes.ini (the menu's).
+	// Read in this order, each on top of the last: Crossfire Clash Rules.ini (shipped: elements, reactions,
+	// exclusions), every Crossfire Clash\*.ini (patches, alphabetical), Crossfire Clashes.ini (the menu's).
 	// Live() is the game's main thread's own copy; the menu works on a copy of its own (MenuCopy/Submit), handed over as a
 	// task on the main thread.
 	void                              LoadSettings();                                     // main thread: at data load, and "Reload" in the menu
@@ -27,12 +27,18 @@ namespace Crossfire
 	void                              Submit(const Core::Config& a_config, bool a_save);  // any thread; the rules are kept
 	// Submit, unless the menu's copy changed since a_gen (DevBench, a preset): then false, and a_save writes what is there now
 	bool SubmitIf(const Core::Config& a_config, bool a_save, std::uint64_t a_gen);
-	// the three clash effects the Visuals presets cover (SettingsText kVisuals): designs, the clash light, particle lights
-	[[nodiscard]] std::array<bool, 3>      VisualsNow();                                              // any thread
-	void                                   SetVisuals(const std::array<bool, 3>& a_on, bool a_save);  // any thread
-	void                                   ReloadSoon();                                              // any thread
-	[[nodiscard]] std::vector<std::string> LoadNotes();                                               // any thread: what the last load said (warnings, files read)
-	[[nodiscard]] bool                     Excluded(const RE::TESForm* a_form);                       // main thread
+	// the six clash effects the Visuals presets cover (SettingsText kVisuals): designs, the clash light, particle lights, and the
+	// ground bursts, the surfaces' answers and the bigger Surge ground burst
+	[[nodiscard]] std::array<bool, 6> VisualsNow();                                              // any thread
+	void                              SetVisuals(const std::array<bool, 6>& a_on, bool a_save);  // any thread
+	void                              ReloadSoon();                                              // any thread
+	// any thread: the clashes are switched on (set where the main thread takes the settings) - the Load3D hook wakes the pass only then
+	[[nodiscard]] bool                     ClashesOn() noexcept;
+	[[nodiscard]] bool                     GroundOn() noexcept;                                                                      // any thread: a ground burst may play (the impact hooks' armed read)
+	[[nodiscard]] bool                     BoltsLock() noexcept;                                                                     // any thread: auto lock may aim a bolt (the bolt hook's armed read)
+	void                                   NoteGroundHit(RE::Projectile* a_projectile, const RE::Projectile::ImpactData* a_impact);  // any thread: notes only
+	[[nodiscard]] std::vector<std::string> LoadNotes();                                                                              // any thread: what the last load said (warnings, files read)
+	[[nodiscard]] bool                     Excluded(const RE::TESForm* a_form);                                                      // main thread
 
 	// ------------------------------------------------------------------ ClashClassify.cpp: what a projectile is to Crossfire
 	struct Info
@@ -63,11 +69,18 @@ namespace Crossfire
 	void                            FindStandInBursts();                    // once, at data load: a burst per element for spells with none
 	[[nodiscard]] RE::BGSExplosion* StandInBurst(Core::Element a_element);  // nullptr: none that only shows
 	[[nodiscard]] const char*       StandInModel(Core::Element a_element);  // the model of one that carries harm, or nullptr
-	void                            FindClashArt();                         // once, at data load: meshes\ArcaneOverdrive\Clash<Look>.nif and ClashPair<Pair>.nif that exist
+	void                            FindClashArt();                         // once, at data load: meshes\Crossfire\Clash<Look>.nif and ClashPair<Pair>.nif that exist
 	[[nodiscard]] const char*       ClashArt(Core::Look a_look);            // that mesh (under meshes\), or nullptr
 	[[nodiscard]] const char*       PairArt(std::string_view a_pair);       // a pair's mesh, or nullptr
 	[[nodiscard]] bool              ClashArtReady();                        // the art has been looked up (data load)
-	[[nodiscard]] RE::SpellItem*    FearSpell();                            // null when none was found
+	// what a spell looks like to every effect of ours: its clash design's family and the color it is tinted with
+	struct SpellLook
+	{
+		Core::Look look{ Core::Look::kArcane };
+		Core::Rgb  color{ 255, 255, 255 };
+	};
+	[[nodiscard]] SpellLook      LookOfSpell(const RE::MagicItem* a_spell);  // main thread; kept per spell until ClearInfo
+	[[nodiscard]] RE::SpellItem* FearSpell();                                // null when none was found
 
 	// ------------------------------------------------------------------ ClashPass.cpp: the pass, once a frame
 	void                        Update(float a_delta);  // main thread, from the player's update, only while Awake
@@ -117,9 +130,11 @@ namespace Crossfire
 	// its own explosion, and (a_design) its clash design with `a_also`'s when that looks different
 	bool BurstAt(std::size_t a_entry, Core::Vec3 a_at, std::uint64_t a_pair, const Core::Config& a_config, const Info* a_also = nullptr,
 		bool a_design = true);
+	// a temporary effect of ours (a hand's flare, sparks, embers) takes a spell's color once its mesh has arrived (main thread)
+	void TintArt(RE::BSTempEffectParticle* a_shown, Core::Rgb a_color);
 	// ------------------------------------------------------------------ ClashLights.cpp: the light a design casts (main thread)
 	void LightDesign(RE::NiAVObject* a_root, Core::Rgb a_color, float a_scale, float a_percent);  // hung on the design's mesh
-	// a light that starts at a_fade and fades out over a_seconds on a node that stays (a hand, a hit target) - Overload.cpp's lingering
+	// a light that starts at a_fade and fades out over a_seconds on a node that stays (a hand, a hit target) - Surge.cpp's lingering
 	void LightAfterglow(RE::NiNode* a_node, Core::Rgb a_color, float a_reach, float a_fade, float a_seconds);
 	// the top of the tree a node hangs in: it changes when its actor or cell leaves the world (a parent alone stays)
 	[[nodiscard]] inline const RE::NiAVObject* TopOf(const RE::NiAVObject* a_node) noexcept
@@ -134,7 +149,8 @@ namespace Crossfire
 	[[nodiscard]] std::size_t LightsLit();
 	// DevBench's look at a design: a look's (or a pair's) design played a_ahead in front of the player and a_up above her
 	// feet, turned to her heading and tinted as a clash would; queued for the main thread. False: no such look
-	bool ShowDesign(std::string_view a_look, std::string_view a_pair, std::optional<Core::Rgb> a_color, float a_ahead, float a_up);
+	bool ShowDesign(std::string_view a_look, std::string_view a_pair, std::optional<Core::Rgb> a_color, float a_ahead, float a_up,
+		float a_size = 1.0f);  // a_size: the design's size, as Core::DesignSize gives a clash one
 
 	// ------------------------------------------------------------------ ClashStruggle.cpp: streams that lock (main thread)
 	namespace Struggles
@@ -146,6 +162,7 @@ namespace Crossfire
 		// is not settled as a clash
 		[[nodiscard]] bool TryBegin(const StreamRef& a, const StreamRef& b, Core::Vec3 a_point, const Core::Config& a_config);
 		[[nodiscard]] bool Active();
+		[[nodiscard]] bool Cutting() noexcept;  // any thread: a locked spray is cut now - the spray hooks look only then
 		// a locked spray's hit lands past where the two streams meet: the hook drops it
 		[[nodiscard]] bool FlameHitPastFront(RE::Projectile* a_flame, const RE::NiPoint3& a_at);
 		// the spray is locked in a struggle right now: it picks no target (its damage stops at the meeting point)
@@ -161,17 +178,19 @@ namespace Crossfire
 		float        lead{ 0.0f }, seconds{ 0.0f };
 		std::uint8_t mine{ 0 }, theirs{ 0 };  // elements
 		Core::Rgb    myColor, theirColor;     // each stream's own light color (its design's when it has none)
-		float        shoveAge{ -1.0f };       // the lock's age at your last Overdrive Breakpoint shove, -1 none
+		float        shoveAge{ -1.0f };       // the lock's age at your last Surge Breakpoint shove, -1 none
 		bool         shoveOnBeat{ false };
 		int          mySkill{ 0 }, theirSkill{ 0 };
 		bool         myBreath{ false }, theirBreath{ false };
 		char         school[16]{}, theirSchool[16]{};
 		char         foe[64]{};
+		char         me[64]{};  // the player character's name, copied on the main thread
 		bool         bar{ true };
 		float        barHeight{ 82.0f }, barScale{ 1.0f }, barOpacity{ 0.9f };
 		bool         barNames{ false }, barSkills{ false };
 	};
 	[[nodiscard]] StruggleView StruggleNow();
+	[[nodiscard]] bool         StruggleLive() noexcept;  // any thread: a lock of the player's is on the bar now (one relaxed read)
 
 	// ------------------------------------------------------------------ ClashMenu.cpp: the two pages and the struggle bar
 	void RegisterMenu();
@@ -180,7 +199,7 @@ namespace Crossfire
 
 	// ------------------------------------------------------------------ ClashDevBench.cpp
 	void OfferToDevBench();
-	// ClashDevBench.cpp: the arcaneclash.clash / arcaneclash.struggle events (nothing happens without DevBench)
+	// ClashDevBench.cpp: the crossfireclash.clash / crossfireclash.struggle events (nothing happens without DevBench)
 	void ClashEvent(std::string_view a_elementA, std::string_view a_elementB, bool a_destroyedA, bool a_destroyedB, bool a_yours);
 	void StruggleEvent(std::string_view a_state, std::string_view a_nameA, std::string_view a_nameB, float a_balance, float a_seconds);
 }

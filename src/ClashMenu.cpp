@@ -1,11 +1,11 @@
-// Arcane Overdrive - SKSE plugin: the clashes and spell struggles (Crossfire's code, brought home)
+// Crossfire - SKSE plugin: the clashes and spell struggles
 // Copyright (C) 2026 izzydoingit
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
-// Two pages in Arcane Overdrive's section of SKSE Menu Framework: Clashes and Spell struggles - switches, and a slider where
-// a player tunes by feel; every other number lives in SpellMasteryHeat Clashes.ini, which the menu writes whole. The menu
+// Two pages in Crossfire's section of SKSE Menu Framework: Clashes and Spell struggles - switches, and a slider where
+// a player tunes by feel; every other number lives in Crossfire Clashes.ini, which the menu writes whole. The menu
 // draws off the game's main thread, so it works on a copy of the settings (MenuCopy) and hands each change over as a task on
-// the main thread (Submit). The reaction table is shown, not edited: it lives in SpellMasteryHeat Clash Rules.ini, which a
+// the main thread (Submit). The reaction table is shown, not edited: it lives in Crossfire Clash Rules.ini, which a
 // patch can add to.
 
 #include "ClashShared.h"
@@ -43,6 +43,14 @@ namespace Crossfire
 			static std::unordered_set<std::string> kept;
 			return T(kept.emplace(a_english).first->c_str());
 		}
+
+// a line the translation file carries, though it reaches T() through TS() as a name the core hands over
+#define TR_MARK(x) x
+		// the element, reaction and school names (ClashCore.cpp, ClashStruggle.cpp), listed for the translation file only
+		[[maybe_unused]] constexpr const char* kShownNames[]{ TR_MARK("Fire"), TR_MARK("Frost"), TR_MARK("Shock"), TR_MARK("Poison"),
+			TR_MARK("Arcane"), TR_MARK("Physical"), TR_MARK("Force"), TR_MARK("Pass"), TR_MARK("Clash"), TR_MARK("Annihilate"),
+			TR_MARK("Wins"), TR_MARK("Loses"), TR_MARK("Alteration"), TR_MARK("Conjuration"), TR_MARK("Destruction"),
+			TR_MARK("Illusion"), TR_MARK("Restoration"), TR_MARK("Level"), TR_MARK("Thu'um") };
 
 		namespace Icon = MenuStyle::Icon;
 
@@ -203,11 +211,11 @@ namespace Crossfire
 
 			Heading(Icon::kShield, "Who clashes");
 			{
-				const char* who[]{ T("Everyone's projectiles"), T("Only when yours are involved") };
+				const char* who[]{ T("Everyone's projectiles"), T("Only with the player's") };
 				e.After(ImGuiMCP::Combo(T("Projectiles"), &c.who, who, 2));
-				ImGuiMCP::SetItemTooltip("%s", T("Everyone: two enemy mages' spells can meet too. Yours only: a clash always involves one of your projectiles."));
+				ImGuiMCP::SetItemTooltip("%s", T("Everyone's, or only clashes that involve the player's projectiles."));
 			}
-			Check(e, "Allies pass through", c.ignoreAllies, "Projectiles of people who are not hostile to each other (you and your follower) never clash.");
+			Check(e, "Allies pass through", c.ignoreAllies, "Projectiles of casters on the same side never clash.");
 
 			Heading(Icon::kBolt, "Clash");
 			Check(e, "The survivor is weakened", c.weakenSurvivor, "The one that flies on loses the strength of what it beat.");
@@ -215,17 +223,15 @@ namespace Crossfire
 			Check(e, "Bolts meet", c.boltsMeet, "Two lightning bolts (any one-shot bolt) that cross burst between the casters and both go.");
 
 			Heading(Icon::kTarget, "Auto lock");
-			Check(e, "Auto lock your spells", c.lockYours,
-				"Your bolts fly at the enemy you cast them toward, so they meet theirs in the air. Only when you aim near "
-				"an enemy; with True Directional Movement's target lock on, TDM aims them.");
+			Check(e, "Auto lock the player's spells", c.lockYours,
+				"The player's bolts fly at the enemy aimed near, or at True Directional Movement's locked target.");
 			layout.Beside();
 			Check(e, "Auto lock enemy spells", c.lockOthers, "Every other caster's bolts fly at whoever it fights.");
 			Check(e, "Steer into oncoming spells", c.steer, "A bolt bends toward an enemy spell coming at it that would nearly miss, so the two meet.");
 			layout.Beside();
 			Check(e, "Arrows too", c.lockArrows, "Arrows lock and steer like bolts.");
 			Percent(e, "Head-on catch", c.headOnCatch,
-				"How far apart two bolts flying head on at each other still meet. 100% is the normal reach; "
-				"lower, they must pass closer; higher, a wider miss still clashes. 0% turns it off.");
+				"How wide a near miss between two bolts flying head on still clashes; 0% turns it off.");
 
 			Heading(Icon::kFire, "Effects");
 			Check(e, "Bursts", c.explosions, "A destroyed projectile bursts where it was hit, with its own explosion.");
@@ -235,34 +241,36 @@ namespace Crossfire
 			Check(e, "Stand-in bursts", c.standInBursts, "A spell with no explosion of its own (Firebolt, Ice Spike, Lightning Bolt) bursts the way its element's spells do.");
 			Check(e, "Clash designs", c.designs, "A clash's own effect, drawn for its kind of spell in the spell's color, on top of its burst.");
 			Percent(e, "Clash light", c.clashLight,
-				"The light a clash casts, in the spell's color, flaring and fading with it: it lights the ground "
-				"and the clash's smoke and pieces. 0% turns it off.");
+				"The light a clash casts in the spell's color; 0% turns it off.");
 			Check(e, "Particle lights", c.particleLights,
-				"The burst and its flying pieces light their surroundings as they scatter (ENB's or Community Shaders' particle lights; "
-				"nothing on Vanilla).");
+				"The burst's scattering pieces light the ground (ENB or Community Shaders particle lights).");
 			ImGuiMCP::EndDisabled();
+			Check(e, "Ground bursts", c.groundBursts, "A spell that strikes the ground or a wall bursts there in its own colors.");
+			layout.Beside();
+			Check(e, "The ground answers", c.groundSurfaces, "Stone throws grit, snow ice, water steams and wood splinters where a spell hits.");
+			Check(e, "Bigger in Surge", c.groundSurge, "In Surge a spell's burst on the ground is bigger.");
 
 			ImGuiMCP::EndDisabled();
 
 			Heading(Icon::kList, "What meets what");
-			ImGuiMCP::TextDisabled("%s", T("Row against column. Clash: the stronger wins if it is enough stronger, else both go. Edit SpellMasteryHeat Clash Rules.ini to change."));
+			ImGuiMCP::TextDisabled("%s", T("Row against column. Clash: the stronger wins if it is enough stronger, else both go. Edit Crossfire Clash Rules.ini to change."));
 			DrawTable(c);
 			if (ImGuiMCP::Button(T("Reload the files"))) {
 				ReloadSoon();
 			}
-			ImGuiMCP::SetItemTooltip("%s", T("Read SpellMasteryHeat Clash Rules.ini, the SpellMasteryHeat Clash folder and SpellMasteryHeat Clashes.ini again."));
+			ImGuiMCP::SetItemTooltip("%s", T("Read Crossfire Clash Rules.ini, the Crossfire Clash folder and Crossfire Clashes.ini again."));
 
 			Heading(Icon::kGauge, "This session");
-			Check(e, "Log every clash", c.debugLog, "Write each clash to SpellMasteryHeat.log (Documents\\My Games\\Skyrim Special Edition\\SKSE).");
+			Check(e, "Log every clash", c.debugLog, "Write each clash to Crossfire.log (in the SKSE folder under Documents\\My Games).");
 			auto& s = Counters();
-			ImGuiMCP::TextDisabled(T("%u projectile(s) in range now; %llu clash(es), %llu destroyed, %llu weakened, %llu burst(s), %llu by you"), s.tracked.load(),
+			ImGuiMCP::TextDisabled(T("%u projectile(s) in range now; %llu clash(es), %llu destroyed, %llu weakened, %llu burst(s), %llu by the player"), s.tracked.load(),
 				static_cast<unsigned long long>(s.clashes.load()), static_cast<unsigned long long>(s.destroyed.load()),
 				static_cast<unsigned long long>(s.weakened.load()), static_cast<unsigned long long>(s.explosions.load()),
 				static_cast<unsigned long long>(s.yours.load()));
 			for (const auto& note : LoadNotes()) {
 				ImGuiMCP::TextDisabled("%s", note.c_str());
 			}
-			ImGuiMCP::TextDisabled("%s", T("Every number (sizes, strengths, burst limits, experience) is in SpellMasteryHeat Clashes.ini."));
+			ImGuiMCP::TextDisabled("%s", T("Every number (sizes, strengths, burst limits, experience) is in Crossfire Clashes.ini."));
 		}
 
 		void DrawStruggles()
@@ -273,8 +281,7 @@ namespace Crossfire
 			auto&                 s = e.cfg.struggle;
 
 			Check(e, "Spell struggles", s.enabled,
-				"When sprays, held beams or breath meet head on, they lock together and push. Whoever has the higher magic skill drives the "
-				"meeting point back and breaks through. Off: they pass through each other.");
+				"Sprays, held beams and breath that meet head on lock together and push; the higher magic skill wins.");
 			ImGuiMCP::BeginDisabled(!s.enabled);
 
 			Heading(Icon::kHand, "What locks");
@@ -282,38 +289,37 @@ namespace Crossfire
 			ImGuiMCP::SameLine(layout.column * 0.5f);
 			Check(e, "Beams", s.beams, "Sparks, Lightning Storm and other held beams. A one-shot bolt never locks.");
 			layout.Beside();
-			Check(e, "Breath", s.breath, "Fire and Frost Breath, yours or a dragon's.");
-			Check(e, "Fire and frost lock too", s.opposites, "Fire and frost lock and push like any other pair. Off: they pass through each other.");
+			Check(e, "Breath", s.breath, "Fire and Frost Breath, the player's or a dragon's.");
+			Check(e, "Fire and frost lock too", s.opposites, "Fire and frost lock and push like any other pair.");
 			layout.Beside();
-			Check(e, "Between others", s.betweenOthers, "Two casters neither of whom is you can lock too.");
+			Check(e, "Between others", s.betweenOthers, "Two other casters can lock too.");
 
 			Heading(Icon::kStar, "Who wins");
 			Check(e, "Higher magic skill always wins", s.skillAlwaysWins,
 				"When both cast from a school of magic, the higher skill always pushes through; the rest only changes how fast.");
 			layout.Beside();
-			Check(e, "Surges", s.surge, "A side pushed far back surges once, for a moment.");
-			Check(e, "Overdrive Breakpoint", s.breakpoint,
-				"Release Overdrive while locked: your stream swells and shoves the meeting point toward them, harder on its pulse, and "
-				"pushes twice as hard for the rest of the Overdrive.");
+			Check(e, "Rallies", s.rally, "A side pushed far back rallies once, for a moment.");
+			Check(e, "Surge Breakpoint", s.breakpoint,
+				"Surge released while locked shoves the meeting point toward the foe, harder on the pulse.");
 
 			Heading(Icon::kEye, "The struggle bar");
-			Check(e, "Struggle bar", s.bar, "While you are locked, a bar shows who is pushing, with your Overdrive bar as a ring at your end.");
+			Check(e, "Struggle bar", s.bar, "During a lock, a bar shows who is pushing, with the Surge bar as a ring at the player's end.");
 			layout.Beside();
 			if (ImGuiMCP::Button(T("Preview the bar"))) {
 				RequestBarPreview();
 			}
-			ImGuiMCP::SetItemTooltip("%s", T("Shows the bar for a few seconds: a lock, your Overdrive filling, then released on the pulse."));
-			Check(e, "Names over the bar", s.barNames, "Your name and theirs over the bar.");
+			ImGuiMCP::SetItemTooltip("%s", T("Plays a few seconds of the bar: a lock, the Surge filling, then released on the pulse."));
+			Check(e, "Names over the bar", s.barNames, "Both casters' names over the bar.");
 			layout.Beside();
 			Check(e, "Skills under the bar", s.barSkills, "Both magic skills under the bar.");
 
 			Heading(Icon::kTarget, "Breakthrough");
-			Check(e, "Break the loser's cast", s.breakCast, "The overwhelmed caster's spell breaks and they reel for a moment.");
+			Check(e, "Break the loser's cast", s.breakCast, "The overwhelmed caster's spell breaks for a moment.");
 			layout.Beside();
 			Check(e, "Stagger the loser", s.stagger, "The overwhelmed caster staggers, with the game's own stagger. Not dragons.");
 			Check(e, "Finishers", s.finishers, "A breakthrough that kills throws the body away from the winner. Experimental.");
 			layout.Beside();
-			Check(e, "Messages", s.messages, "A message when you overwhelm someone, they overwhelm you, they give way, or the spells burst between you.");
+			Check(e, "Messages", s.messages, "A message when a lock of the player's ends.");
 
 			ImGuiMCP::EndDisabled();
 
@@ -322,21 +328,21 @@ namespace Crossfire
 			MenuStyle::Status(v.active, v.active ? T("Locked") : T("Free"));
 			if (v.active) {
 				ImGuiMCP::Text(T("Locked with %s: %s %d against %d, %.1f s, the lock %s"), v.foe, T(v.school), v.mySkill, v.theirSkill, v.seconds,
-					v.balance > 0.02f ? T("moving toward them") : (v.balance < -0.02f ? T("moving toward you") : T("even")));
+					v.balance > 0.02f ? T("moving toward the foe") : (v.balance < -0.02f ? T("moving toward the player") : T("even")));
 			} else {
 				ImGuiMCP::TextDisabled("%s", T("Not locked with anyone."));
 			}
 			auto& n = Counters();
-			ImGuiMCP::TextDisabled(T("This session: %llu struggle(s), %llu broken through, %llu won and %llu lost by you, %llu gave way, %llu draw(s)"),
+			ImGuiMCP::TextDisabled(T("This session: %llu struggle(s), %llu broken through, %llu won and %llu lost by the player, %llu gave way, %llu draw(s)"),
 				static_cast<unsigned long long>(n.struggles.load()), static_cast<unsigned long long>(n.overwhelms.load()),
 				static_cast<unsigned long long>(n.won.load()), static_cast<unsigned long long>(n.lost.load()),
 				static_cast<unsigned long long>(n.gaveWay.load()), static_cast<unsigned long long>(n.draws.load()));
-			ImGuiMCP::TextDisabled("%s", T("Every number (weights, magicka, surges, reeling, camera shake) is in SpellMasteryHeat Clashes.ini."));
+			ImGuiMCP::TextDisabled("%s", T("Every number (weights, magicka, rallies, reeling, camera shake) is in Crossfire Clashes.ini."));
 		}
 
-		// ---------------------------------------------------------------- the struggle bar (Overdrive Breakpoint), on the HUD
+		// ---------------------------------------------------------------- the struggle bar (Surge Breakpoint), on the HUD
 		// Crossfire's bar in the game's own meter style: each stream in its spell's color from its end, brightest where they meet
-		// at the compass's diamond, which pulses on the lock's beat (Core::kKnotBeat); your end carries your Overdrive bar as a
+		// at the compass's diamond, which pulses on the lock's beat (Core::kKnotBeat); your end carries your Surge bar as a
 		// ring in the Heat's color. Your release during the lock flashes there and swells your side. Render thread: it reads
 		// only copies (StruggleNow, PlayerView).
 		using ImGuiMCP::ImVec2;
@@ -472,8 +478,8 @@ namespace Crossfire
 			if (gPreviewAsked.exchange(false)) {
 				previewFrom = GetTime();
 			}
-			// nothing to draw and nothing to read: the clash pass asleep (so no lock), no preview, the bar faded out
-			if (alpha <= 0.0f && !Awake() && GetTime() - previewFrom >= kPreview) {
+			// nothing to draw and nothing to read: no lock of the player's, no preview, the bar faded out
+			if (alpha <= 0.0f && !StruggleLive() && GetTime() - previewFrom >= kPreview) {
 				return;
 			}
 			auto         v = StruggleNow();
@@ -481,7 +487,7 @@ namespace Crossfire
 			const double sinceAsked = GetTime() - previewFrom;
 			const bool   preview = !v.active && sinceAsked >= 0.0 && sinceAsked < kPreview;
 			if (preview) {
-				// the menu's sample: a Flames against Frostbite lock, your Overdrive filling, released on the pulse at 2.4 s
+				// the menu's sample: a Flames against Frostbite lock, your Surge filling, released on the pulse at 2.4 s
 				const auto  cfg = MenuCopy().struggle;
 				const auto  t = static_cast<float>(sinceAsked);
 				const float release = 2.0f * Core::kKnotBeat;
@@ -506,7 +512,7 @@ namespace Crossfire
 				std::snprintf(v.theirSchool, sizeof(v.theirSchool), "%s", "Destruction");
 				std::snprintf(v.foe, sizeof(v.foe), "%s", T("Bandit Mage"));
 				me.charge = t < release ? 25.0f + 75.0f * t / release : (std::max)(100.0f - (t - release) * 100.0f / 6.0f, 0.0f);
-				me.state = t < release ? Heat::Meter::State::kBuilding : Heat::Meter::State::kOverdrive;
+				me.state = t < release ? Heat::Meter::State::kBuilding : Heat::Meter::State::kSurge;
 				me.ready = t >= release - 0.4f && t < release;
 				me.stage = Heat::Stage::kHot;
 			}
@@ -539,10 +545,10 @@ namespace Crossfire
 			const Shade  bone{ 0.86f, 0.82f, 0.73f }, cream{ 0.96f, 0.93f, 0.82f }, black{ 0.0f, 0.0f, 0.0f };
 			const Shade  mine = ShadeOf(v.myColor), theirs = ShadeOf(v.theirColor);
 			const double now = GetTime();
-			// your release: how long ago, and your stream swelling while the Overdrive lasts
+			// your release: how long ago, and your stream swelling while the Surge lasts
 			const float since = v.shoveAge >= 0.0f ? v.seconds - v.shoveAge : 1e6f;
-			const bool  overdrive = me.state == Heat::Meter::State::kOverdrive;
-			const float swell = overdrive && since < 1e5f ? Ease(since / 0.25f) : 0.0f;
+			const bool  surge = me.state == Heat::Meter::State::kSurge;
+			const float swell = surge && since < 1e5f ? Ease(since / 0.25f) : 0.0f;
 
 			// the frame: a dark slot between two thin bone lines that fade out toward the ends, as the compass's frame does
 			M::AddRectFilled(dl, ImVec2{ x0 - 2.0f, yc - half - 2.0f }, ImVec2{ x1 + 2.0f, yc + half + 2.0f }, Col(black, 0.62f * a), 2.0f, 0);
@@ -552,7 +558,7 @@ namespace Crossfire
 				M::AddRectFilled(dl, ImVec2{ x0 + 40.0f * k, y - 0.5f }, ImVec2{ x1 - 40.0f * k, y + 0.5f }, solid, 0.0f, 0);
 				M::AddRectFilledMultiColor(dl, ImVec2{ x1 - 40.0f * k, y - 0.5f }, ImVec2{ x1 + 30.0f * k, y + 0.5f }, solid, none, none, solid);
 			}
-			// the two streams; yours swells in your Overdrive and its magicka runs faster
+			// the two streams; yours swells in your Surge and its magicka runs faster
 			DrawStream(dl, x0, split, yc, half + half * 0.9f * swell, mine, a, now, 70.0f * k * (1.0f + 0.6f * swell));
 			DrawStream(dl, x1, split, yc, half, theirs, a, now, 70.0f * k);
 			// the ends: a tick and a small outward chevron, as on the health and magicka meters
@@ -580,7 +586,7 @@ namespace Crossfire
 				M::AddRectFilledMultiColor(dl, ImVec2{ wx, yc - 10.0f * k }, ImVec2{ wx + 10.0f * k, yc + 10.0f * k }, peak, none, none, peak);
 			}
 
-			// your end: your spell's sigil inside your Overdrive bar - a ring filling clockwise from the top in the Heat's color
+			// your end: your spell's sigil inside your Surge bar - a ring filling clockwise from the top in the Heat's color
 			const ImVec2 ring{ x0 - 34.0f * k, yc };
 			Sigil(dl, ring, 12.0f * k, v.mine, mine, a);
 			const Shade heat = ShadeOf(Plugin::HeatColor(me));
@@ -619,7 +625,7 @@ namespace Crossfire
 			};
 			if (v.barNames) {
 				const float size = fs * 1.15f * k;
-				label(T("You"), size, yc - half - 9.0f * k - size, false, { 0.91f, 0.88f, 0.80f });
+				label(v.me, size, yc - half - 9.0f * k - size, false, { 0.91f, 0.88f, 0.80f });
 				label(v.foe, size, yc - half - 9.0f * k - size, true, { 0.91f, 0.88f, 0.80f });
 			}
 			if (v.barSkills) {
@@ -643,8 +649,8 @@ namespace Crossfire
 		if (!SKSEMenuFramework::IsInstalled()) {
 			return;
 		}
-		SKSEMenuFramework::AddSectionItem(T("Clashes"), Render);
-		SKSEMenuFramework::AddSectionItem(T("Spell struggles"), RenderStruggles);
+		SKSEMenuFramework::AddSectionItem(Translation::MenuName("Clashes"), Render);
+		SKSEMenuFramework::AddSectionItem(Translation::MenuName("Spell struggles"), RenderStruggles);
 		SKSEMenuFramework::AddHudElement(RenderBar);
 	}
 }

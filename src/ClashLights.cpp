@@ -1,4 +1,4 @@
-// Arcane Overdrive - SKSE plugin: the clashes and spell struggles (Crossfire's code, brought home)
+// Crossfire - SKSE plugin: the clashes and spell struggles
 // Copyright (C) 2026 izzydoingit
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
@@ -9,55 +9,122 @@
 // Main thread only.
 
 #include "ClashShared.h"
+#include "LightCurve.h"
 #include "LightWords.h"
+#include "SceneTakeOff.h"
 
 namespace Crossfire
 {
 	namespace
 	{
-		constexpr float       kReach = 320.0f;   // units, at 100 % and a burst scale of 1
-		constexpr float       kFade = 2.2f;      // its peak brightness at 100 %
-		constexpr float       kLife = 1.25f;     // seconds: gone well before the design's 2 s
-		constexpr std::size_t kMostLights = 24;  // all of ours at once
-		constexpr std::size_t kMostGlows = 16;   // of them afterglows: the rest kept for clashes
+		constexpr float       kReach = 320.0f;            // units, at 100 % and a burst scale of 1
+		constexpr float       kFade = 2.2f;               // its peak brightness at 100 %
+		constexpr float       kLife = LightCurve::kLife;  // seconds: gone well before the design's 2 s
+		constexpr std::size_t kMostLights = 24;           // all of ours at once
+		constexpr std::size_t kMostGlows = 16;            // of them afterglows: the rest kept for clashes
 
 		struct Lit
 		{
-			RE::NiPointer<RE::NiNode>       root;
-			RE::NiPointer<RE::NiPointLight> light;
-			RE::NiPointer<RE::BSLight>      bs;
-			float                           peak{ 0.0f };
-			float                           age{ 0.0f };
-			bool                            placed{ false };  // its design has been in the world (has had a parent)
-			float                           life{ kLife };
-			bool                            glow{ false };   // an afterglow: it starts at its peak and only fades
-			const RE::NiAVObject*           top{ nullptr };  // an afterglow: the top of its node's tree when hung, only compared
+			RE::NiPointer<RE::NiNode>             root;
+			RE::NiPointer<RE::NiPointLight>       light;
+			RE::NiPointer<RE::BSLight>            bs;
+			RE::NiPointer<RE::NiInterpController> dimmer;  // the game's dimmer moves its fade; none on VR before Address Library 0.295.0
+			float                                 peak{ 0.0f };
+			float                                 age{ 0.0f };
+			bool                                  placed{ false };  // its design has been in the world (has had a parent)
+			float                                 life{ kLife };
+			bool                                  glow{ false };   // an afterglow: it starts at its peak and only fades
+			const RE::NiAVObject*                 top{ nullptr };  // an afterglow: the top of its node's tree when hung, only compared
 		};
 		std::vector<Lit>         gLit;
 		std::atomic<std::size_t> gLitCount{ 0 };  // gLit's size, for DevBench's thread
 
 		using LightWords::Scene;
 
-		// its brightness over its life, 0..1: up in 0.04 s, held to 0.12 s, then easing out to nothing at kLife
-		[[nodiscard]] float Curve(float a_age) noexcept
+		// the game's own dimmer on a light: its fade moved along the keys by the engine, so nothing of ours writes it each frame (the
+		// plugin framework 7a). The calls as CommonLib-NG names them (pull request #477 by ItzIvy05, MIT; our pinned CommonLib has not
+		// got them), the controller set up as Ivy's Baked Goods and Soul Gem Hub set theirs up. On VR the ids are in the Address
+		// Library only from 0.295.0 (Creatures' DimmerReady): with an older one our own fade runs, as a missing id stops the game
+		namespace Dimmer
 		{
-			if (a_age < 0.04f) {
-				return a_age / 0.04f;
+			[[nodiscard]] bool Ready()
+			{
+#ifdef ENABLE_SKYRIM_VR
+				static const bool ready = [] {
+					const bool ok = REL::IDDB::get().IsVRAddressLibraryAtLeastVersion("0.295.0");
+					if (!ok) {
+						SKSE::log::warn("VR Address Library older than 0.295.0: clash lights fade by Crossfire's own code until it is updated");
+					}
+					return ok;
+				}();
+				return ready;
+#else
+				return true;
+#endif
 			}
-			if (a_age < 0.12f) {
-				return 1.0f;
-			}
-			const float u = std::clamp((a_age - 0.12f) / (kLife - 0.12f), 0.0f, 1.0f);
-			return std::pow(1.0f - u, 1.6f);
-		}
 
-		[[nodiscard]] float Glow(float a_age, float a_life) noexcept { return std::pow(1.0f - std::clamp(a_age / a_life, 0.0f, 1.0f), 1.6f); }
+			template <class T>
+			[[nodiscard]] T* Made(REL::RelocationID a_id)
+			{
+				using func_t = T*();
+				REL::Relocation<func_t> func{ a_id };
+				return func();
+			}
+
+			// the keys written into the dimmer's own data, and its clock started again
+			void Play(RE::NiInterpController* a_dimmer, const LightCurve::Keys& a_keys)
+			{
+				auto* interpolator = a_dimmer ? netimmerse_cast<RE::NiFloatInterpolator*>(a_dimmer->GetInterpolator(0)) : nullptr;
+				auto* keys = interpolator && interpolator->floatData ? interpolator->floatData->keys : nullptr;
+				if (!keys) {
+					return;
+				}
+				for (std::uint32_t i = 0; i < LightCurve::kKeys; ++i) {
+					keys[i].SetTime(a_keys[i].time);
+					keys[i].SetValue(a_keys[i].value);
+				}
+				a_dimmer->hiKeyTime = a_keys.back().time;
+				a_dimmer->Start(0.0f);
+			}
+
+			// a dimmer on a_light that plays a_keys once and holds the last (dark) key; nullptr when the game made none or cannot
+			[[nodiscard]] RE::NiPointer<RE::NiInterpController> Hang(RE::NiLight* a_light, const LightCurve::Keys& a_keys)
+			{
+				if (!a_light || !Ready()) {
+					return nullptr;
+				}
+				RE::NiPointer<RE::NiInterpController>  dimmer(Made<RE::NiInterpController>(RELOCATION_ID(72049, 73695)));
+				RE::NiPointer<RE::NiFloatInterpolator> interpolator(Made<RE::NiFloatInterpolator>(RELOCATION_ID(71088, 72686)));
+				RE::NiPointer<RE::NiFloatData>         data(Made<RE::NiFloatData>(RELOCATION_ID(71069, 72667)));
+				if (!dimmer || !interpolator || !data) {
+					return nullptr;
+				}
+				using keys_t = RE::NiFloatKey*(std::uint32_t);
+				using replace_t = void(RE::NiFloatData*, RE::NiFloatKey*, std::uint32_t, RE::NiFloatData::KeyType);
+				REL::Relocation<keys_t>    newKeys{ RELOCATION_ID(72540, 74222) };
+				REL::Relocation<replace_t> replaceAnim{ RELOCATION_ID(71071, 72669) };
+				replaceAnim(data.get(), newKeys(LightCurve::kKeys), LightCurve::kKeys, RE::NiFloatData::KeyType::kLink);
+				interpolator->floatData = data;
+				dimmer->SetInterpolator(interpolator.get(), 0);
+				using Flag = RE::NiTimeController::Flag;
+				dimmer->flags.reset(Flag::kCycleType_Mask);
+				dimmer->flags.set(Flag::kCycleType_Clamp, Flag::kAnimType_AppInit, Flag::kComputeScaledTime);
+				dimmer->frequency = 1.0f;
+				dimmer->phase = 0.0f;
+				dimmer->loKeyTime = 0.0f;
+				dimmer->SetTarget(a_light);
+				Play(dimmer.get(), a_keys);
+				return dimmer;
+			}
+		}
 
 		void LetGo(Lit& a_lit, RE::ShadowSceneNode* a_scene)
 		{
-			if (a_scene && a_lit.bs) {
-				a_scene->RemoveLight(a_lit.bs);
+			if (a_lit.dimmer) {
+				a_lit.dimmer->Stop();
 			}
+			// by its NiLight (his 582): a light Open Shaders' Promote made a shadow caster leaves no caster behind
+			SceneTakeOff::TakeOff(a_scene, a_lit.bs);
 			if (a_lit.light && a_lit.light->parent) {
 				a_lit.light->parent->DetachChild(a_lit.light.get());
 			}
@@ -94,6 +161,7 @@ namespace Crossfire
 					} else {
 						was.ambient = { color.red * 0.1f, color.green * 0.1f, color.blue * 0.1f };
 					}
+					Dimmer::Play(same->dimmer.get(), LightCurve::GlowKeys(same->peak, a_life));
 					return;
 				}
 				if (std::ranges::count_if(gLit, [](const Lit& a_lit) { return a_lit.glow; }) >= static_cast<std::ptrdiff_t>(kMostGlows)) {
@@ -133,7 +201,9 @@ namespace Crossfire
 			if (a_glow) {
 				light->GetLightRuntimeData().fade = a_peak;
 			}
-			gLit.push_back({ RE::NiPointer<RE::NiNode>(a_root), RE::NiPointer<RE::NiPointLight>(light), RE::NiPointer<RE::BSLight>(bs), a_peak, 0.0f,
+			auto dimmer = Dimmer::Hang(light, a_glow ? LightCurve::GlowKeys(a_peak, a_life) : LightCurve::FlashKeys(a_peak));
+			gLit.push_back({ RE::NiPointer<RE::NiNode>(a_root), RE::NiPointer<RE::NiPointLight>(light), RE::NiPointer<RE::BSLight>(bs), std::move(dimmer),
+				a_peak, 0.0f,
 				a_root->parent != nullptr, a_life, a_glow, a_glow ? TopOf(a_root) : nullptr });
 			gLitCount = gLit.size();
 		}
@@ -168,8 +238,12 @@ namespace Crossfire
 				LetGo(a_lit, scene);
 				return true;
 			}
+			// the game's dimmer moves its fade: only a light without one (VR before Address Library 0.295.0) is written here
+			if (a_lit.dimmer) {
+				return false;
+			}
 			auto&       data = a_lit.light->GetLightRuntimeData();
-			const float fade = a_lit.peak * (a_lit.glow ? Glow(a_lit.age, a_lit.life) : Curve(a_lit.age));
+			const float fade = a_lit.peak * (a_lit.glow ? LightCurve::Glow(a_lit.age, a_lit.life) : LightCurve::Flash(a_lit.age));
 			data.fade = fade;
 			if (LightWords::LightLimitFix()) {
 				LightWords::Write(a_lit.light.get(), fade, data.radius.x);  // its cutoff follows its fade, as the hand glow's does

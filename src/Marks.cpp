@@ -1,19 +1,22 @@
-// Arcane Overdrive - SKSE plugin
+// Crossfire - SKSE plugin
 // Copyright (C) 2026 izzydoingit
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
-// The scorch and frost marks (Marks.h has the numbers). On the main thread, in the meters' pass (Meters.cpp's Frame):
-//   - WHERE: while the player's meter is Overheating or in Overdrive, every impact of the player's own fire or frost spell
-//     projectile leaves a mark at its point: the game reports each as it adds it (Projectile::AddImpact, main.cpp), noted here
-//     and acted on next frame. A mark near a live one of the same element refreshes it; the pool is capped, the oldest ends first.
+// The scorch, frost and shock marks (Marks.h has the numbers). On the main thread, in the meters' pass (Meters.cpp's Frame):
+//   - WHERE: while the player's meter is Overheating or in Surge, every impact of the player's own fire, frost or shock
+//     spell projectile leaves a mark at its point: the game reports each as it adds it (Projectile::AddImpact, main.cpp), noted
+//     here and acted on next frame. A mark near a live one of the same element refreshes it; the pool is capped, the oldest ends
+//     first. A mark is as big as the spell that left it (its look and its reach): the spells' growth with the Surge bar.
 //   - THE LOOK: the game's own temporary effect at the point, kept to the mark's own lifetime, with a vanilla hazard's model -
 //     the small burning ground of the fire hazards (Effects\FXFire02New.nif), the ice of the frost hazard (Magic\IceHazard01.nif).
-//     Nothing new is made - no form, no plugin file.
+//     Shock has no hazard model in the game: its mark crackles with our own shock sparks, played again every half second
+//     where it lies (PlaySparksAt). Nothing new is made - no form, no plugin file.
 //   - THE HURT ("Marks hurt", on by default): every tick each mark hurts every actor in its reach who is hostile to the player,
-//     not her teammate or summon and not dead - as her damage (the kill and the hit are hers), its fire or frost resistance
-//     taken off.
+//     not the player's teammate or summon and not dead - as the player's damage (the kill and the hit are the player's), its
+//     fire, frost or shock resistance taken off.
 
 #include "Marks.h"
+#include "Surge.h"
 #include "Plugin.h"
 
 namespace Plugin
@@ -35,9 +38,21 @@ namespace Plugin
 		std::mutex                 gNotedLock;
 		std::vector<NotedImpact>   gNoted;                 // gNotedLock
 		const void*                gLastNoted{ nullptr };  // gNotedLock: compared only, never followed
-		std::atomic<bool>          gOpen{ false };         // Overheating or in Overdrive, marks on: the hook hears only then
+		std::atomic<bool>          gOpen{ false };         // Overheating or in Surge, marks on: the hook hears only then
 		std::atomic<std::uint32_t> gPlayerNative{ 0 };     // her handle, for the hook's thread
 		std::atomic<std::uint32_t> gMade{ 0 }, gHurt{ 0 }, gAlive{ 0 };
+		std::atomic<float>         gSize{ 1.0f };  // the largest alive mark's size, for DevBench
+
+		// a shock mark's crackle: where it lies and when it crackles next (it has no hazard model to keep it alive)
+		struct MarkSparks
+		{
+			RE::NiPoint3       at;
+			RE::TESObjectCELL* cell{ nullptr };
+			float              next{ 0.0f };
+		};
+		std::unordered_map<std::uint32_t, MarkSparks> gCrackles;      // a shock mark's id -> its crackle
+		float                                         gClock = 0.0f;  // the marks' own seconds, for the crackles
+		constexpr int                                 kShock = 3;
 
 		Marks::Rules RulesOf(const Settings& a_s)
 		{
@@ -66,6 +81,7 @@ namespace Plugin
 
 		void EndLook(std::uint32_t a_id)
 		{
+			gCrackles.erase(a_id);
 			if (const auto it = gLooks.find(a_id); it != gLooks.end()) {
 				if (it->second) {
 					it->second->lifetime = it->second->age;  // ends on the game's next update of it
@@ -74,26 +90,50 @@ namespace Plugin
 			}
 		}
 
-		void Show(const Marks::Added& a_added, const RE::NiPoint3& a_at, int a_element, float a_life, RE::TESObjectCELL* a_cell)
+		// a live mark was refreshed, or MarkSeconds changed: the looks' lifetimes are set again (only then - they run with their marks)
+		bool  gLooksMoved = false;
+		float gLooksLife = -1.0f;
+
+		void Show(const Marks::Added& a_added, const RE::NiPoint3& a_at, int a_element, float a_life, RE::TESObjectCELL* a_cell, float a_size)
 		{
 			if (a_added.ended) {
 				EndLook(a_added.ended);
 			}
 			if (!a_added.fresh) {  // a live mark refreshed: its look follows it (UpdateMarks keeps the two lifetimes together)
+				gLooksMoved = true;
+				// a bigger spell grew its reach (Pool::Add keeps the larger size): its burning ground grows with it, once its model is in
+				const auto* mark = gPool.Find(a_added.id);
+				const auto  look = gLooks.find(a_added.id);
+				if (mark && look != gLooks.end() && look->second) {
+					auto* shown = static_cast<RE::BSTempEffectParticle*>(look->second.get());
+					if (auto* object = shown->particleObject.get(); object && object->local.scale < mark->size) {
+						object->local.scale = mark->size;
+					}
+				}
 				return;
 			}
 			++gMade;
 			if (!a_cell) {
 				return;
 			}
+			if (a_element == kShock) {
+				// no hazard model of the game's: it crackles from the next frame on (UpdateMarks)
+				gCrackles[a_added.id] = { a_at, a_cell, gClock };
+				return;
+			}
+			// fire and frost have the game's hazard models; any other element shows none
+			const char* model = a_element == 1 ? kModels[1] : (a_element == 2 ? kModels[2] : nullptr);
+			if (!model) {
+				return;
+			}
 			const RE::NiPoint3 upright{ 0.0f, 0.0f, 0.0f };
-			if (auto* look = RE::BSTempEffectParticle::Spawn(a_cell, a_life, kModels[a_element], upright, a_at, 1.0f, 0, nullptr)) {
+			if (auto* look = RE::BSTempEffectParticle::Spawn(a_cell, a_life, model, upright, a_at, a_size, 0, nullptr)) {
 				gLooks[a_added.id] = RE::NiPointer<RE::BSTempEffect>(look);
 			}
 		}
 
-		// the impacts the game reported since the last frame: the fire and frost ones leave their marks
-		void Capture(RE::PlayerCharacter* a_player, const Marks::Rules& a_r)
+		// the impacts the game reported since the last frame: the fire, frost and shock ones leave their marks, a_size big
+		void Capture(RE::PlayerCharacter* a_player, const Marks::Rules& a_r, float a_size)
 		{
 			static std::vector<NotedImpact> now;  // reused, so a frame allocates nothing
 			now.clear();
@@ -104,12 +144,12 @@ namespace Plugin
 			for (const auto& n : now) {
 				const int element = Read(n.spell).element;
 				// a load door since the impact: its cell is gone, and the mark would end at once anyway (DropElsewhere)
-				if ((element != 1 && element != 2) || (n.cell && !n.cell->IsAttached())) {
+				if (element < 1 || element > kShock || (n.cell && !n.cell->IsAttached())) {
 					continue;
 				}
-				const auto added = gPool.Add(PointOf(n.at), element, a_r, n.place);
+				const auto added = gPool.Add(PointOf(n.at), element, a_r, n.place, a_size);
 				if (added.id) {
-					Show(added, n.at, element, a_r.life, n.cell ? n.cell : a_player->GetParentCell());
+					Show(added, n.at, element, a_r.life, n.cell ? n.cell : a_player->GetParentCell(), a_size);
 				}
 			}
 		}
@@ -137,7 +177,7 @@ namespace Plugin
 			return true;
 		}
 
-		void HurtAround(const std::vector<std::uint32_t>& a_ticked, const Marks::Rules& a_r, const Settings& a_s, bool a_overdrive,
+		void HurtAround(const std::vector<std::uint32_t>& a_ticked, const Marks::Rules& a_r, const Settings& a_s, bool a_surge,
 			RE::PlayerCharacter* a_player)
 		{
 			auto* lists = RE::ProcessLists::GetSingleton();
@@ -148,9 +188,12 @@ namespace Plugin
 			static std::vector<RE::NiPointer<RE::Actor>> actors;
 			static std::vector<std::int8_t>              hurtable;  // -1 not asked yet
 			actors.clear();
-			for (auto& h : lists->highActorHandles) {
-				if (auto a = h.get(); a && a.get() != a_player) {
-					actors.push_back(std::move(a));
+			// every actor loaded near her: the high group the game updates fully, and the middle-high one beside it
+			for (const auto* group : { &lists->highActorHandles, &lists->middleHighActorHandles }) {
+				for (const auto& h : *group) {
+					if (auto a = h.get(); a && a.get() != a_player) {
+						actors.push_back(std::move(a));
+					}
 				}
 			}
 			hurtable.assign(actors.size(), -1);
@@ -159,10 +202,12 @@ namespace Plugin
 				if (!mark) {
 					continue;
 				}
-				const auto resistAv = mark->element == 1 ? RE::ActorValue::kResistFire : RE::ActorValue::kResistFrost;
+				const auto resistAv = mark->element == 1 ? RE::ActorValue::kResistFire :
+				                      mark->element == 2 ? RE::ActorValue::kResistFrost :
+				                                           RE::ActorValue::kResistShock;
 				for (std::size_t i = 0; i < actors.size(); ++i) {
 					auto& a = actors[i];
-					if (!Marks::Inside(mark->at, PointOf(a->GetPosition()), a_r.radius)) {
+					if (!Marks::Inside(mark->at, PointOf(a->GetPosition()), Marks::Reach(*mark, a_r))) {
 						continue;
 					}
 					if (hurtable[i] < 0) {
@@ -172,7 +217,7 @@ namespace Plugin
 						continue;
 					}
 					auto*       av = a->AsActorValueOwner();
-					const float hurt = Marks::Hurt(a_s.markHurtPerSecond, a_r.tick, a_overdrive, av->GetActorValue(resistAv));
+					const float hurt = Marks::Hurt(a_s.markHurtPerSecond, a_r.tick, a_surge, av->GetActorValue(resistAv));
 					if (hurt > 0.0f) {
 						// the player as the attacker: the kill and the hit are hers; the tuned numbers kept (no difficulty scaling)
 						a->DoDamage(hurt, a_player, true);
@@ -208,25 +253,48 @@ namespace Plugin
 		gLastNoted = a_impact;
 	}
 
-	bool MarksAtRest() { return gPool.All().empty() && gLooks.empty() && !gOpen.load(std::memory_order_relaxed); }
+	bool MarksOpen() noexcept { return gOpen.load(std::memory_order_relaxed); }
+
+	bool MarksAtRest() { return gPool.All().empty() && gLooks.empty() && gCrackles.empty() && !gOpen.load(std::memory_order_relaxed); }
+
+	bool MarksQuiet() { return !gOpen.load(std::memory_order_relaxed); }
+
+	float MarksNextChange(const Settings& a_s)
+	{
+		if (gPool.All().empty()) {
+			return std::numeric_limits<float>::max();
+		}
+		// the pass wakes at the first of these and hands UpdateMarks the whole span slept (AdvanceSpan ages it exactly)
+		float next = gPool.SecondsToNext(RulesOf(a_s));
+		for (const auto& [id, c] : gCrackles) {
+			next = (std::min)(next, c.next - gClock);
+		}
+		return next;
+	}
 
 	void UpdateMarks(const MeterView& a_v, const Settings& a_s, float a_dt)
 	{
 		auto* player = RE::PlayerCharacter::GetSingleton();
 		if (!player || !a_s.enabled || !a_s.marks) {
-			ReleaseMarks();
+			// once: nothing is left after the first release (an empty pool reads size 1, as ReleaseMarks leaves it), so a pass
+			// with the marks off costs no lock or clear; an impact a racing hook noted meanwhile is forgotten at the next opening
+			if (!MarksAtRest()) {
+				ReleaseMarks();
+			}
 			return;
 		}
 		const auto r = RulesOf(a_s);
-		const bool overdrive = a_v.state == Heat::Meter::State::kOverdrive;
-		if (overdrive || (a_v.state == Heat::Meter::State::kBuilding && a_v.stage >= Heat::Stage::kOverheating)) {
+		const bool surge = a_v.state == Heat::Meter::State::kSurge;
+		if (surge || (a_v.state == Heat::Meter::State::kBuilding && a_v.stage >= Heat::Stage::kOverheating)) {
 			gPlayerNative = player->GetHandle().native_handle();
 			// opening: a hook that raced the last closing may have left an impact behind
 			if (!gOpen.load(std::memory_order_relaxed)) {
 				ForgetImpacts();
 			}
 			gOpen = true;
-			Capture(player, r);
+			// as big as the player's spells and their impacts are now (UpdateSurge ran earlier this frame: Meters.cpp's order)
+			const float size = a_s.spellGrowth && a_s.impactsGrow ? Surge::ImpactSize(SurgeNow().power, a_s.impactGrowth) : 1.0f;
+			Capture(player, r, size);
 		} else {
 			// below Overheating nothing is captured, and the hook hears nothing
 			if (gOpen.load(std::memory_order_relaxed)) {
@@ -236,28 +304,51 @@ namespace Plugin
 				return;  // nothing to place, age or hurt
 			}
 		}
-		std::vector<std::uint32_t> ended, ticked;
+		// kept from frame to frame so a frame allocates nothing (main thread only)
+		static std::vector<std::uint32_t> ended, ticked;
+		ended.clear();
+		ticked.clear();
 		// a load door or fast travel is no game load: the marks left in another place end here, before any of them can hurt
 		// an actor of this place standing at the same coordinates
 		if (const auto here = PlaceOf(player)) {
-			std::vector<std::uint32_t> elsewhere;
+			static std::vector<std::uint32_t> elsewhere;
+			elsewhere.clear();
 			gPool.DropElsewhere(here, elsewhere);
 			for (const auto id : elsewhere) {
 				EndLook(id);
 			}
 		}
-		gPool.Advance(a_dt, r, ended, ticked);
+		gPool.AdvanceSpan(a_dt, r, ended, ticked);
 		for (const auto id : ended) {
 			EndLook(id);
 		}
-		// each look ends when its mark does, also when MarkSeconds changes while marks live
+		// each shock mark crackles again every half second, as big as it is, while its cell is still loaded
+		gClock += std::isfinite(a_dt) ? std::clamp(a_dt, 0.0f, 60.0f) : 0.0f;
+		for (auto& [id, c] : gCrackles) {
+			if (gClock < c.next) {
+				continue;
+			}
+			c.next = gClock + 0.5f;
+			const auto* mark = gPool.Find(id);
+			if (mark && c.cell && c.cell->IsAttached()) {
+				PlaySparksAt(c.at, c.cell, kShock, 1.6f * mark->size);
+			}
+		}
+		float largest = 1.0f;
 		for (const auto& m : gPool.All()) {
-			if (const auto it = gLooks.find(m.id); it != gLooks.end() && it->second) {
-				it->second->lifetime = it->second->age + std::max(r.life - m.age, 0.0f);
+			largest = (std::max)(largest, m.size);
+		}
+		gSize = largest;
+		// each look ends when its mark does, also when MarkSeconds changes while marks live
+		if (std::exchange(gLooksMoved, false) || r.life != std::exchange(gLooksLife, r.life)) {
+			for (const auto& m : gPool.All()) {
+				if (const auto it = gLooks.find(m.id); it != gLooks.end() && it->second) {
+					it->second->lifetime = it->second->age + std::max(r.life - m.age, 0.0f);
+				}
 			}
 		}
 		if (a_s.markHurt) {
-			HurtAround(ticked, r, a_s, overdrive, player);
+			HurtAround(ticked, r, a_s, surge, player);
 		}
 		gAlive = static_cast<std::uint32_t>(gPool.All().size());
 	}
@@ -268,10 +359,12 @@ namespace Plugin
 			EndLook(m.id);
 		}
 		gLooks.clear();
+		gCrackles.clear();
 		gPool.Clear();
 		ForgetImpacts();
 		gAlive = 0;
+		gSize = 1.0f;
 	}
 
-	MarksView MarksNow() { return { gAlive.load(), gMade.load(), gHurt.load() }; }
+	MarksView MarksNow() { return { gAlive.load(), gMade.load(), gHurt.load(), gSize.load() }; }
 }

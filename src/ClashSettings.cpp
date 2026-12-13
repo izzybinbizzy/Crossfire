@@ -1,12 +1,12 @@
-// Arcane Overdrive - SKSE plugin: the clashes and spell struggles (Crossfire's code, brought home)
+// Crossfire - SKSE plugin: the clashes and spell struggles
 // Copyright (C) 2026 izzydoingit
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
 // The files, Data\SKSE\Plugins\:
-//   SpellMasteryHeat Clash Rules.ini   shipped with the mod: which keywords make which element, what each pair of
+//   Crossfire Clash Rules.ini   shipped with the mod: which keywords make which element, what each pair of
 //                                      elements does to each other, and what never clashes. Hand-edited; never written.
-//   SpellMasteryHeat Clash\*.ini       patches (another mod's spells, say), read in alphabetical order, same sections
-//   SpellMasteryHeat Clashes.ini       the settings, written by the menu (Core::WriteSettings); may also hold rules
+//   Crossfire Clash\*.ini       patches (another mod's spells, say), read in alphabetical order, same sections
+//   Crossfire Clashes.ini       the settings, written by the menu (Core::WriteSettings); may also hold rules
 // Parsing is Core::ParseIni (ClashCore.cpp, tested in tests/); this reads the files, resolves the excluded forms and hands
 // the result to the main thread.
 
@@ -14,51 +14,57 @@
 #include "Guarded.h"
 #include "IniText.h"
 #include "Plugin.h"
+#include "SettingsFile.h"
+
+#include <sstream>
 
 namespace Crossfire
 {
 	namespace
 	{
 		constexpr const char* kDir = "Data/SKSE/Plugins/";
-		constexpr const char* kRules = "Data/SKSE/Plugins/SpellMasteryHeat Clash Rules.ini";
-		constexpr const char* kPatches = "Data/SKSE/Plugins/SpellMasteryHeat Clash";
-		constexpr const char* kSettings = "Data/SKSE/Plugins/SpellMasteryHeat Clashes.ini";
+		constexpr const char* kRules = "Data/SKSE/Plugins/Crossfire Clash Rules.ini";
+		constexpr const char* kPatches = "Data/SKSE/Plugins/Crossfire Clash";
+		constexpr const char* kSettings = "Data/SKSE/Plugins/Crossfire Clashes.ini";
 
-		Core::Config                   gLive;      // main thread only
-		std::unordered_set<RE::FormID> gExcluded;  // main thread only
+		Core::Config gLive;  // main thread only
+		// gLive.enabled for the other threads
+		std::atomic<bool>              gOn{ true };
+		std::atomic<bool>              gGroundOn{ true };   // the clashes on and any of the three ground switches
+		std::atomic<bool>              gBoltsLock{ true };  // the clashes on and either auto-lock switch (main.cpp's bolt hook)
+		std::unordered_set<RE::FormID> gExcluded;           // main thread only
+		// Crossfire Clashes.ini was there at the last load and could not be read whole: no save writes over it
+		std::atomic<bool> gSettingsUnread{ false };
 
 		std::mutex               gMenuLock;  // guards the three below
 		Core::Config             gMenu;
 		std::vector<std::string> gNotes;
 		std::uint64_t            gMenuGen{ 0 };  // counts the changes to gMenu, so a copy can tell it went stale
 
-		[[nodiscard]] bool ReadFile(const std::filesystem::path& a_path, std::string& a_out)
+		// main thread: gLive's switches published for the other threads' hooks, from wherever gLive is taken
+		void Publish()
 		{
-			std::error_code ec;
-			if (!std::filesystem::is_regular_file(a_path, ec)) {
-				return false;
-			}
-			const auto size = std::filesystem::file_size(a_path, ec);
-			if (ec || size > 4u * 1024u * 1024u) {  // a settings file is a few kilobytes; anything this big is not one
-				return false;
-			}
-			std::ifstream in(a_path, std::ios::binary);
-			if (!in) {
-				return false;
-			}
-			a_out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-			return true;
+			gOn.store(gLive.enabled, std::memory_order_relaxed);
+			gGroundOn.store(gLive.enabled && (gLive.groundBursts || gLive.groundSurfaces || gLive.groundSurge), std::memory_order_relaxed);
+			gBoltsLock.store(gLive.enabled && (gLive.lockYours || gLive.lockOthers), std::memory_order_relaxed);
 		}
 
-		void ParseFile(const std::filesystem::path& a_path, Core::Config& a_config, std::vector<std::string>& a_notes)
+		// false: the file is there and could not be read whole (a lock, a cut-short file) - said in the log and the notes, never
+		// taken for no file (the plugin framework, section 3)
+		[[nodiscard]] bool ParseFile(const std::filesystem::path& a_path, Core::Config& a_config, std::vector<std::string>& a_notes)
 		{
-			std::string text;
-			if (!ReadFile(a_path, text)) {
-				return;
+			const auto file = SettingsFile::Whole(a_path);
+			const auto name = Core::PathText(a_path.filename());
+			if (file.Unreadable()) {
+				SKSE::log::warn("{} is there but {}: it is not read this session", name, file.why);
+				a_notes.push_back(std::format("{} is there but {}: not read - fix or delete it, then Reload the files", name, file.why));
+				return false;
+			}
+			if (file.state != SettingsFile::State::kRead) {
+				return true;
 			}
 			std::vector<std::string> warnings;
-			Core::ParseIni(text, a_config, warnings);
-			const auto  name = Core::PathText(a_path.filename());
+			Core::ParseIni(file.text, a_config, warnings);
 			std::string note = "read " + name;
 			if (!warnings.empty()) {
 				note += std::format(" ({} warning(s))", warnings.size());
@@ -68,10 +74,12 @@ namespace Crossfire
 				SKSE::log::warn("{}: {}", name, w);
 				a_notes.push_back(std::format("  {}, {}", name, w));
 			}
+			return true;
 		}
 
-		// the patches folder, in a stable, case-blind order
-		[[nodiscard]] std::vector<std::filesystem::path> Patches()
+		// the patches folder, in a stable, case-blind order. Each entry is looked at with an error code of its own: one the walk
+		// shares would end it at the first file that cannot be looked at, and every patch after it would go unread
+		[[nodiscard]] std::vector<std::filesystem::path> Patches(std::vector<std::string>& a_notes)
 		{
 			std::vector<std::filesystem::path> out;
 			std::error_code                    ec;
@@ -79,9 +87,21 @@ namespace Crossfire
 				return out;
 			}
 			for (std::filesystem::directory_iterator it(kPatches, ec), end; !ec && it != end; it.increment(ec)) {
-				if (IniText::SameText(Core::PathText(it->path().extension()), ".ini") && it->is_regular_file(ec)) {
-					out.push_back(it->path());
+				if (!IniText::SameText(Core::PathText(it->path().extension()), ".ini")) {
+					continue;
 				}
+				std::error_code entry;
+				if (it->is_regular_file(entry)) {
+					out.push_back(it->path());
+				} else if (entry) {
+					const auto name = Core::PathText(it->path().filename());
+					SKSE::log::warn("{} could not be looked at ({}): it is not read this session", name, entry.message());
+					a_notes.push_back(std::format("{} could not be looked at: not read - check the file, then Reload the files", name));
+				}
+			}
+			if (ec) {
+				SKSE::log::warn("the Crossfire Clash folder could not be read to its end ({}): the patches after that point are not read", ec.message());
+				a_notes.push_back("the Crossfire Clash folder could not be read to its end: some patches are not read - check it, then Reload the files");
 			}
 			const auto lower = [](const std::filesystem::path& a_p) {
 				auto s = Core::PathText(a_p.filename());
@@ -132,14 +152,14 @@ namespace Crossfire
 
 		// the rule sections a player may keep in the settings file too ([Elements], [Reactions], [Exclude], read by
 		// LoadSettings): the menu's writer writes only its own sections, so a save carries these over as they were
-		[[nodiscard]] std::string RuleSections(const std::filesystem::path& a_path)
+		[[nodiscard]] std::string RuleSections(const std::string& a_text)
 		{
 			using IniText::SameText;
-			std::ifstream in(a_path, std::ios::binary);
-			std::string   out;
-			std::string   line;
-			bool          keep = false;
-			bool          first = true;
+			std::istringstream in(a_text);
+			std::string        out;
+			std::string        line;
+			bool               keep = false;
+			bool               first = true;
 			while (std::getline(in, line)) {
 				// a hand-saved file may start with a UTF-8 byte order mark: the header behind it is still a header
 				if (std::exchange(first, false) && line.starts_with("\xEF\xBB\xBF")) {
@@ -161,46 +181,95 @@ namespace Crossfire
 
 		void Save(const Core::Config& a_config)
 		{
+			// the menu's thread and DevBench's may both save: one at a time, never on the main thread
+			static std::mutex saving;
+			std::scoped_lock  lock(saving);
+			if (gSettingsUnread.load(std::memory_order_relaxed)) {
+				static std::atomic<bool> told{ false };
+				if (!told.exchange(true)) {
+					SKSE::log::warn("clash settings not saved: {} could not be read whole at the last load, so it is left as it is", kSettings);
+				}
+				return;
+			}
 			const std::filesystem::path path(kSettings);
-			const std::string           rules = RuleSections(path);
-			Plugin::WriteWhole(path, Core::WriteSettings(a_config) + (rules.empty() ? std::string() : '\n' + rules), std::ios::binary);
+			// read again now: the player may have edited its rule sections since the load
+			const auto file = SettingsFile::Whole(path);
+			if (file.Unreadable()) {
+				SKSE::log::warn("clash settings not saved: {} is there but {}", kSettings, file.why);
+				return;
+			}
+			const std::string rules = RuleSections(file.text);
+			if (!Plugin::WriteWhole(path, Core::WriteSettings(a_config) + (rules.empty() ? std::string() : '\n' + rules), std::ios::binary)) {
+				// the clash pages show the notes: a failed save is said there once, beside the log line WriteWhole wrote
+				constexpr std::string_view kNote = "Crossfire Clashes.ini could not be saved; Crossfire.log says why";
+				std::scoped_lock           notes(gMenuLock);
+				if (std::ranges::find(gNotes, kNote) == gNotes.end()) {
+					gNotes.emplace_back(kNote);
+				}
+			}
+		}
+
+		// what the files hold, read on the calling thread (no game call): the main thread takes it with Take
+		struct Loaded
+		{
+			Core::Config             config;
+			std::vector<std::string> notes;
+			bool                     settingsUnread{ false };
+		};
+
+		[[nodiscard]] Loaded ReadAll()
+		{
+			Loaded out;
+			(void)ParseFile(kRules, out.config, out.notes);
+			for (const auto& patch : Patches(out.notes)) {
+				(void)ParseFile(patch, out.config, out.notes);
+			}
+			out.settingsUnread = !ParseFile(kSettings, out.config, out.notes);
+			if (out.settingsUnread) {
+				out.notes.push_back("  the menu's changes are not saved over it this session");
+			}
+			if (out.notes.empty()) {
+				out.notes.push_back(std::string("no settings files found in ") + kDir + "; the defaults apply");
+			}
+			return out;
+		}
+
+		// main thread: the exclusions resolved, the live copy and the menu's copy taken
+		void Take(Loaded a_loaded)
+		{
+			auto& config = a_loaded.config;
+			auto& notes = a_loaded.notes;
+			ResolveExclusions(config, notes);
+			gSettingsUnread.store(a_loaded.settingsUnread, std::memory_order_relaxed);
+			gLive = config;
+			Publish();
+			ClearInfo();
+			{
+				std::scoped_lock lock(gMenuLock);
+				gMenu = config;
+				gNotes = std::move(notes);
+				++gMenuGen;
+			}
+			std::size_t keywords = 0;
+			for (const auto& list : config.keywords) {
+				keywords += list.size();
+			}
+			SKSE::log::info(
+				"settings: {}, who {}, overpower x{}, radius x{} +{}, explosions {}, {} keyword(s), {} exclusion(s) ({} found), "
+				"struggles {}, skill x{}, push {} s",
+				config.enabled ? "on" : "off", config.who, config.overpowerRatio, config.radiusScale, config.radiusBonus,
+				config.explosions ? (config.safeExplosionsOnly ? "safe only" : "all") : "off", keywords, config.exclude.size(), gExcluded.size(),
+				config.struggle.enabled ? "on" : "off", config.struggle.skillWeight, config.struggle.pushTime);
 		}
 	}
 
-	void LoadSettings()
-	{
-		Core::Config             config;
-		std::vector<std::string> notes;
-		ParseFile(kRules, config, notes);
-		for (const auto& patch : Patches()) {
-			ParseFile(patch, config, notes);
-		}
-		ParseFile(kSettings, config, notes);
-		if (notes.empty()) {
-			notes.push_back(std::string("no settings files found in ") + kDir + "; the defaults apply");
-		}
-		ResolveExclusions(config, notes);
-		gLive = config;
-		ClearInfo();
-		{
-			std::scoped_lock lock(gMenuLock);
-			gMenu = config;
-			gNotes = notes;
-			++gMenuGen;
-		}
-		std::size_t keywords = 0;
-		for (const auto& list : config.keywords) {
-			keywords += list.size();
-		}
-		SKSE::log::info(
-			"settings: {}, who {}, overpower x{}, radius x{} +{}, explosions {}, {} keyword(s), {} exclusion(s) ({} found), "
-			"struggles {}, skill x{}, push {} s",
-			config.enabled ? "on" : "off", config.who, config.overpowerRatio, config.radiusScale, config.radiusBonus,
-			config.explosions ? (config.safeExplosionsOnly ? "safe only" : "all") : "off", keywords, config.exclude.size(), gExcluded.size(),
-			config.struggle.enabled ? "on" : "off", config.struggle.skillWeight, config.struggle.pushTime);
-	}
+	void LoadSettings() { Take(ReadAll()); }
 
 	const Core::Config& Live() { return gLive; }
+
+	bool ClashesOn() noexcept { return gOn.load(std::memory_order_relaxed); }
+	bool GroundOn() noexcept { return gGroundOn.load(std::memory_order_relaxed); }
+	bool BoltsLock() noexcept { return gBoltsLock.load(std::memory_order_relaxed); }
 
 	Core::Config MenuCopy()
 	{
@@ -224,30 +293,36 @@ namespace Crossfire
 			if (!tasks) {
 				return;
 			}
-			tasks->AddTask([config = std::move(a_config), a_save]() {
+			// the file is written here, on the thread that changed it: the menu's copy holds every value the main thread takes
+			// (TakeSettings keeps only the rules, which the file's own rule sections carry over), so no disk work is done in the
+			// main thread's task
+			if (a_save) {
+				Safe::Guarded("the clash settings saved", [&a_config] { Save(a_config); });
+			}
+			tasks->AddTask([config = std::move(a_config)]() {
 				Safe::Guarded("the clash settings taken", [&] {
 					const bool wasOn = gLive.enabled;
 					TakeSettings(gLive, config);
+					Publish();
 					ClearInfo();  // a breath shout's spray is priced from ShoutStrength when first seen
 					Wake();
 					if (wasOn != gLive.enabled) {
 						SKSE::log::info("turned {}", gLive.enabled ? "on" : "off");
-					}
-					if (a_save) {
-						Save(gLive);
 					}
 				});
 			});
 		}
 	}
 
-	std::array<bool, 3> VisualsNow()
+	std::array<bool, 6> VisualsNow()
 	{
-		const auto c = MenuCopy();
-		return { c.designs, c.clashLight > 0.0f, c.particleLights };
+		// the six switches only: the whole Config holds the keyword lists, copied on the heap
+		std::scoped_lock lock(gMenuLock);
+		return { gMenu.designs, gMenu.clashLight > 0.0f, gMenu.particleLights, gMenu.groundBursts, gMenu.groundSurfaces,
+			gMenu.groundSurge };
 	}
 
-	void SetVisuals(const std::array<bool, 3>& a_on, bool a_save)
+	void SetVisuals(const std::array<bool, 6>& a_on, bool a_save)
 	{
 		Hand(
 			[&] {
@@ -259,6 +334,9 @@ namespace Crossfire
 				gMenu.designs = a_on[0];
 				gMenu.clashLight = a_on[1] ? before : 0.0f;
 				gMenu.particleLights = a_on[2];
+				gMenu.groundBursts = a_on[3];
+				gMenu.groundSurfaces = a_on[4];
+				gMenu.groundSurge = a_on[5];
 				++gMenuGen;
 				return gMenu;
 			}(),
@@ -303,15 +381,22 @@ namespace Crossfire
 
 	void ReloadSoon()
 	{
-		if (auto* tasks = SKSE::GetTaskInterface()) {
-			tasks->AddTask([]() {
-				Safe::Guarded("the clash settings reloaded", [] {
-					LoadSettings();
-					Wake();
-					SKSE::log::info("settings reloaded from the menu");
-				});
-			});
+		auto* tasks = SKSE::GetTaskInterface();
+		if (!tasks) {
+			return;
 		}
+		// the disk work here, on the menu's or DevBench's thread; the main thread only takes what was read
+		auto loaded = Safe::Guarded("the clash settings read again", std::optional<Loaded>{}, [] { return std::optional<Loaded>(ReadAll()); });
+		if (!loaded) {
+			return;
+		}
+		tasks->AddTask([loaded = std::move(*loaded)]() mutable {
+			Safe::Guarded("the clash settings reloaded", [&] {
+				Take(std::move(loaded));
+				Wake();
+				SKSE::log::info("settings reloaded from the menu");
+			});
+		});
 	}
 
 	bool Excluded(const RE::TESForm* a_form) { return a_form && !gExcluded.empty() && gExcluded.contains(a_form->GetFormID()); }

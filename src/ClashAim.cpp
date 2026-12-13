@@ -1,4 +1,4 @@
-// Arcane Overdrive - SKSE plugin: auto lock - bolts aimed at the foe, and steered into oncoming spells
+// Crossfire - SKSE plugin: auto lock - bolts aimed at the foe, and steered into oncoming spells
 // Copyright (C) 2026 izzydoingit
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
@@ -55,7 +55,8 @@ namespace Crossfire
 			if (!root) {
 				return std::nullopt;
 			}
-			if (auto* chest = root->GetObjectByName("NPC Spine2 [Spn2]")) {
+			static const RE::BSFixedString kChest{ "NPC Spine2 [Spn2]" };
+			if (auto* chest = root->GetObjectByName(kChest)) {
 				return V(chest->world.translate);
 			}
 			return V(a_target->GetPosition()) + Vec3{ 0.0f, 0.0f, 0.7f * a_target->GetHeight() };
@@ -80,7 +81,10 @@ namespace Crossfire
 			for (const auto& h : lists->highActorHandles) {
 				auto  ref = h.get();
 				auto* a = ref.get();
-				if (!a || a == a_player || a->IsDead() || a->IsDisabled()) {
+				// never a follower or one she commands (her summons, her thralls), even one a frenzy turned: no bolt of hers is ever
+				// aimed at her own side - the marks' rule (Marks.cpp Hurtable); a bystander fails the hostility test below
+				if (!a || a == a_player || a->IsDead() || a->IsDisabled() || a->IsPlayerTeammate() ||
+					(a->IsCommandedActor() && a->GetCommandingActor().get() == a_player)) {
 					continue;
 				}
 				// chest height off the position: the skeleton is searched only for the one picked (LockAtLaunch)
@@ -133,7 +137,7 @@ namespace Crossfire
 	{
 		gMainThread = std::this_thread::get_id();  // called at kPostLoad, on the main thread
 		gTdm = static_cast<TDM_API::IVTDM1*>(TDM_API::RequestPluginAPI(TDM_API::InterfaceVersion::V1));
-		SKSE::log::info("auto lock: True Directional Movement {}", gTdm ? "found - its locked target aims your bolts" : "not loaded");
+		SKSE::log::info("auto lock: True Directional Movement {}", gTdm ? "found - its locked target aims the player's bolts" : "not loaded");
 	}
 
 	void TurnProjectile(RE::Projectile* a_p, Vec3 a_dir)

@@ -1,4 +1,4 @@
-// Arcane Overdrive - SKSE plugin: the clashes and spell struggles (Crossfire's code, brought home)
+// Crossfire - SKSE plugin: the clashes and spell struggles
 // Copyright (C) 2026 izzydoingit
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
@@ -812,6 +812,74 @@ namespace Crossfire::Core
 		return i < kLooks ? kTints[i] : Rgb{ 255, 255, 255 };
 	}
 
+	Surface SurfaceOf(std::uint32_t a_materialId) noexcept
+	{
+		switch (a_materialId) {
+		// stone and the ground: broken stone, stairs, heavy stone, gravel, boulders, dirt, sand, mud
+		case 131151687u:
+		case 899511101u:
+		case 1570821952u:
+		case 1886078335u:
+		case 2892392795u:
+		case 3741512247u:
+		case 428587608u:
+		case 1550912982u:
+		case 4283869410u:
+		case 1885326971u:
+		case 3106094762u:
+		case 2168343821u:
+		case 1486385281u:
+			return Surface::kStone;
+		// snow and ice
+		case 398949039u:
+		case 1560365355u:
+		case 873356572u:
+		case 2431524493u:
+			return Surface::kSnow;
+		case 1024582599u:
+		case 3764646153u:
+			return Surface::kWater;
+		// wood, its stairs, light and heavy
+		case 500811281u:
+		case 365420259u:
+		case 1461712277u:
+		case 1803571212u:
+		case 3070783559u:
+			return Surface::kWood;
+		default:
+			return Surface::kPlain;
+		}
+	}
+
+	SurfaceDesign SurfaceDesignOf(Surface a_surface, Look a_spell) noexcept
+	{
+		switch (a_surface) {
+		case Surface::kStone:
+			return { true, Look::kEarth, false, { 150, 140, 130 } };
+		case Surface::kWood:
+			return { true, Look::kPhysical, false, { 140, 100, 60 } };
+		case Surface::kSnow:
+			return { true, Look::kFrost, false, { 235, 240, 255 } };
+		case Surface::kWater:
+			// a frost spell freezes the water; anything else boils it to steam
+			return a_spell == Look::kFrost ? SurfaceDesign{ true, Look::kFrost, false, { 200, 225, 255 } } :
+			                                 SurfaceDesign{ true, Look::kWater, true, { 220, 225, 230 } };
+		case Surface::kPlain:
+		default:
+			return {};
+		}
+	}
+
+	float GroundSize(bool a_surge) noexcept { return a_surge ? 0.75f : 0.4f; }
+
+	float DesignSize(float a_strength) noexcept
+	{
+		if (!std::isfinite(a_strength) || a_strength <= 0.0f) {
+			return 1.0f;
+		}
+		return std::clamp(1.0f + 0.2f * std::log2(a_strength / 41.0f), 0.7f, 1.4f);
+	}
+
 	Look LookOf(const LookFacts& a_facts) noexcept
 	{
 		if (a_facts.arrow) {
@@ -871,30 +939,182 @@ namespace Crossfire::Core
 		return cut == std::string_view::npos ? a_path : a_path.substr(cut + 1);
 	}
 
+	// every two looks that meet have a design of their own (his checklist 1282): `ClashPair<name>.nif`, made with the first
+	// look's caster behind it (its +Y runs from the first look's caster toward the second's)
+	constexpr std::array<PairDesign, 136> kPairDesigns{ {
+		{ Look::kFire, Look::kFrost, "Steam" },
+		{ Look::kFire, Look::kShock, "Plasma" },
+		{ Look::kFrost, Look::kShock, "ShatterStorm" },
+		{ Look::kSun, Look::kShadow, "Eclipse" },
+		{ Look::kFire, Look::kEarth, "Magma" },
+		{ Look::kFrost, Look::kWater, "FlashFreeze" },
+		{ Look::kShock, Look::kWater, "Conduct" },
+		{ Look::kFire, Look::kWind, "FireWhirl" },
+		{ Look::kArcane, Look::kAbsorb, "SiphonMagicka" },
+		{ Look::kSun, Look::kNecrotic, "Consecrate" },
+		{ Look::kAstral, Look::kShadow, "Starless" },
+		{ Look::kFire, Look::kPhysical, "Kindling" },
+		{ Look::kFire, Look::kPoison, "Ignition" },
+		{ Look::kFire, Look::kWater, "Scald" },
+		{ Look::kFrost, Look::kWind, "Blizzard" },
+		{ Look::kShock, Look::kEarth, "Fulgurite" },
+		{ Look::kNecrotic, Look::kArcane, "SoulTrap" },
+		{ Look::kBlood, Look::kAbsorb, "Exsanguinate" },
+		{ Look::kEarth, Look::kForce, "Rubble" },
+		{ Look::kFrost, Look::kAstral, "DiamondDust" },
+		{ Look::kFire, Look::kBlood, "Boil" },
+		{ Look::kFire, Look::kSun, "SolarFlare" },
+		{ Look::kFire, Look::kAstral, "Starfire" },
+		{ Look::kFire, Look::kShadow, "Smother" },
+		{ Look::kFire, Look::kNecrotic, "Pyre" },
+		{ Look::kFire, Look::kArcane, "Runeburn" },
+		{ Look::kFire, Look::kAbsorb, "SiphonFlame" },
+		{ Look::kFire, Look::kForce, "Blowout" },
+		{ Look::kFrost, Look::kPoison, "RimeVenom" },
+		{ Look::kFrost, Look::kBlood, "Bloodfrost" },
+		{ Look::kFrost, Look::kSun, "Thaw" },
+		{ Look::kFrost, Look::kShadow, "BlackIce" },
+		{ Look::kFrost, Look::kNecrotic, "GraveChill" },
+		{ Look::kFrost, Look::kEarth, "FrostHeave" },
+		{ Look::kFrost, Look::kArcane, "Crystalline" },
+		{ Look::kFrost, Look::kAbsorb, "SiphonFrost" },
+		{ Look::kFrost, Look::kPhysical, "Brittle" },
+		{ Look::kFrost, Look::kForce, "Shatterwave" },
+		{ Look::kShock, Look::kPoison, "Ionize" },
+		{ Look::kShock, Look::kBlood, "Galvanic" },
+		{ Look::kShock, Look::kSun, "Thunderlight" },
+		{ Look::kShock, Look::kAstral, "Starstorm" },
+		{ Look::kShock, Look::kShadow, "BlackLightning" },
+		{ Look::kShock, Look::kNecrotic, "Galvanize" },
+		{ Look::kShock, Look::kWind, "Thunderhead" },
+		{ Look::kShock, Look::kArcane, "Feedback" },
+		{ Look::kShock, Look::kAbsorb, "SiphonSpark" },
+		{ Look::kShock, Look::kPhysical, "ArcStrike" },
+		{ Look::kShock, Look::kForce, "Thunderclap" },
+		{ Look::kPoison, Look::kWater, "Dilute" },
+		{ Look::kPoison, Look::kBlood, "Taint" },
+		{ Look::kPoison, Look::kSun, "Purge" },
+		{ Look::kPoison, Look::kAstral, "Cleanse" },
+		{ Look::kPoison, Look::kShadow, "Nightshade" },
+		{ Look::kPoison, Look::kNecrotic, "Plague" },
+		{ Look::kPoison, Look::kWind, "ToxicGust" },
+		{ Look::kPoison, Look::kEarth, "Corrode" },
+		{ Look::kPoison, Look::kArcane, "Neutralize" },
+		{ Look::kPoison, Look::kAbsorb, "SiphonVenom" },
+		{ Look::kPoison, Look::kPhysical, "Envenom" },
+		{ Look::kPoison, Look::kForce, "Disperse" },
+		{ Look::kWater, Look::kBlood, "Bloodwater" },
+		{ Look::kWater, Look::kSun, "Sunshower" },
+		{ Look::kWater, Look::kAstral, "Starwater" },
+		{ Look::kWater, Look::kShadow, "BlackTide" },
+		{ Look::kWater, Look::kNecrotic, "Drowned" },
+		{ Look::kWater, Look::kWind, "Spindrift" },
+		{ Look::kWater, Look::kEarth, "Mire" },
+		{ Look::kWater, Look::kArcane, "Wellspring" },
+		{ Look::kWater, Look::kAbsorb, "SiphonTide" },
+		{ Look::kWater, Look::kPhysical, "Doused" },
+		{ Look::kWater, Look::kForce, "Breaker" },
+		{ Look::kBlood, Look::kSun, "Sanctify" },
+		{ Look::kBlood, Look::kAstral, "BloodMoon" },
+		{ Look::kBlood, Look::kShadow, "Embrace" },
+		{ Look::kBlood, Look::kNecrotic, "Feast" },
+		{ Look::kBlood, Look::kWind, "RedMist" },
+		{ Look::kBlood, Look::kEarth, "Bloodstone" },
+		{ Look::kBlood, Look::kArcane, "Hemomancy" },
+		{ Look::kBlood, Look::kPhysical, "Gore" },
+		{ Look::kBlood, Look::kForce, "Spatter" },
+		{ Look::kSun, Look::kAstral, "Zenith" },
+		{ Look::kSun, Look::kWind, "GoldenDust" },
+		{ Look::kSun, Look::kEarth, "Sunstone" },
+		{ Look::kSun, Look::kArcane, "Radiance" },
+		{ Look::kSun, Look::kAbsorb, "SiphonLight" },
+		{ Look::kSun, Look::kPhysical, "Gilded" },
+		{ Look::kSun, Look::kForce, "Sunburst" },
+		{ Look::kAstral, Look::kNecrotic, "Release" },
+		{ Look::kAstral, Look::kWind, "Stardust" },
+		{ Look::kAstral, Look::kEarth, "Meteor" },
+		{ Look::kAstral, Look::kArcane, "Constellation" },
+		{ Look::kAstral, Look::kAbsorb, "SiphonStars" },
+		{ Look::kAstral, Look::kPhysical, "FallingStar" },
+		{ Look::kAstral, Look::kForce, "Nova" },
+		{ Look::kShadow, Look::kNecrotic, "Wraith" },
+		{ Look::kShadow, Look::kWind, "Nightwind" },
+		{ Look::kShadow, Look::kEarth, "Gravedark" },
+		{ Look::kShadow, Look::kArcane, "Nullify" },
+		{ Look::kShadow, Look::kAbsorb, "SiphonShade" },
+		{ Look::kShadow, Look::kPhysical, "Unseen" },
+		{ Look::kShadow, Look::kForce, "ScatterDark" },
+		{ Look::kNecrotic, Look::kWind, "Wail" },
+		{ Look::kNecrotic, Look::kEarth, "Exhume" },
+		{ Look::kNecrotic, Look::kAbsorb, "SiphonSoul" },
+		{ Look::kNecrotic, Look::kPhysical, "Rot" },
+		{ Look::kNecrotic, Look::kForce, "Banish" },
+		{ Look::kWind, Look::kEarth, "DustDevil" },
+		{ Look::kWind, Look::kArcane, "AetherGale" },
+		{ Look::kWind, Look::kAbsorb, "SiphonGale" },
+		{ Look::kWind, Look::kPhysical, "Deflect" },
+		{ Look::kWind, Look::kForce, "GaleClash" },
+		{ Look::kEarth, Look::kArcane, "Levitate" },
+		{ Look::kEarth, Look::kAbsorb, "DusttoDust" },
+		{ Look::kEarth, Look::kPhysical, "Ricochet" },
+		{ Look::kArcane, Look::kPhysical, "Disintegrate" },
+		{ Look::kArcane, Look::kForce, "Repulse" },
+		{ Look::kAbsorb, Look::kPhysical, "Drain" },
+		{ Look::kAbsorb, Look::kForce, "Tug" },
+		{ Look::kPhysical, Look::kForce, "Swatted" },
+		{ Look::kFire, Look::kFire, "Conflagration" },
+		{ Look::kFrost, Look::kFrost, "IceBloom" },
+		{ Look::kShock, Look::kShock, "ArcBridge" },
+		{ Look::kPoison, Look::kPoison, "Fester" },
+		{ Look::kWater, Look::kWater, "Torrent" },
+		{ Look::kBlood, Look::kBlood, "Gush" },
+		{ Look::kSun, Look::kSun, "Daybreak" },
+		{ Look::kAstral, Look::kAstral, "Conjunction" },
+		{ Look::kShadow, Look::kShadow, "Abyss" },
+		{ Look::kNecrotic, Look::kNecrotic, "Legion" },
+		{ Look::kWind, Look::kWind, "Cyclone" },
+		{ Look::kEarth, Look::kEarth, "Quake" },
+		{ Look::kArcane, Look::kArcane, "Cascade" },
+		{ Look::kAbsorb, Look::kAbsorb, "TugofWar" },
+		{ Look::kPhysical, Look::kPhysical, "Clatter" },
+		{ Look::kForce, Look::kForce, "Shockwave" },
+	} };
+
+	std::span<const PairDesign> PairDesigns() noexcept { return kPairDesigns; }
+
 	std::string_view PairOf(Look a, Look b, bool a_sameSpell) noexcept
 	{
 		if (a_sameSpell) {
 			return "Resonance";
 		}
-		const auto is = [&](Look x, Look y) { return (a == x && b == y) || (a == y && b == x); };
-		if (is(Look::kFire, Look::kFrost)) {
-			return "Steam";
-		}
-		if (is(Look::kFire, Look::kShock)) {
-			return "Plasma";
-		}
-		if (is(Look::kFrost, Look::kShock)) {
-			return "ShatterStorm";
-		}
-		if (is(Look::kSun, Look::kShadow)) {
-			return "Eclipse";
+		for (const auto& d : kPairDesigns) {
+			if ((d.a == a && d.b == b) || (d.a == b && d.b == a)) {
+				return d.name;
+			}
 		}
 		return {};
+	}
+
+	bool PairFromFirst(Look a, Look b) noexcept
+	{
+		for (const auto& d : kPairDesigns) {
+			if (d.a == a && d.b == b) {
+				return true;
+			}
+			if (d.a == b && d.b == a) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	TintMode TintModeOf(std::string_view a_block, float a_red, float a_green, float a_blue) noexcept
 	{
 		const auto ends = [&](std::string_view s) { return a_block.size() >= s.size() && SameText(a_block.substr(a_block.size() - s.size()), s); };
+		// "Own" only as written: a block named Crown (ClashWater's) ends in the same letters and takes the spell's color
+		if (a_block.ends_with("Own")) {
+			return TintMode::kKeep;
+		}
 		if (ends("Hot")) {
 			return TintMode::kHot;
 		}
@@ -916,6 +1136,19 @@ namespace Crossfire::Core
 			v = v * (1.0f - white) + white;
 		}
 		return c;
+	}
+
+	bool SurfaceMatter(std::string_view a_block, TintMode a_mode, bool a_blended) noexcept
+	{
+		return a_blended && a_mode == TintMode::kKeep && !a_block.ends_with("Own");
+	}
+
+	std::array<float, 3> Matter(Rgb a_surface, float a_red, float a_green, float a_blue) noexcept
+	{
+		const auto times = [](float a_own, std::uint8_t a_by) {
+			return (std::isfinite(a_own) ? std::clamp(a_own, 0.0f, 1.0f) : 1.0f) * (static_cast<float>(a_by) / 255.0f);
+		};
+		return { times(a_red, a_surface.r), times(a_green, a_surface.g), times(a_blue, a_surface.b) };
 	}
 
 	// ------------------------------------------------------------------ limiter
@@ -1141,12 +1374,12 @@ namespace Crossfire::Core
 		return p + std::log(mult);
 	}
 
-	float Advantage(const Caster& a, const Caster& b, const StruggleConfig& a_config, bool a_surgeA, bool a_surgeB, bool a_overA, bool a_overB) noexcept
+	float Advantage(const Caster& a, const Caster& b, const StruggleConfig& a_config, bool a_rallyA, bool a_rallyB, bool a_overA, bool a_overB) noexcept
 	{
-		const float surge = std::log(Clamped(a_config.surgePower, kStruggleDefaults.surgePower, 1.0f, 3.0f));
+		const float rally = std::log(Clamped(a_config.rallyPower, kStruggleDefaults.rallyPower, 1.0f, 3.0f));
 		const float over = std::log(Clamped(a_config.breakpointPower, kStruggleDefaults.breakpointPower, 1.0f, 4.0f));
-		const float d = (LogPower(a, a_config) + (a_surgeA ? surge : 0.0f) + (a_overA ? over : 0.0f)) -
-		                (LogPower(b, a_config) + (a_surgeB ? surge : 0.0f) + (a_overB ? over : 0.0f));
+		const float d = (LogPower(a, a_config) + (a_rallyA ? rally : 0.0f) + (a_overA ? over : 0.0f)) -
+		                (LogPower(b, a_config) + (a_rallyB ? rally : 0.0f) + (a_overB ? over : 0.0f));
 		// tanh(d / 2) is (Pa - Pb) / (Pa + Pb); taken on |d| so B over A is exactly the negative, whatever the maths library
 		float lead = std::isnan(d) ? 0.0f : d >= 0.0f ? std::tanh(0.5f * d) :
 		                                                -std::tanh(-0.5f * d);
@@ -1248,10 +1481,9 @@ namespace Crossfire::Core
 		const float dt = std::isfinite(a_dt) && a_dt > 0.0f ? std::min(a_dt, kMaxStep) : 0.0f;
 		// only Begin and Advance write a struggle, but nothing that is not a number may stick
 		a_s.balance = WithinOne(a_s.balance);
-		for (float* f : { &a_s.age, &a_s.quietA, &a_s.quietB, &a_s.timer, &a_s.surgeA, &a_s.surgeB, &a_s.overA, &a_s.overB }) {
+		for (float* f : { &a_s.age, &a_s.quietA, &a_s.quietB, &a_s.timer, &a_s.rallyA, &a_s.rallyB, &a_s.overA, &a_s.overB }) {
 			*f = std::isfinite(*f) ? std::clamp(*f, 0.0f, kNever) : 0.0f;
 		}
-		a_s.nextSpark = std::isfinite(a_s.nextSpark) ? std::clamp(a_s.nextSpark, 0.0f, kSparkEvery) : kSparkEvery;
 		a_s.lead = WithinOne(a_s.lead);
 
 		StruggleStep step;
@@ -1295,25 +1527,25 @@ namespace Crossfire::Core
 		a_s.quietB = a_sight.seenB ? 0.0f : a_s.quietB + dt;
 		const bool both = a_sight.seenA && a_sight.seenB;
 
-		// a side pushed most of the way back surges, once
-		a_s.surgeA = std::max(a_s.surgeA - dt, 0.0f);
-		a_s.surgeB = std::max(a_s.surgeB - dt, 0.0f);
-		if (a_config.surge) {
-			if (!a_s.surgedA && a_s.balance <= -kSurgeAt) {
-				a_s.surgedA = step.surgeA = true;
-				a_s.surgeA = kSurgeTime;
+		// a side pushed most of the way back rallies, once
+		a_s.rallyA = std::max(a_s.rallyA - dt, 0.0f);
+		a_s.rallyB = std::max(a_s.rallyB - dt, 0.0f);
+		if (a_config.rally) {
+			if (!a_s.ralliedA && a_s.balance <= -kRallyAt) {
+				a_s.ralliedA = step.rallyA = true;
+				a_s.rallyA = kRallyTime;
 			}
-			if (!a_s.surgedB && a_s.balance >= kSurgeAt) {
-				a_s.surgedB = step.surgeB = true;
-				a_s.surgeB = kSurgeTime;
+			if (!a_s.ralliedB && a_s.balance >= kRallyAt) {
+				a_s.ralliedB = step.rallyB = true;
+				a_s.rallyB = kRallyTime;
 			}
 		}
 
-		// an Overdrive released during the lock pushes harder until its burst is over
+		// a Surge released during the lock pushes harder until its burst is over
 		a_s.overA = std::max(a_s.overA - dt, 0.0f);
 		a_s.overB = std::max(a_s.overB - dt, 0.0f);
 		const bool over = a_config.breakpoint;
-		a_s.lead = step.lead = Advantage(a, b, a_config, a_config.surge && a_s.surgeA > 0.0f, a_config.surge && a_s.surgeB > 0.0f,
+		a_s.lead = step.lead = Advantage(a, b, a_config, a_config.rally && a_s.rallyA > 0.0f, a_config.rally && a_s.rallyB > 0.0f,
 			over && a_s.overA > 0.0f, over && a_s.overB > 0.0f);
 		// one side unseen for a moment (a gap in its spray): the lock holds where it is
 		if (both) {
@@ -1323,10 +1555,12 @@ namespace Crossfire::Core
 			a_s.balance = std::clamp(a_s.balance + PushRate(a_config) * a_s.lead * pace * pushing, -1.0f, 1.0f);
 			step.drainA = a.paysMagicka ? MagickaDrain(-a_s.balance, a.cost, dt, a_config) : 0.0f;
 			step.drainB = b.paysMagicka ? MagickaDrain(a_s.balance, b.cost, dt, a_config) : 0.0f;
-			a_s.nextSpark -= dt;
-			if (a_s.nextSpark <= 0.0f) {
+			// sparks fall on the lock's own clock, so every second one is the pulse Breakpoint is timed to
+			const auto was = static_cast<int>(std::floor((a_s.age - dt) / kSparkEvery));
+			const auto is = static_cast<int>(std::floor(a_s.age / kSparkEvery));
+			if (is > was && is > 0) {
 				step.spark = true;
-				a_s.nextSpark += kSparkEvery;
+				step.beat = is % 2 == 0;
 			}
 		}
 
@@ -1632,9 +1866,9 @@ namespace Crossfire::Core
 
 		const std::array kSettings{
 			CF_BOOL("General", "Enabled", enabled, "0 turns the clashes off"),
-			CF_INT("General", "Who", who, 0.0f, 1.0f, "0: every projectile can clash; 1: only a clash that involves one of yours"),
+			CF_INT("General", "Who", who, 0.0f, 1.0f, "0: every projectile can clash; 1: only a clash that involves one of the player's"),
 			CF_BOOL("General", "IgnoreAllies", ignoreAllies, "projectiles of shooters who are not hostile to each other pass through each other"),
-			CF_FLOAT("General", "MaxDistance", maxDistance, 500.0f, 30000.0f, "projectiles further than this from you are left alone (units; 70 is a metre)"),
+			CF_FLOAT("General", "MaxDistance", maxDistance, 500.0f, 30000.0f, "projectiles further than this from the player are left alone (units; 70 is a metre)"),
 			CF_FLOAT("Hits", "RadiusScale", radiusScale, 0.1f, 10.0f, "times each projectile's own collision radius"),
 			CF_FLOAT("Hits", "RadiusBonus", radiusBonus, 0.0f, 200.0f, "units added to every projectile's radius, so a shot does not have to be perfect"),
 			CF_FLOAT("Hits", "MinRadius", minRadius, 0.0f, 100.0f, "no projectile is smaller than this"),
@@ -1651,18 +1885,18 @@ namespace Crossfire::Core
 			CF_FLOAT("Clash", "ArrowScale", tuning.arrowScale, 0.0f, 100.0f, "an arrow's strength per point of its damage"),
 			CF_FLOAT("Clash", "ShoutStrength", tuning.shoutStrength, 0.0f, 100000.0f, "every shout's strength (shouts cost no magicka)"),
 			CF_FLOAT("Clash", "MinSpellStrength", tuning.minSpellStrength, 0.0f, 1000.0f, "no spell is weaker than this"),
-			CF_BOOL("Struggle", "Struggles", struggle.enabled, "when enemy sprays, held beams or breath meet, they lock together and push (0: they pass through each other)"),
+			CF_BOOL("Struggle", "Struggles", struggle.enabled, "when enemy sprays, held beams or breath meet, the two lock together and push (0: the streams pass through each other)"),
 			CF_BOOL("Struggle", "LockSprays", struggle.sprays, "Flames, Frostbite and other sprays lock"),
 			CF_BOOL("Struggle", "LockBeams", struggle.beams, "Sparks, Lightning Storm and other held beams lock (a one-shot bolt never does)"),
-			CF_BOOL("Struggle", "LockBreath", struggle.breath, "Fire and Frost Breath, yours or a dragon's, lock with breath, sprays and beams"),
+			CF_BOOL("Struggle", "LockBreath", struggle.breath, "Fire and Frost Breath, the player's or a dragon's, lock with breath, sprays and beams"),
 			CF_BOOL("Struggle", "OppositesLock", struggle.opposites, "opposites that would cancel each other (Fire and Frost) lock like any other pair"),
 			CF_BOOL("Struggle", "BeamsStop", struggle.beamsStop, "a locked beam is cut short at the meeting point (experimental)"),
-			CF_BOOL("Struggle", "NPCStruggles", struggle.betweenOthers, "two enemies of each other (your follower and a necromancer) can lock too"),
+			CF_BOOL("Struggle", "NPCStruggles", struggle.betweenOthers, "two enemies of each other (a follower and a necromancer) can lock too"),
 			CF_BOOL("Struggle", "CreatureStruggles", struggle.creatures, "atronachs, hagravens, draugr and other creatures that cast a spray or beam take part"),
 			CF_FLOAT("Struggle", "MinDistance", struggle.minGap, 0.0f, 300.0f, "casters whose hands are closer than this do not lock (units; 70 is a metre)"),
 			CF_FLOAT("Struggle", "StruggleChance", struggle.chance, 0.0f, 100.0f, "chance (percent) two casters lock when their streams meet, rolled once each time"),
 			CF_FLOAT("Struggle", "DragonChance", struggle.dragonChance, 0.0f, 100.0f, "the lock chance when one side is a dragon (0: never with dragons)"),
-			CF_FLOAT("Struggle", "PushTime", struggle.pushTime, 1.0f, 30.0f, "seconds for a caster twice as strong to push from where they met to the other's hands"),
+			CF_FLOAT("Struggle", "PushTime", struggle.pushTime, 1.0f, 30.0f, "seconds for a caster twice as strong to push from where the streams met to the other's hands"),
 			CF_FLOAT("Struggle", "MaxStruggleTime", struggle.maxTime, 0.0f, 60.0f, "seconds; when time runs out, whoever is ahead breaks through (0: no limit)"),
 			CF_BOOL("Power", "SkillAlwaysWins", struggle.skillAlwaysWins, "when both cast from a school of magic, the higher skill always pushes through"),
 			CF_INT("Power", "SkillSource", struggle.skillSource, 0.0f, 2.0f, "which skill counts as a caster's magic level: 0 the spell's own school, 1 the best school, 2 the average of the five"),
@@ -1673,56 +1907,60 @@ namespace Crossfire::Core
 			CF_FLOAT("Power", "DualCastBonus", struggle.dualBonus, 1.0f, 3.0f, "extra push for a dual cast, a staff, or streaming with both hands at once"),
 			CF_FLOAT("Power", "BreathStrength", struggle.breathStrength, 1.0f, 500.0f, "what a breath counts as: a spell of this magicka cost (Flames is about 14)"),
 			CF_FLOAT("Power", "ShoutWordBonus", struggle.wordBonus, 0.0f, 1.0f, "each word of a breath shout past the first adds this share of push"),
-			CF_FLOAT("Power", "EnemyPower", struggle.enemyPower, 0.25f, 4.0f, "how hard whoever struggles against you pushes (above 1 is harder)"),
+			CF_FLOAT("Power", "EnemyPower", struggle.enemyPower, 0.25f, 4.0f, "how hard whoever struggles against the player pushes (above 1 is harder)"),
 			CF_FLOAT("Power", "DragonPower", struggle.dragonPower, 0.25f, 4.0f, "how hard a dragon's breath pushes"),
 			CF_FLOAT("Power", "MagickaPressure", struggle.magickaPressure, 0.0f, 3.0f, "the caster being pushed back pays extra magicka, more the further back (0: only the spell's own cost)"),
-			CF_BOOL("Power", "Surge", struggle.surge, "once per struggle, a caster pushed most of the way back surges for 3 seconds"),
-			CF_FLOAT("Power", "SurgePower", struggle.surgePower, 1.0f, 3.0f, "how much harder a surging caster pushes"),
-			CF_BOOL("Power", "Breakpoint", struggle.breakpoint, "Overdrive released during a lock shoves the meeting point toward the other caster (Overdrive Breakpoint)"),
+			CF_BOOL("Power", "Rally", struggle.rally, "once per struggle, a caster pushed most of the way back rallies for 3 seconds"),
+			CF_FLOAT("Power", "RallyPower", struggle.rallyPower, 1.0f, 3.0f, "how much harder a rallying caster pushes"),
+			CF_BOOL("Power", "Breakpoint", struggle.breakpoint, "Surge released during a lock shoves the meeting point toward the other caster (Surge Breakpoint)"),
 			CF_FLOAT("Power", "BreakpointShove", struggle.breakpointShove, 0.0f, 1.0f, "how far it moves: the share of the way from where the streams met to their hands"),
-			CF_FLOAT("Power", "BreakpointBeat", struggle.breakpointBeat, 1.0f, 3.0f, "times that, released on a pulse of the meeting point (the struggle bar shows the pulse)"),
-			CF_FLOAT("Power", "BreakpointPower", struggle.breakpointPower, 1.0f, 4.0f, "how much harder you push for the rest of that Overdrive"),
+			CF_FLOAT("Power", "BreakpointBeat", struggle.breakpointBeat, 1.0f, 3.0f, "times that, released on a pulse of the meeting point (the lock flashes and thumps on each pulse, and the struggle bar shows it too)"),
+			CF_FLOAT("Power", "BreakpointPower", struggle.breakpointPower, 1.0f, 4.0f, "how much harder the player pushes for the rest of that Surge"),
 			CF_BOOL("Aftermath", "BreakCast", struggle.breakCast, "the overwhelmed caster's spell is interrupted, in the hand that lost"),
-			CF_FLOAT("Aftermath", "BreakTime", struggle.breakTime, 0.0f, 5.0f, "seconds the overwhelmed caster reels: any spray or beam they cast in that time fizzles"),
+			CF_FLOAT("Aftermath", "BreakTime", struggle.breakTime, 0.0f, 5.0f, "seconds the overwhelmed caster reels: any spray or beam cast in that time fizzles"),
 			CF_BOOL("Aftermath", "StaggerLoser", struggle.stagger, "the overwhelmed caster staggers, with the game's own stagger (not dragons)"),
-			CF_BOOL("Aftermath", "StaggerPlayer", struggle.staggerPlayer, "you also stagger when you are overwhelmed"),
+			CF_BOOL("Aftermath", "StaggerPlayer", struggle.staggerPlayer, "the player staggers too when overwhelmed"),
 			CF_FLOAT("Aftermath", "StaggerStrength", struggle.staggerStrength, 0.0f, 1.0f, "how hard the stagger is (a clearer win staggers harder)"),
 			CF_FLOAT("Aftermath", "OverwhelmDamage", struggle.overwhelmDamage, 0.0f, 5.0f, "an extra hit on the overwhelmed caster, about two seconds of the winning stream (0: none)"),
 			CF_BOOL("Aftermath", "Finishers", struggle.finishers, "a breakthrough that kills throws the body away from the winner (experimental)"),
 			CF_FLOAT("Aftermath", "FinisherForce", struggle.finisherForce, 0.0f, 20.0f, "how hard the body is thrown"),
-			CF_BOOL("Aftermath", "Intimidate", struggle.intimidate, "when you break through and kill, nearby enemies of lower level than your victim are frightened"),
-			CF_FLOAT("Aftermath", "StruggleXP", struggle.xp, 0.0f, 200.0f, "skill experience in your spell's school each time you overwhelm someone, doubled if it kills (0: none)"),
-			CF_BOOL("Aftermath", "StruggleMessages", struggle.messages, "a message when you overwhelm someone, they overwhelm you, they give way, or the spells burst between you"),
-			CF_BOOL("Show", "LockBursts", struggle.lockBursts, "bursts where streams lock, now and then while they grind, and where one breaks"),
-			CF_FLOAT("Show", "CameraShake", struggle.cameraShake, 0.0f, 1.0f, "a kick when your stream locks, a rumble as the lock nears you, a jolt on a breakthrough (0: off)"),
-			CF_BOOL("Show", "StruggleBar", struggle.bar, "while you are locked, a bar shows who is pushing (needs SKSE Menu Framework)"),
+			CF_BOOL("Aftermath", "Intimidate", struggle.intimidate, "when the player breaks through and kills, nearby enemies of lower level than the one killed are frightened"),
+			CF_FLOAT("Aftermath", "StruggleXP", struggle.xp, 0.0f, 200.0f, "skill experience in the spell's school each time the player overwhelms someone, doubled if it kills (0: none)"),
+			CF_BOOL("Aftermath", "StruggleMessages", struggle.messages, "a message when a lock of the player's ends"),
+			CF_BOOL("Show", "LockBursts", struggle.lockBursts, "bursts where streams lock, now and then while the two grind, and where one breaks"),
+			CF_FLOAT("Show", "CameraShake", struggle.cameraShake, 0.0f, 1.0f, "a kick when the player's stream locks, a rumble as the lock nears the player, a jolt on a breakthrough (0: off)"),
+			CF_BOOL("Show", "StruggleBar", struggle.bar, "during a lock of the player's, a bar shows who is pushing (needs SKSE Menu Framework)"),
 			CF_FLOAT("Show", "BarHeight", struggle.barHeight, 0.0f, 100.0f, "how far down the screen the bar sits (percent)"),
 			CF_FLOAT("Show", "BarScale", struggle.barScale, 0.5f, 2.0f, "how big the bar is"),
 			CF_FLOAT("Show", "BarOpacity", struggle.barOpacity, 0.1f, 1.0f, "how solid the bar is"),
-			CF_BOOL("Show", "BarNames", struggle.barNames, "your name and theirs over the bar"),
+			CF_BOOL("Show", "BarNames", struggle.barNames, "both casters' names over the bar"),
 			CF_BOOL("Show", "BarSkills", struggle.barSkills, "both magic skills under the bar"),
 			CF_BOOL("Effects", "Explosions", explosions, "a destroyed projectile bursts where it was hit, with its own explosion"),
 			CF_BOOL("Effects", "SafeExplosionsOnly", safeExplosionsOnly, "skip an explosion that would do more than show (damage, an enchantment, a push, something it spawns)"),
 			CF_BOOL("Effects", "StandInBursts", standInBursts, "a spell with no explosion of its own (Firebolt, Ice Spike, Lightning Bolt) bursts as its element's spells do"),
 			CF_FLOAT("Effects", "BurstScale", burstScale, 0.5f, 3.0f, "how big a clash's burst is"),
 			CF_BOOL("Effects", "Designs", designs, "a clash's own effect, drawn for its kind of spell in its color, on top of its burst"),
+			CF_BOOL("Effects", "DesignsBySize", designsBySize, "a clash's own effect is bigger for stronger spells and smaller for weak ones"),
+			CF_BOOL("Effects", "GroundBursts", groundBursts, "the player's spell striking the ground or a wall bursts there in its own colors"),
+			CF_BOOL("Effects", "GroundSurfaces", groundSurfaces, "that burst answers the surface: stone throws grit, snow ice, water steams, wood splinters"),
+			CF_BOOL("Effects", "GroundSurge", groundSurge, "in Surge the ground burst is bigger"),
 			CF_FLOAT("Effects", "ClashLight", clashLight, 0.0f, 300.0f, "percent: the light a clash's design casts on the ground and on its smoke and pieces (0 = none)"),
 			CF_BOOL("Effects", "ParticleLights", particleLights, "the designs' bursts and flying pieces light their surroundings with ENB's or Community Shaders' particle lights"),
 			CF_INT("Effects", "MaxExplosionsPerFrame", maxExplosionsPerFrame, 0.0f, 32.0f, "at most this many bursts in one frame"),
 			CF_FLOAT("Effects", "ExplosionCooldown", explosionCooldown, 0.0f, 5.0f, "seconds between bursts for the same two shooters (sprays clash many times a second)"),
 			CF_INT("Effects", "MaxContactsPerFrame", maxContactsPerFrame, 1.0f, 512.0f, "at most this many clashes are settled in one frame"),
-			CF_FLOAT("Player", "SkillXP", skillXP, 0.0f, 1000.0f, "skill experience when one of your projectiles destroys an enemy's, at most once every half second (0: none)"),
-			CF_BOOL("AutoLock", "LockYours", lockYours, "your bolts fly at the enemy they are cast toward"),
+			CF_FLOAT("Player", "SkillXP", skillXP, 0.0f, 1000.0f, "skill experience when one of the player's projectiles destroys an enemy's, at most once every half second (0: none)"),
+			CF_BOOL("AutoLock", "LockYours", lockYours, "the player's bolts fly at the enemy aimed near"),
 			CF_BOOL("AutoLock", "LockOthers", lockOthers, "every other caster's bolts fly at whoever it fights"),
 			CF_BOOL("AutoLock", "SteerIntoSpells", steer, "a bolt turns into an oncoming enemy spell that would nearly miss it"),
 			CF_BOOL("AutoLock", "LockArrows", lockArrows, "arrows lock and steer too"),
 			CF_FLOAT("AutoLock", "LockCone", lockCone, 1.0f, 60.0f, "degrees: a bolt aimed further off its target than this keeps its own aim"),
 			CF_FLOAT("AutoLock", "LockRange", lockRange, 200.0f, 10000.0f, "a target further away than this is not locked onto (units; 70 is a metre)"),
 			CF_FLOAT("AutoLock", "SteerRange", steerRange, 50.0f, 2000.0f, "how near an oncoming spell must be before a bolt turns into it"),
-			CF_FLOAT("AutoLock", "SteerCone", steerCone, 1.0f, 45.0f, "degrees: both spells must fly within this of the line between them"),
+			CF_FLOAT("AutoLock", "SteerCone", steerCone, 1.0f, 45.0f, "degrees: both spells must fly within this of the line joining the two"),
 			CF_FLOAT("AutoLock", "SteerTurn", steerTurn, 10.0f, 720.0f, "degrees a second a bolt can turn while it steers"),
-			CF_BOOL("Events", "ModEvents", modEvents, "send the Papyrus mod event ArcaneOverdrive_Clash"),
-			CF_BOOL("Debug", "Log", debugLog, "write every clash to SpellMasteryHeat.log"),
+			CF_BOOL("Events", "ModEvents", modEvents, "send the Papyrus mod event Crossfire_Clash"),
+			CF_BOOL("Debug", "Log", debugLog, "write every clash to Crossfire.log"),
 		};
 #undef CF_BOOL
 #undef CF_INT
@@ -2030,8 +2268,8 @@ namespace Crossfire::Core
 	std::string WriteSettings(const Config& a_config)
 	{
 		std::string out =
-			"; Arcane Overdrive's clashes and spell struggles - written by its menu (SKSE Menu Framework). Rules (elements,\n"
-			"; reactions, exclusions) are in SpellMasteryHeat Clash Rules.ini, which the menu never writes.\n";
+			"; Crossfire's clashes and spell struggles - written by its menu (SKSE Menu Framework). Rules (elements,\n"
+			"; reactions, exclusions) are in Crossfire Clash Rules.ini, which the menu never writes.\n";
 		for (const auto sec : kSettingSections) {
 			out += "\n[";
 			out += sec;

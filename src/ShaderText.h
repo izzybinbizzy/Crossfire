@@ -1,0 +1,191 @@
+// What a shader file's code holds, read the way the shader compiler reads it (master: Tools\Shared Plugin Code, every copy kept equal
+// by shared code sync.py). Game-free: ShaderTextChecks.h runs it off the game.
+// Copyright (C) 2026 izzydoingit
+// GPL-3.0-or-later; see LICENSE.
+
+#pragma once
+
+#include <cctype>
+#include <cstddef>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ShaderText
+{
+	namespace Detail
+	{
+		[[nodiscard]] inline bool Ident(char a_c) noexcept { return std::isalnum(static_cast<unsigned char>(a_c)) != 0 || a_c == '_'; }
+
+		[[nodiscard]] inline std::string_view TrimFront(std::string_view a_s) noexcept
+		{
+			while (!a_s.empty() && std::isspace(static_cast<unsigned char>(a_s.front()))) {
+				a_s.remove_prefix(1);
+			}
+			return a_s;
+		}
+
+		enum class Cond
+		{
+			kFalse,  // a plain 0: the compiler leaves the branch out
+			kTrue,   // a plain nonzero number: the branch is in, and every later branch of the block out
+			kMaybe   // anything else (a name, defined(), 0 || 1): the branch may be in, so its code counts
+		};
+
+		[[nodiscard]] inline Cond Judge(std::string_view a_expr) noexcept
+		{
+			a_expr = TrimFront(a_expr);
+			while (!a_expr.empty() && std::isspace(static_cast<unsigned char>(a_expr.back()))) {
+				a_expr.remove_suffix(1);
+			}
+			if (a_expr.empty()) {
+				return Cond::kMaybe;
+			}
+			for (const char c : a_expr) {
+				if (c < '0' || c > '9') {
+					return Cond::kMaybe;
+				}
+			}
+			return a_expr.find_first_not_of('0') == std::string_view::npos ? Cond::kFalse : Cond::kTrue;
+		}
+
+		struct Frame
+		{
+			bool parent{ true };    // the block itself stands in code that counts
+			bool active{ true };    // the branch now open counts
+			bool anyTrue{ false };  // a branch of this block was a plain nonzero number: every later one is out
+		};
+	}
+
+	// the code of a shader text, read in the compiler's order: every line end (LF, CRLF or a lone CR, as the compiler's lexer takes
+	// them) made one LF and a line ending in a backslash joined to the next first, then comments left out (// to the line's end, /* */;
+	// a quoted literal opens none, and its contents are blanked: a word inside quotes is no identifier), then every branch of a #if / #elif / #else block the compiler
+	// surely leaves out (a plain 0, or a branch after a plain nonzero one) taken out, nested blocks inside such a branch with it. Each
+	// step is one pass over the text: a file of many blocks costs no more than its length
+	[[nodiscard]] inline std::string Code(std::string_view a_text)
+	{
+		// a UTF-8 byte order mark at the start is no part of the code (the shader compiler skips it too)
+		if (a_text.starts_with("\xEF\xBB\xBF")) {
+			a_text.remove_prefix(3);
+		}
+		std::string joined;
+		joined.reserve(a_text.size());
+		for (std::size_t i = 0; i < a_text.size(); ++i) {
+			const char c = a_text[i];
+			if (c == '\\' && a_text.substr(i + 1, 2) == "\r\n") {
+				i += 2;
+			} else if (c == '\\' && (a_text.substr(i + 1, 1) == "\n" || a_text.substr(i + 1, 1) == "\r")) {
+				++i;
+			} else if (c == '\r') {
+				if (a_text.substr(i + 1, 1) != "\n") {
+					joined.push_back('\n');
+				}
+			} else {
+				joined.push_back(c);
+			}
+		}
+		const std::string_view text(joined);
+		std::string            plain;
+		plain.reserve(text.size());
+		for (std::size_t i = 0; i < text.size(); ++i) {
+			const char c = text[i];
+			if (c == '"' || c == '\'') {
+				// a quoted literal keeps its quotes and blanks its contents (its escapes with them): it opens no comment and names no
+				// identifier; it ends at its closing quote or the line's end
+				std::size_t j = i + 1;
+				while (j < text.size() && text[j] != c && text[j] != '\n') {
+					j += text[j] == '\\' && j + 1 < text.size() && text[j + 1] != '\n' ? 2 : 1;
+				}
+				const bool closed = j < text.size() && text[j] == c;
+				plain.push_back(c);
+				plain.append(j - i - 1, ' ');
+				if (closed) {
+					plain.push_back(c);
+				}
+				i = closed ? j : j - 1;
+			} else if (text.substr(i, 2) == "//") {
+				i = text.find('\n', i);
+				if (i == std::string_view::npos) {
+					break;
+				}
+				plain.push_back('\n');
+			} else if (text.substr(i, 2) == "/*") {
+				const auto end = text.find("*/", i + 2);
+				if (end == std::string_view::npos) {
+					break;
+				}
+				i = end + 1;
+				plain.push_back(' ');
+			} else {
+				plain.push_back(c);
+			}
+		}
+		std::vector<Detail::Frame> frames;
+		std::string                kept;
+		kept.reserve(plain.size());
+		std::size_t start = 0;
+		for (;;) {
+			auto       end = plain.find('\n', start);
+			const bool last = end == std::string::npos;
+			if (last) {
+				end = plain.size();
+			}
+			const std::string_view line(plain.data() + start, end - start);
+			bool                   live = frames.empty() || frames.back().active;
+			auto                   d = Detail::TrimFront(line);
+			if (d.starts_with('#')) {
+				d = Detail::TrimFront(d.substr(1));
+				const auto word = [&d](std::string_view a_word) { return d.starts_with(a_word) && (d.size() == a_word.size() || !Detail::Ident(d[a_word.size()])); };
+				if (word("ifdef") || word("ifndef")) {
+					frames.push_back({ live, live, false });
+					live = false;
+				} else if (word("if")) {
+					const auto c = Detail::Judge(d.substr(2));
+					frames.push_back({ live, live && c != Detail::Cond::kFalse, c == Detail::Cond::kTrue });
+					live = false;
+				} else if (word("elif") && !frames.empty()) {
+					auto&      f = frames.back();
+					const auto c = Detail::Judge(d.substr(4));
+					f.active = f.parent && !f.anyTrue && c != Detail::Cond::kFalse;
+					f.anyTrue = f.anyTrue || c == Detail::Cond::kTrue;
+					live = false;
+				} else if (word("else") && !frames.empty()) {
+					auto& f = frames.back();
+					f.active = f.parent && !f.anyTrue;
+					f.anyTrue = true;
+					live = false;
+				} else if (word("endif") && !frames.empty()) {
+					frames.pop_back();
+					live = false;
+				}
+			}
+			if (live) {
+				kept.append(line);
+			}
+			kept.push_back('\n');
+			if (last) {
+				break;
+			}
+			start = end + 1;
+		}
+		return kept;
+	}
+
+	// whether a shader's CODE names a_word as a whole identifier: "NotInverseSquare" or "InverseSquareOff" holds the letters and is
+	// another name, a note in a comment is no code, and a branch the compiler leaves out holds nothing
+	[[nodiscard]] inline bool Holds(std::string_view a_text, std::string_view a_word)
+	{
+		if (a_word.empty()) {
+			return false;
+		}
+		const auto code = Code(a_text);
+		for (auto at = code.find(a_word); at != std::string::npos; at = code.find(a_word, at + 1)) {
+			const bool before = at > 0 && Detail::Ident(code[at - 1]);
+			const bool after = at + a_word.size() < code.size() && Detail::Ident(code[at + a_word.size()]);
+			if (!before && !after) {
+				return true;
+			}
+		}
+		return false;
+	}
+}

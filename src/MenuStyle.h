@@ -93,8 +93,10 @@ namespace MenuStyle
 	{
 		using namespace ImGuiMCP;
 		Spacing();
+		// made before the font is pushed: a throw here leaves no font on the stack
+		const auto icon = FontAwesome::UnicodeToUtf8(a_icon);
 		FontAwesome::PushSolid();
-		TextColored(gTheme.accent, "%s", FontAwesome::UnicodeToUtf8(a_icon).c_str());
+		TextColored(gTheme.accent, "%s", icon.c_str());
 		FontAwesome::Pop();
 		SameLine();
 		TextColored(gTheme.accent, "%s", a_text);
@@ -107,6 +109,15 @@ namespace MenuStyle
 		using namespace ImGuiMCP;
 		PushTextWrapPos(0.0f);
 		TextColored(kMuted, "%s", a_text);
+		PopTextWrapPos();
+	}
+
+	// a line the player must see (a settings file that could not be read): wrapped, in the warning red
+	inline void Warning(const char* a_text)
+	{
+		using namespace ImGuiMCP;
+		PushTextWrapPos(0.0f);
+		TextColored(kBad, "%s", a_text);
 		PopTextWrapPos();
 	}
 
@@ -139,8 +150,12 @@ namespace MenuStyle
 	inline bool SpectrumBar(const char* a_id, float a_rgb[3])
 	{
 		using namespace ImGuiMCP;
-		const auto      pos = GetCursorScreenPos();
-		const float     w = (std::max)(120.0f, GetContentRegionAvail().x), h = 16.0f;
+		const auto pos = GetCursorScreenPos();
+		// the row's own width: drawing, the click area and the hue all use it, so no hue is cut off; a row with no room draws none
+		const float w = GetContentRegionAvail().x, h = 16.0f;
+		if (!(w >= 1.0f)) {
+			return false;
+		}
 		auto*           dl = GetWindowDrawList();
 		constexpr ImU32 kStops[] = { IM_COL32(255, 0, 0, 255), IM_COL32(255, 255, 0, 255), IM_COL32(0, 255, 0, 255),
 			IM_COL32(0, 255, 255, 255), IM_COL32(0, 0, 255, 255), IM_COL32(255, 0, 255, 255), IM_COL32(255, 0, 0, 255) };

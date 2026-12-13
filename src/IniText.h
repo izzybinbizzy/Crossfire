@@ -8,9 +8,9 @@
 //
 // The file is read the way people edit it: a byte order mark (Notepad's), any case in section and key names, spaces,
 // Windows line ends, and ; or # comments, on their own line or after a value. Every value is a whole number. A key is
-// taken in any section (a line moved to the wrong section still counts, and an older one-section file still reads). A
-// line that is not a whole number, or names no setting, keeps the default and is reported; a retired key is skipped
-// quietly, and so is anything in a section the table does not use.
+// taken in [Settings] or in any section the table names (in any of them, so a line moved between those still counts).
+// A line there that is not a whole number, or names no setting, keeps the default and is reported; a retired key is
+// skipped quietly, and so is everything in any other section.
 
 #pragma once
 

@@ -1,4 +1,4 @@
-// Arcane Overdrive - SKSE plugin
+// Crossfire - SKSE plugin
 // Copyright (C) 2026 izzydoingit
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
@@ -6,10 +6,10 @@
 // or copied in; per-bar color waits for the author's release of it. Only Reticle Arcs' published interface is used -
 // ReticleArcsAPI.h, Reticle Arcs by Chiktabba (https://codeberg.org/chiktabba/ReticleArcs), MIT, copied unchanged; Reticle
 // Arcs draws the bars in the player's own look.
-//   the Overdrive bar   the charge; a rim when it is full and the gate is open, the warning colour while the gate holds a
-//                       full bar back; then Overdrive counting down with an alarm, and the burnout draining
+//   the Surge bar   the charge; a rim when it is full and the gate is open, the warning color while the gate holds a
+//                       full bar back; then Surge counting down with an alarm, and the burnout draining
 //   the Heat bar        the heat in four pieces (Warm, Hot, Overheating at the default stages), a soft flow at Warm and Hot, a
-//                       pulse at Overheating, the warning colour and an alarm in the red zone; it drains with Overdrive
+//                       pulse at Overheating, the warning color and an alarm in the red zone; it drains with Surge
 // No color is sent for these two: Reticle Arcs takes none for an add-on's own bar. A menu choice beside TrueHUD's special bar
 // (TrueHud.cpp); off by default.
 //   Reticle Arcs' OWN spell arcs (its interface 2, Reticle Arcs 2.0+): with "Heat colors" on, they take the Heat's color - the
@@ -67,19 +67,33 @@ namespace Plugin
 
 		[[nodiscard]] float Part(float a_left, float a_of) { return std::clamp(a_left / std::max(a_of, 0.1f), 0.0f, 1.0f); }
 
+		// the hands are out with a spell in either: the bars' moment with Only with a spell drawn on
+		[[nodiscard]] bool SpellDrawn()
+		{
+			auto* player = RE::PlayerCharacter::GetSingleton();
+			if (!player || !player->AsActorState()->IsWeaponDrawn()) {
+				return false;
+			}
+			const auto spell = [player](bool a_left) {
+				const auto* held = player->GetEquippedObject(a_left);
+				return held && held->Is(RE::FormType::Spell);
+			};
+			return spell(true) || spell(false);
+		}
+
 		void ChargeNow(BarState& a_state)
 		{
 			// asleep: every bar is empty, and an empty bar is not shown
 			if (!MetersAwake()) {
 				return;
 			}
-			const auto s = Config();
+			const auto& s = ConfigNow();
 			if (!s.enabled || !s.arcHeat) {
 				return;
 			}
 			const auto v = PlayerView();
 			switch (v.state) {
-			case State::kOverdrive:  // the burst counting down
+			case State::kSurge:  // the burst counting down
 				a_state.active = true;
 				a_state.drain = true;
 				a_state.percent = Part(v.timer, v.timerOf);
@@ -93,7 +107,7 @@ namespace Plugin
 				a_state.low = true;
 				return;
 			default:
-				if (v.charge <= 0.5f) {
+				if (v.charge <= 0.5f || (s.arcOnlyDrawn && !SpellDrawn())) {
 					return;
 				}
 				a_state.active = true;
@@ -108,18 +122,18 @@ namespace Plugin
 			if (!MetersAwake()) {
 				return;
 			}
-			const auto s = Config();
+			const auto& s = ConfigNow();
 			if (!s.enabled || !s.arcHeat) {
 				return;
 			}
 			const auto v = PlayerView();
-			if (v.state == State::kCooldown || v.heat <= 0.5f) {
+			if (v.state == State::kCooldown || v.heat <= 0.5f || (s.arcOnlyDrawn && v.state != State::kSurge && !SpellDrawn())) {
 				return;
 			}
 			a_state.active = true;
 			a_state.segments = 4;
 			a_state.percent = std::clamp(v.heat / Heat::kFull, 0.0f, 1.0f);
-			a_state.drain = v.state == State::kOverdrive;  // spent as power
+			a_state.drain = v.state == State::kSurge;  // spent as power
 			a_state.low = v.redZone;
 			a_state.alarm = v.redZone;
 			a_state.motion = v.stage == Heat::Stage::kOverheating                          ? Motion::kPulse :
@@ -130,14 +144,14 @@ namespace Plugin
 		// Reticle Arcs calls these each frame as it draws: an error in them must not reach it
 		void ChargeBar(float, BarState& a_state)
 		{
-			Safe::Guarded("the Reticle Arcs Overdrive bar", [&a_state] { ChargeNow(a_state); });
+			Safe::Guarded("the Reticle Arcs Surge bar", [&a_state] { ChargeNow(a_state); });
 		}
 		void HeatBar(float, BarState& a_state)
 		{
 			Safe::Guarded("the Reticle Arcs Heat bar", [&a_state] { HeatNow(a_state); });
 		}
 
-		// Reticle Arcs' settings page: the charge filling, Overdrive counting down, the burnout draining
+		// Reticle Arcs' settings page: the charge filling, Surge counting down, the burnout draining
 		void ChargePreview(float a_time, BarState& a_state)
 		{
 			const float t = std::fmod(std::max(a_time, 0.0f) / 6.0f, 1.0f);
@@ -187,23 +201,23 @@ namespace Plugin
 			return;
 		}
 		ReticleArcsAPI::BarDefinition charge;
-		charge.id = "ArcaneOverdriveCharge";
-		charge.name = "Arcane Overdrive";
-		charge.tooltip = "Arcane Overdrive's Overdrive bar: it fills as you cast, then Overdrive counting down and the burnout draining.";
+		charge.id = "CrossfireCharge";
+		charge.name = "Crossfire";
+		charge.tooltip = "Crossfire's Surge bar: it fills with casting, then Surge counting down and the burnout draining.";
 		charge.placement = "top";
 		charge.update = ChargeBar;
 		charge.preview = ChargePreview;
 		ReticleArcsAPI::BarDefinition heat;
-		heat.id = "ArcaneOverdriveHeat";
-		heat.name = "Arcane Overdrive heat";
-		heat.tooltip = "Arcane Overdrive's Heat: how fast you cast - Warm, Hot, Overheating, and the red zone.";
+		heat.id = "CrossfireHeat";
+		heat.name = "Crossfire heat";
+		heat.tooltip = "Crossfire's Heat: how hard the casting runs - Warm, Hot, Overheating, and the red zone.";
 		heat.placement = "top";
 		heat.update = HeatBar;
 		heat.preview = HeatPreview;
 		const bool tookCharge = arcs->RegisterBar(charge);
 		const bool tookHeat = arcs->RegisterBar(heat);
 		gTaken = tookCharge || tookHeat;  // the switch shows whichever it took
-		SKSE::log::info("Reticle Arcs (interface {}): the Overdrive bar {}, the Heat bar {}", arcs->GetVersion(), tookCharge ? "taken" : "refused",
+		SKSE::log::info("Reticle Arcs (interface {}): the Surge bar {}, the Heat bar {}", arcs->GetVersion(), tookCharge ? "taken" : "refused",
 			tookHeat ? "taken" : "refused (ReticleArcs.log says why)");
 	}
 

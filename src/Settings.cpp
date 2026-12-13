@@ -1,20 +1,26 @@
-// Spell Mastery Heat - SKSE plugin
+// Crossfire - SKSE plugin
 // Copyright (C) 2026 izzydoingit
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
-// The two settings files (their lines: SettingsText.h): Data\SKSE\Plugins\SpellMasteryHeat.ini, written whenever the menu
-// changes a setting, and SpellMasteryHeat Advanced.ini, every number. Both are read once at data load. The advanced file
-// is written only when one of its own values changed here (a preset picked, DevBench) - never just because the menu
-// saved - so a hand edit made while the game runs survives, and "Read the advanced file again" picks it up. It is also
-// written at load when it is missing or lacks a key (an older install): the values the old one-file ini held carry over.
+// The settings files (their lines: SettingsText.h), all in Data\SKSE\Plugins\, read once at data load:
+//   Crossfire.ini                              the menu's, written whenever the menu changes a setting - never when it
+//                                                     was there and could not be read whole (SettingsFile.h)
+//   Crossfire - Advanced Settings.ini          every number, read and laid out by the shared AdvancedSettings.h:
+//                                                     written only when it is missing or lacks a value, never by the menu
+//   Crossfire - Advanced Settings - Custom.ini the player's own lines, never written
+// The preset picked in the menu goes over the shipped defaults and under the player's lines (SettingsText::WithPreset).
+// "Read the advanced files again" (the menu, DevBench) picks up a hand edit made while the game runs.
 //
 // Threads: the menu changes the settings on the render thread and DevBench on its own, while the main thread reads them
 // every frame. The one copy here is behind a lock, and everyone else works on a copy (Config / SetConfig).
 
 #include "ClashShared.h"
 #include "Plugin.h"
+#include "SettingsFile.h"
 
+#include <cerrno>
 #include <sstream>
+#include <system_error>
 
 namespace Plugin
 {
@@ -24,12 +30,16 @@ namespace Plugin
 		std::error_code ec;
 		tmp += ".tmp";
 		bool ok = false;
+		int  cause = 0;
 		{
+			errno = 0;
 			std::ofstream out(tmp, a_mode | std::ios::trunc);
 			ok = out && out.write(a_text.data(), static_cast<std::streamsize>(a_text.size())) && out.flush();
+			cause = errno;
 		}
 		if (!ok) {
-			SKSE::log::warn("settings: {} could not be written", a_path.filename().string());
+			SKSE::log::warn("settings: {} could not be written ({})", a_path.filename().string(),
+				cause != 0 ? std::generic_category().message(cause) : std::string("no cause given"));
 		} else if (std::filesystem::rename(tmp, a_path, ec); ec) {
 			SKSE::log::warn("settings: {} could not be replaced ({})", a_path.filename().string(), ec.message());
 			ok = false;
@@ -40,53 +50,74 @@ namespace Plugin
 
 	namespace
 	{
-		std::mutex  gLock;
-		Settings    gSettings;
-		std::string gAdvancedWritten;  // the advanced file's text as last read or written
-		std::mutex  gSaveLock;         // one save at a time: the menu and the key capture may both save
-
-		std::string AdvancedText(const Settings& a_s)
+		// the advanced files as last read: one value per knob (the shipped file's, the Custom file's over them) and which knobs
+		// the Custom file sets - a preset picked later goes over them the way it does at the start
+		struct AdvancedFiles
 		{
-			std::ostringstream text;
-			SettingsText::WriteAdvanced(text, a_s);
-			return text.str();
-		}
+			std::vector<float> values{ AdvancedSettings::Defaults(SettingsText::kAdvancedKnobs) };
+			std::vector<bool>  custom = std::vector<bool>(SettingsText::kKnobCount, false);
+			bool               failed{ false };
+		};
+
+		std::mutex    gLock;
+		Settings      gSettings;
+		AdvancedFiles gFiles;     // under gLock
+		std::mutex    gSaveLock;  // one save at a time: the menu and the key capture may both save
+		// counts the changes to gSettings (each under gLock), so a thread's own copy (ConfigNow) is made again only after one
+		std::atomic<std::uint64_t> gGen{ 1 };
+		// the menu's file was there and could not be read whole: the defaults run this session and no save writes over it
+		std::atomic<bool> gMenuUnread{ false };
+		// the last save of the menu's file failed (the log says why): the menu says so until one succeeds
+		std::atomic<bool> gSaveFailed{ false };
 
 		// written beside the file, then moved over it: a crash or a full disk mid-write leaves the old settings, never half a file
 		bool WriteFile(const char* a_path, const std::string& a_text) { return WriteWhole(a_path, a_text, std::ios::out); }
 
-		// a file's whole text, or none
-		[[nodiscard]] std::optional<std::string> FileText(const char* a_path)
+		// the menu's file into a_s, its problems logged: how many keys it gave (no file, or one that could not be read: -1)
+		int ReadMenuFile(Settings& a_s)
 		{
-			std::ifstream in(a_path);
-			if (!in) {
-				return std::nullopt;
-			}
-			std::stringstream text;
-			text << in.rdbuf();
-			return text.str();
-		}
-
-		// a file's text into a_s, its problems logged: how many keys it gave (no file: -1), and whether every advanced key was in it
-		int ParseText(const char* a_path, const std::optional<std::string>& a_text, Settings& a_s, bool& a_allAdvanced)
-		{
-			if (!a_text) {
-				a_allAdvanced = false;
+			const auto file = SettingsFile::Whole(SettingsText::kMenuFile);
+			gMenuUnread.store(file.Unreadable(), std::memory_order_relaxed);
+			if (file.Unreadable()) {
+				SKSE::log::warn("settings: {} is there but {}: the defaults are used this session and the file is left as it is", SettingsText::kMenuFile, file.why);
 				return -1;
 			}
-			std::istringstream lines(*a_text);
+			if (file.state == SettingsFile::State::kAbsent) {
+				return -1;
+			}
+			std::istringstream lines(file.text);
 			const auto         read = SettingsText::Read(lines, a_s);
 			for (const auto& p : read.problems) {
-				SKSE::log::warn("settings: {}: {}", a_path, p);
+				SKSE::log::warn("settings: {}: {}", SettingsText::kMenuFile, p);
 			}
-			// every advanced key the reader took (spaces round "=", any section, any case), never a match in the raw text
-			a_allAdvanced = std::ranges::all_of(SettingsText::kAdvancedKeys, [&read](const SettingsText::Key& k) {
-				return std::ranges::any_of(read.names, [&k](const char* a_name) { return IniText::SameText(a_name, k.name); });
-			});
 			return read.taken;
 		}
 
-		int ReadFile(const char* a_path, Settings& a_s, bool& a_allAdvanced) { return ParseText(a_path, FileText(a_path), a_s, a_allAdvanced); }
+		// the Advanced Settings file (made or completed when it lacks a value) and the player's Custom file over it, each problem
+		// logged; and which knobs the Custom file sets
+		AdvancedFiles ReadAdvancedFiles()
+		{
+			bool       wrote = false;
+			const auto r = AdvancedSettings::Load(SettingsText::kAdvancedFolder, SettingsText::kAdvancedTitle, SettingsText::kAdvancedKnobs, wrote);
+			for (const auto& w : r.warnings) {
+				SKSE::log::warn("advanced settings: {}", w);
+			}
+			AdvancedFiles files;
+			files.values = r.values;
+			files.failed = r.failed;
+			const auto customPath = AdvancedSettings::CustomPath(SettingsText::kAdvancedFolder, SettingsText::kAdvancedTitle);
+			// read as the shared reader reads it (UTF-16 and ANSI too); one it could not read is already in its warnings
+			if (const auto custom = SettingsFile::Whole(customPath); custom.state == SettingsFile::State::kRead) {
+				std::istringstream in(custom.text);
+				files.custom = SettingsText::CustomSet(in);
+			}
+			// the shared reader counts both files' values together: the Custom file's are taken out, so each file's count reads alone
+			const auto fromCustom = static_cast<std::size_t>(std::ranges::count(files.custom, true));
+			SKSE::log::info("advanced settings: {} of {} value(s) read from {}{}; the Custom file sets {}", r.read - std::min(r.read, fromCustom),
+				SettingsText::kKnobCount, AdvancedSettings::MainPath(SettingsText::kAdvancedFolder, SettingsText::kAdvancedTitle).filename().string(),
+				wrote ? " - it was missing a value and was written whole" : "", fromCustom);
+			return files;
+		}
 	}
 
 	Settings Config()
@@ -95,10 +126,23 @@ namespace Plugin
 		return gSettings;
 	}
 
+	const Settings& ConfigNow()
+	{
+		thread_local Settings      kept;
+		thread_local std::uint64_t keptGen = 0;
+		if (gGen.load(std::memory_order_acquire) != keptGen) {
+			std::lock_guard lock(gLock);
+			kept = gSettings;
+			keptGen = gGen.load(std::memory_order_relaxed);
+		}
+		return kept;
+	}
+
 	void SetConfig(const Settings& a_settings)
 	{
 		std::lock_guard lock(gLock);
 		gSettings = a_settings;
+		gGen.fetch_add(1, std::memory_order_release);
 		WakeMeters();
 	}
 
@@ -106,22 +150,36 @@ namespace Plugin
 	{
 		std::lock_guard lock(gLock);
 		WakeMeters();
-		return SettingsText::Apply(gSettings, a_key, a_value);
+		const bool taken = SettingsText::Apply(gSettings, a_key, a_value);
+		gGen.fetch_add(1, std::memory_order_release);
+		return taken;
 	}
 
 	void ApplyPreset(std::size_t a_preset)
 	{
 		std::lock_guard lock(gLock);
-		SettingsText::ApplyPreset(gSettings, a_preset);
+		SettingsText::ApplyPreset(gSettings, a_preset, gFiles.values, gFiles.custom);
+		gGen.fetch_add(1, std::memory_order_release);
 		WakeMeters();
+	}
+
+	void PresetInto(Settings& a_s, std::size_t a_preset)
+	{
+		AdvancedFiles files;
+		{
+			std::lock_guard lock(gLock);
+			files = gFiles;
+		}
+		SettingsText::ApplyPreset(a_s, a_preset, files.values, files.custom);
 	}
 
 	void ApplyVisualPreset(bool a_performance)
 	{
-		std::array<bool, 3> clash{};
+		std::array<bool, 6> clash{};
 		{
 			std::lock_guard lock(gLock);
 			SettingsText::ApplyVisuals(gSettings, a_performance);
+			gGen.fetch_add(1, std::memory_order_release);
 			clash = SettingsText::ClashVisuals(gSettings, a_performance);
 		}
 		WakeMeters();
@@ -130,27 +188,26 @@ namespace Plugin
 
 	void LoadSettings()
 	{
-		Settings  s;
-		bool      menuHasAll = false, advancedHasAll = false;
-		const int fromMenu = ReadFile(SettingsText::kMenuFile, s, menuHasAll);  // an older one-file ini holds the numbers too
-		const int fromAdvanced = ReadFile(SettingsText::kAdvancedFile, s, advancedHasAll);
-		SetConfig(s);
-		const std::string text = AdvancedText(s);
+		Settings   s;
+		const int  fromMenu = ReadMenuFile(s);
+		const auto files = ReadAdvancedFiles();
+		// the shipped defaults, the preset picked, the player's own lines - in that order (SettingsText::WithPreset)
+		SettingsText::SetKnobs(s, SettingsText::WithPreset(files.values, files.custom, static_cast<std::size_t>(s.preset)));
 		{
 			std::lock_guard lock(gLock);
-			gAdvancedWritten = text;
+			gFiles = files;
 		}
-		if (!advancedHasAll && WriteFile(SettingsText::kAdvancedFile, text)) {
-			SKSE::log::info("settings: {} {} (every key, its values as read)", SettingsText::kAdvancedFile, fromAdvanced < 0 ? "made" : "completed");
-		}
+		SetConfig(s);
+		SKSE::log::info("advanced settings: {}", AdvancedSettings::Changed(SettingsText::kAdvancedKnobs, SettingsText::KnobValues(s)));
 		const auto& t = s.tuning;
 		const auto  preset = SettingsText::PresetOf(s);
 		SKSE::log::info(
-			"settings: {} line(s) from {}, {} from {}; enabled {}, preset {}, overdrive {} (key {}), heat gate {} ({} {}-{}), misfire {}, backlash {}, "
+			"settings: {} line(s) from {}; enabled {}, preset {} (picked {}), surge {} (key {}), heat gate {} ({} {}-{}), misfire {}, backlash {}, "
 			"charge {}%, heat up {}% down {}%, burst {} s, cooldown {} s, slow magicka {} ({}%), weaker spells {} ({}%), damage bonus {}, boost {}, "
 			"light growth {}, hand glow {}, bar {}, healing and wards {}, staves and scrolls {}, enemies {}",
-			std::max(fromMenu, 0), SettingsText::kMenuFile, std::max(fromAdvanced, 0), SettingsText::kAdvancedFile, s.enabled,
-			preset ? SettingsText::kPresets[*preset].name : "Custom", static_cast<int>(t.mode), s.overdriveKey, t.heatGate, static_cast<int>(t.gate), t.bandLow,
+			std::max(fromMenu, 0), SettingsText::kMenuFile, s.enabled, preset ? SettingsText::kPresets[*preset].name : "Custom",
+			SettingsText::kPresets[std::clamp(s.preset, 0, SettingsText::kPresetCount - 1)].name, static_cast<int>(t.mode), s.surgeKey, t.heatGate,
+			static_cast<int>(t.gate), t.bandLow,
 			t.redLine, t.misfire, t.backlash, SettingsText::ToPct(t.gain), SettingsText::ToPct(t.heatUp), SettingsText::ToPct(t.heatDown), t.burst, t.cooldown,
 			t.slowMagicka, SettingsText::ToPct(t.slowMagickaTo), t.weaker, SettingsText::ToPct(t.weakerBy), t.bonusOn, static_cast<int>(s.boost), s.lightGrowth,
 			s.handGlow, s.bar, s.counts.healingAndWards, s.counts.stavesAndScrolls, s.enemies);
@@ -158,36 +215,43 @@ namespace Plugin
 
 	bool ReloadAdvanced()
 	{
-		// the disk read outside the lock (the main thread takes it every frame); parsed straight into the one copy under it, so
+		// the disk read outside the lock (the main thread takes it every frame); set straight into the one copy under it, so
 		// a change made meanwhile on another thread is not lost
-		const auto      text = FileText(SettingsText::kAdvancedFile);
-		bool            all = false;
+		const auto      files = ReadAdvancedFiles();
 		std::lock_guard lock(gLock);
-		if (ParseText(SettingsText::kAdvancedFile, text, gSettings, all) < 0) {
-			SKSE::log::warn("settings: {} could not be read", SettingsText::kAdvancedFile);
-			return false;
-		}
-		gAdvancedWritten = AdvancedText(gSettings);
+		SettingsText::SetKnobs(gSettings, SettingsText::WithPreset(files.values, files.custom, static_cast<std::size_t>(gSettings.preset)));
+		gFiles = files;
+		gGen.fetch_add(1, std::memory_order_release);
 		WakeMeters();
-		SKSE::log::info("settings: {} read again", SettingsText::kAdvancedFile);
-		return true;
+		SKSE::log::info("advanced settings: read again; {}", AdvancedSettings::Changed(SettingsText::kAdvancedKnobs, SettingsText::KnobValues(gSettings)));
+		return !files.failed;
 	}
 
+	bool MenuFileUnread() noexcept { return gMenuUnread.load(std::memory_order_relaxed); }
+
+	bool AdvancedFilesUnread()
+	{
+		std::lock_guard lock(gLock);
+		return gFiles.failed;
+	}
+
+	// the menu's file only: the numbers are the Advanced Settings file's and the player's Custom file's, never written here.
+	// A menu file that was there and could not be read is never written over: the player's lines in it stay for the next start
 	void SaveSettings()
 	{
+		if (gMenuUnread.load(std::memory_order_relaxed)) {
+			static std::atomic<bool> told{ false };
+			if (!told.exchange(true)) {
+				SKSE::log::warn("settings: not saved - {} could not be read whole at the start, so it is left as it is", SettingsText::kMenuFile);
+			}
+			return;
+		}
 		std::scoped_lock   save(gSaveLock);
 		const auto         s = Config();
 		std::ostringstream menu;
 		SettingsText::WriteMenu(menu, s);
-		WriteFile(SettingsText::kMenuFile, menu.str());
-		const std::string advanced = AdvancedText(s);
-		{
-			std::lock_guard lock(gLock);
-			if (advanced == gAdvancedWritten) {
-				return;
-			}
-			gAdvancedWritten = advanced;
-		}
-		WriteFile(SettingsText::kAdvancedFile, advanced);
+		gSaveFailed.store(!WriteFile(SettingsText::kMenuFile, menu.str()), std::memory_order_relaxed);
 	}
+
+	bool SaveFailed() noexcept { return gSaveFailed.load(std::memory_order_relaxed); }
 }

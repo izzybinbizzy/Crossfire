@@ -1,28 +1,45 @@
-// Spell Mastery Heat - SKSE plugin
+// Crossfire - SKSE plugin
 // Copyright (C) 2026 izzydoingit
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
 // The lights on the player's casting hands grow with the heat. This plugin makes no light of its own unless asked (Hand
-// glow): it scales the ones other mods hang there - Illuminated's (through Light Placer), Let There Be Glow's, RELight
-// Spell Addon's - anything that is a NiPointLight under a hand's magic node ("NPC L MagicNode [LMag]" and
+// glow): it scales the ones other mods hang there - Illuminated's (through Light Placer) or RELight's - anything that is a
+// NiPointLight under a hand's magic node ("NPC L MagicNode [LMag]" and
 // "NPC R MagicNode [RMag]", in both the first- and the third-person skeleton). The casting art those mods light
 // attaches there.
 //
-// The scaling is the fading module's, exactly (Scaled.h): each light's fade and radius are multiplied from a remembered
+// The scaling is the fading module's, exactly (GlowScaled.h, shared code): each light's fade and radius are multiplied from a remembered
 // base value - whatever the light holds that we did not write is its new base - so running twice in a frame never
 // compounds, and another plugin scaling the same light the same way (Illuminated's Brightness, the fading module in
-// Illuminated or RELight - Spell Addon) is noticed and held
+// Illuminated or RELight - Spell Lighting NG) is noticed and held
 // instead of driven to white. A light no longer under a hand is put back as it was found, unless someone else has
-// written it since. Only fade and radius are touched: the game rewrites a light's lod dimmer every frame.
+// written it since. Only fade and radius are touched (the game rewrites a light's lod dimmer every frame) - and, on Community
+// Shaders' inverse-square lighting, where the reach comes from the fade and the cutoff and never the radius, the cutoff too,
+// moved as Illuminated moves it (HandFactor::ReachCutoffFactor), so the reach grows with Heat there as on ENB and Vanilla.
 //
 // Hand glow: on a hand with a spell in it, weapons drawn, Warm or hotter, and no other light under it, a light of this
 // plugin's own (made and registered the ReLight way - one master light cloned for every use - after ReLight by Truman,
-// github.com/TrumanGIT/ReLight, GPL-3.0-or-later), in the spell's element's color. It stands down the
+// github.com/TrumanGIT/ReLight, GPL-3.0-or-later), in the spell's own color - the one every effect of ours gives it
+// (Crossfire::LookOfSpell), so the glow, the afterglow after it and the sparks agree. It stands down the
 // moment another mod lights that hand.
+// Illuminated's and RELight's own hand lights take the factor from those mods themselves where they export
+// SetHandLightFactor / OwnsHandLight: the factor is handed on only when it changes, and a light either mod owns is never
+// scaled here, so nothing of ours runs for it each frame. Without the exports every hand light is scaled as above.
 // Everything here runs on the main thread, from the meters' pass (Meters.cpp), and not at all while the hands are cold.
 
+#ifndef WIN32_LEAN_AND_MEAN
+#	define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#	define NOMINMAX
+#endif
+#include "ClashShared.h"
+#include "HandFactor.h"
 #include "LightWords.h"
 #include "Plugin.h"
+#include "SceneTakeOff.h"
+
+#include <Windows.h>
 
 namespace Plugin
 {
@@ -35,21 +52,38 @@ namespace Plugin
 		struct Seen
 		{
 			RE::NiPointer<RE::NiPointLight> light;
-			Glow::Scaled                    fade, radius;
+			Glow::Scaled                    fade, radius, cutoff;  // cutoff: inverse-square lights only
 			std::uint32_t                   frame{ 0 };
+			bool                            owned{ false };  // Illuminated or RELight writes it and takes the factor itself
 		};
+
+		// Illuminated's and RELight's exports, looked up once at data load (FindHandLightOwners)
+		using SetFactorFn = bool (*)(std::uint32_t, float) noexcept;
+		using OwnsFn = bool (*)(const void*) noexcept;
+		struct Owner
+		{
+			const char*        name{ nullptr };
+			SetFactorFn        setFactor{ nullptr };
+			OwnsFn             owns{ nullptr };
+			HandFactor::Handed handed[2];
+		};
+		std::array<Owner, 2> gOwners{};
+		std::size_t          gOwnerCount{ 0 };
 
 		struct Own
 		{
 			RE::NiPointer<RE::NiPointLight> light;
 			RE::NiPointer<RE::BSLight>      registered;
 			RE::NiNode*                     node{ nullptr };  // compared only, never followed
+			// what was last written to it: written again only on a change
+			std::uint32_t color{ 0xFFFFFFFFu };  // 0x00RRGGBB; a new light's matches no color
+			float         factor{ -1.0f };
 		};
 
 		std::uint32_t                               gFrame = 1;
 		std::unordered_map<RE::NiPointLight*, Seen> gLights;
 		Own                                         gOwn[2];
-		std::atomic<std::size_t>                    gScaled{ 0 }, gFrozen{ 0 }, gOwnCount{ 0 };
+		std::atomic<std::size_t>                    gScaled{ 0 }, gFrozen{ 0 }, gOwnCount{ 0 }, gOwned{ 0 };
 		std::atomic<float>                          gFactor[2]{ 1.0f, 1.0f };
 
 		using LightWords::Scene;
@@ -71,31 +105,85 @@ namespace Plugin
 			if (a_seen.radius.Written()) {
 				SetReach(data, a_seen.radius.Restore(data.radius.x));
 			}
+			if (a_seen.cutoff.Written() && LightWords::InverseSquare(a_seen.light.get())) {
+				LightWords::SetCutoff(a_seen.light.get(), a_seen.cutoff.Restore(LightWords::Cutoff(a_seen.light.get())));
+			}
+		}
+
+		// no call at all without the exports; with them, only for a light not claimed yet
+		bool OwnedByOther(const RE::NiPointLight* a_light)
+		{
+			for (std::size_t i = 0; i < gOwnerCount; ++i) {
+				if (gOwners[i].owns(a_light)) {
+					return true;
+				}
+			}
+			return false;
+		}
+
+		// the factor of a hand handed to each mod that takes it, only when it changed; a mod that refuses it owns nothing from then on
+		void HandOn(std::size_t a_hand, float a_factor)
+		{
+			for (std::size_t i = 0; i < gOwnerCount;) {
+				auto& owner = gOwners[i];
+				if (!owner.handed[a_hand].Changed(a_factor) || owner.setFactor(static_cast<std::uint32_t>(a_hand), owner.handed[a_hand].sent)) {
+					++i;
+					continue;
+				}
+				SKSE::log::warn("{} refused the hand-light factor; its hand lights are scaled here from now on", owner.name);
+				owner = gOwners[--gOwnerCount];
+				gOwners[gOwnerCount] = {};
+				// every light taken as owned is met again, and asked again of those left
+				std::erase_if(gLights, [](const auto& a_entry) { return a_entry.second.owned; });
+			}
 		}
 
 		void Scale(RE::NiPointLight* a_light, float a_factor)
 		{
+			// nothing to scale (Light growth off, or the factor back at 1): a light we wrote is given back and forgotten, one we never
+			// wrote is not remembered at all - so a hand that only carries another mod's light keeps nothing of ours awake
+			if (a_factor == 1.0f) {
+				if (const auto known = gLights.find(a_light); known != gLights.end()) {
+					Restore(known->second);
+					gLights.erase(known);
+				}
+				return;
+			}
 			auto [it, added] = gLights.try_emplace(a_light);
 			auto& seen = it->second;
 			if (added) {
 				seen.light.reset(a_light);
 			}
+			// asked again until owned: a mod may claim its light a frame after hanging it, and a light scaled here AND by its owner
+			// would take the factor twice
+			if (!seen.owned && OwnedByOther(a_light)) {
+				Restore(seen);
+				seen.fade = {};
+				seen.radius = {};
+				seen.cutoff = {};
+				seen.owned = true;
+			}
 			seen.frame = gFrame;
-			if (a_factor == 1.0f && !seen.fade.Written()) {
-				return;  // nothing to do, and nothing of ours on it yet
+			if (seen.owned) {
+				return;  // its owner takes the factor itself
 			}
 			auto& data = a_light->GetLightRuntimeData();
 			data.fade = seen.fade.Apply(data.fade, a_factor);
 			SetReach(data, seen.radius.Apply(data.radius.x, a_factor));
+			// inverse square: the cutoff moved from its own base so the light reaches a_factor times as far at a_factor times the fade
+			if (const float before = LightWords::InverseSquare(a_light) ? LightWords::Cutoff(a_light) : 0.0f; before > 0.0f && std::isfinite(before)) {
+				const float factor = HandFactor::ReachCutoffFactor(a_factor, (std::max)(a_factor, 0.05f), seen.fade.base, seen.cutoff.BaseFor(before), data.radius.z);
+				LightWords::SetCutoff(a_light, seen.cutoff.Apply(before, factor));
+				seen.cutoff.written = LightWords::Cutoff(a_light);  // as clamped: our own write, never read back as another's
+			}
 		}
 
 		// ---- our own light (Hand glow)
 		void DropOwn(Own& a_own)
 		{
+			// by its NiLight (his 582): a light Open Shaders' Promote made a shadow caster leaves no caster behind
 			if (a_own.registered) {
-				if (auto* scene = Scene()) {
-					scene->RemoveLight(a_own.registered);
-				}
+				SceneTakeOff::TakeOff(Scene(), a_own.registered);
 			}
 			if (a_own.light && a_own.light->parent) {
 				a_own.light->parent->DetachChild(a_own.light.get());
@@ -103,21 +191,7 @@ namespace Plugin
 			a_own = {};
 		}
 
-		RE::NiColor ColorOf(int a_element)
-		{
-			switch (a_element) {
-			case 1:
-				return { 1.0f, 0.55f, 0.2f };  // fire
-			case 2:
-				return { 0.55f, 0.8f, 1.0f };  // frost
-			case 3:
-				return { 0.75f, 0.7f, 1.0f };  // shock
-			default:
-				return { 1.0f, 0.92f, 0.8f };
-			}
-		}
-
-		void KeepOwn(Own& a_own, RE::NiNode* a_node, int a_element, float a_factor)
+		void KeepOwn(Own& a_own, RE::NiNode* a_node, Crossfire::Core::Rgb a_color, float a_factor)
 		{
 			if (!a_node) {
 				DropOwn(a_own);
@@ -146,11 +220,19 @@ namespace Plugin
 				a_own.registered.reset(registered);
 				a_own.node = a_node;
 			}
-			// its brightness and reach follow the stage directly (it is ours alone)
+			// its brightness and reach follow the stage directly (it is ours alone), written when they change (a new light starts at -1)
+			const std::uint32_t color = (static_cast<std::uint32_t>(a_color.r) << 16) | (static_cast<std::uint32_t>(a_color.g) << 8) | a_color.b;
+			if (a_own.color == color && a_own.factor == a_factor) {
+				return;
+			}
+			a_own.color = color;
+			a_own.factor = a_factor;
 			auto&       data = a_own.light->GetLightRuntimeData();
 			const float fade = kOwnFade * a_factor;
 			const float reach = kOwnReach * a_factor;
-			data.diffuse = ColorOf(a_element);
+			// the color at full strength (its brightest channel 1), as the clash light hangs its own (ClashLights.cpp Hang)
+			const float top = static_cast<float>((std::max)({ a_color.r, a_color.g, a_color.b }));
+			data.diffuse = top > 0.0f ? RE::NiColor{ a_color.r / top, a_color.g / top, a_color.b / top } : RE::NiColor{ 1.0f, 1.0f, 1.0f };
 			data.fade = fade;
 			SetReach(data, reach);
 			if (LightWords::LightLimitFix()) {
@@ -228,9 +310,12 @@ namespace Plugin
 			gLights.clear();
 			DropOwn(gOwn[0]);
 			DropOwn(gOwn[1]);
+			HandOn(0, 1.0f);
+			HandOn(1, 1.0f);
 			gScaled = 0;
 			gFrozen = 0;
 			gOwnCount = 0;
+			gOwned = 0;
 			gFactor[0] = 1.0f;
 			gFactor[1] = 1.0f;
 		}
@@ -243,7 +328,7 @@ namespace Plugin
 			return;
 		}
 		const Heat::Stage stages[2]{ a_left, a_right };
-		// the burnout's sputter dips the light with its spell (Overload.cpp; 1 otherwise)
+		// the burnout's sputter dips the light with its spell (Surge.cpp; 1 otherwise)
 		const float factors[2]{ (a_s.lightGrowth ? Heat::LightFactor(a_s.lightPerStage, a_left) : 1.0f) * HandLightFactor(0),
 			(a_s.lightGrowth ? Heat::LightFactor(a_s.lightPerStage, a_right) : 1.0f) * HandLightFactor(1) };
 		// cold, with nothing dipped: no light to scale and no glow of our own wanted, so the hands are not walked at all
@@ -251,6 +336,8 @@ namespace Plugin
 			if (!gLights.empty() || gOwn[0].light || gOwn[1].light) {
 				PutAllBack();
 			}
+			HandOn(0, 1.0f);
+			HandOn(1, 1.0f);
 			return;
 		}
 		++gFrame;
@@ -258,6 +345,7 @@ namespace Plugin
 		for (std::size_t hand = 0; hand < 2; ++hand) {
 			const float factor = factors[hand];
 			gFactor[hand] = factor;
+			HandOn(hand, factor);
 			const auto  nodes = NodesOf(player, hand);
 			std::size_t others = 0;
 			for (auto* node : nodes) {
@@ -274,26 +362,54 @@ namespace Plugin
 			const auto* item = player->GetEquippedObject(hand == 0);
 			const auto* spell = item ? item->As<RE::MagicItem>() : nullptr;
 			const bool  want = a_s.handGlow && drawn && spell && others == 0 && stages[hand] >= Heat::Stage::kWarm;
-			KeepOwn(gOwn[hand], want ? ThirdPersonMagicNode(player, hand) : nullptr, spell ? Read(spell).element : 0,
+			const auto  color = want ? Crossfire::LookOfSpell(spell).color : Crossfire::Core::Rgb{ 255, 235, 204 };
+			KeepOwn(gOwn[hand], want ? ThirdPersonMagicNode(player, hand) : nullptr, color,
 				Heat::LightFactor(std::max(a_s.lightPerStage, 0.15f), stages[hand]) * HandLightFactor(hand));
 		}
 		// lights that left the hands go back as they were
-		std::size_t frozen = 0;
+		std::size_t frozen = 0, owned = 0;
 		for (auto it = gLights.begin(); it != gLights.end();) {
 			if (gFrame - it->second.frame > kKeepFrames) {
 				Restore(it->second);
 				it = gLights.erase(it);
 			} else {
 				frozen += it->second.fade.frozen ? 1 : 0;
+				owned += it->second.owned ? 1 : 0;
 				++it;
 			}
 		}
-		gScaled = gLights.size();
+		gScaled = gLights.size() - owned;
+		gOwned = owned;
 		gFrozen = frozen;
 		gOwnCount = (gOwn[0].light ? 1u : 0u) + (gOwn[1].light ? 1u : 0u);
 	}
 
 	bool HandsAtRest() { return gLights.empty() && !gOwn[0].light && !gOwn[1].light; }
+
+	// nothing on the hands needs a frame of ours: every light there is Illuminated's or RELight's, which take the factor
+	// themselves, and no glow of ours hangs (it follows the hand's spell and the draw, looked at each frame it runs)
+	bool HandsQuiet() { return !gOwn[0].light && !gOwn[1].light && gScaled.load(std::memory_order_relaxed) == 0; }
+
+	void FindHandLightOwners()
+	{
+		static constexpr std::pair<const wchar_t*, const char*> kMods[]{ { L"Illuminated.dll", "Illuminated" },
+			{ L"RELightSpellLightingNG.dll", "RELight" } };
+		gOwnerCount = 0;
+		for (const auto& [dll, name] : kMods) {
+			const auto module = ::GetModuleHandleW(dll);
+			if (!module) {
+				continue;
+			}
+			const auto setFactor = reinterpret_cast<SetFactorFn>(::GetProcAddress(module, "SetHandLightFactor"));
+			const auto owns = reinterpret_cast<OwnsFn>(::GetProcAddress(module, "OwnsHandLight"));
+			if (!setFactor || !owns) {
+				SKSE::log::info("{} is loaded without the hand-light factor (an older version): its hand lights are scaled here", name);
+				continue;
+			}
+			gOwners[gOwnerCount++] = { name, setFactor, owns, {} };
+			SKSE::log::info("{} takes the hand-light factor: its own hand lights are scaled by it, only on a change", name);
+		}
+	}
 
 	void RenewHandGlow()
 	{
@@ -310,6 +426,6 @@ namespace Plugin
 
 	HandsView HandsNow()
 	{
-		return { gScaled.load(), gFrozen.load(), gOwnCount.load(), { gFactor[0].load(), gFactor[1].load() } };
+		return { gScaled.load(), gFrozen.load(), gOwnCount.load(), { gFactor[0].load(), gFactor[1].load() }, gOwned.load() };
 	}
 }

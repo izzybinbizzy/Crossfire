@@ -1,4 +1,4 @@
-// Arcane Overdrive - SKSE plugin: the clashes and spell struggles (Crossfire's code, brought home)
+// Crossfire - SKSE plugin: the clashes and spell struggles
 // Copyright (C) 2026 izzydoingit
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
@@ -13,6 +13,7 @@
 // Everything the game gives us is checked before it is used; anything odd is simply left out of the frame.
 
 #include "ClashShared.h"
+#include "Plugin.h"
 #include "Guarded.h"
 
 #include "CrossfireAPI.h"
@@ -97,11 +98,27 @@ namespace Crossfire
 		// a missile's first frame has not moved yet, so the pass looks on for a moment after the last thing it saw in flight; long
 		// enough too for the limits timed on gClock (a skill reward's, and a burst's when its setting is longer) to run out first
 		constexpr float            kQuietSeconds = 1.0f;
-		std::atomic<bool>          gWoken{ true };     // a projectile loaded, a light or design was added, a setting changed, a game loaded
-		std::atomic<bool>          gRunning{ false };  // the pass has not come to rest yet
 		std::atomic<std::uint32_t> gPassFrames{ 0 };
 		bool                       gFlying{ false };   // this pass saw a projectile in flight in range
 		float                      gQuietFor{ 0.0f };  // seconds with nothing to do
+		// the quiet time ran out with only our lights still fading: the pass looks at their ends alone until a wake
+		bool gLightsOnly{ false };
+
+		// the ground clash (his 1106): the player's spells' hits on land, a static or a wall, noted by the impact hooks on any
+		// thread (NoteGroundHit) and played here on the main thread
+		struct GroundHit
+		{
+			const RE::MagicItem* spell{ nullptr };
+			RE::NiPoint3         at{};
+			RE::NiPoint3         back{};  // the impact's negative velocity: the burst faces where the spell came from
+			RE::ObjectRefHandle  collidee{};
+			std::uint32_t        material{ 0 };
+			std::uintptr_t       projectile{ 0 };
+		};
+		std::mutex                                 gGroundLock;
+		std::vector<GroundHit>                     gGroundNoted, gGroundNow;
+		std::unordered_map<std::uintptr_t, double> gGroundSeen;  // a projectile's last ground burst (gClock): a spray's at most every 0.3 s
+		std::atomic<std::uint32_t>                 gPlayerNative{ 0 };
 
 		void Gather()
 		{
@@ -302,22 +319,28 @@ namespace Crossfire
 			float                           scale{ 1.0f };
 			bool                            casts{ false };  // it casts the clash's real light (a family's design, not a pair's extra)
 			int                             frames{ 0 };
+			bool                            surface{ false };  // a ground clash's surface answer (Core::SurfaceMatter)
 		};
 		std::vector<PendingArt> gArrivals;
 
-		[[nodiscard]] bool Tint(RE::NiAVObject* a_root, Core::Rgb a_light)
+		[[nodiscard]] bool Tint(RE::NiAVObject* a_root, Core::Rgb a_light, bool a_surface)
 		{
 			bool any = false;
 			RE::BSVisit::TraverseScenegraphGeometries(a_root, [&](RE::BSGeometry* a_geometry) {
-				auto* raw = a_geometry ? a_geometry->GetGeometryRuntimeData().shaderProperty.get() : nullptr;
-				auto* prop = raw ? netimmerse_cast<RE::BSEffectShaderProperty*>(raw) : nullptr;
-				auto* mat = prop ? static_cast<RE::BSEffectShaderMaterial*>(prop->GetMaterial()) : nullptr;
+				const auto* data = a_geometry ? &a_geometry->GetGeometryRuntimeData() : nullptr;
+				auto*       raw = data ? data->shaderProperty.get() : nullptr;
+				auto*       prop = raw ? netimmerse_cast<RE::BSEffectShaderProperty*>(raw) : nullptr;
+				auto*       mat = prop ? static_cast<RE::BSEffectShaderMaterial*>(prop->GetMaterial()) : nullptr;
 				if (!mat) {
 					return RE::BSVisit::BSVisitControl::kContinue;
 				}
-				const char* name = a_geometry->name.c_str();
-				const auto  mode = Core::TintModeOf(name ? name : "", mat->baseColor.red, mat->baseColor.green, mat->baseColor.blue);
-				if (mode == Core::TintMode::kKeep) {
+				const char*            name = a_geometry->name.c_str();
+				const std::string_view block{ name ? name : "" };
+				const auto             mode = Core::TintModeOf(block, mat->baseColor.red, mat->baseColor.green, mat->baseColor.blue);
+				const auto*            alpha = data->alphaProperty.get();
+				const bool             blended = alpha && alpha->GetDestBlendMode() != RE::NiAlphaProperty::AlphaFunction::kOne;
+				const bool             matter = a_surface && Core::SurfaceMatter(block, mode, blended);
+				if (mode == Core::TintMode::kKeep && !matter) {
 					return RE::BSVisit::BSVisitControl::kContinue;
 				}
 				auto* fresh = static_cast<RE::BSEffectShaderMaterial*>(mat->Create());
@@ -325,7 +348,7 @@ namespace Crossfire
 					return RE::BSVisit::BSVisitControl::kContinue;
 				}
 				fresh->CopyMembers(mat);
-				const auto c = Core::Tinted(a_light, mode);
+				const auto c = matter ? Core::Matter(a_light, mat->baseColor.red, mat->baseColor.green, mat->baseColor.blue) : Core::Tinted(a_light, mode);
 				fresh->baseColor.red = c[0];
 				fresh->baseColor.green = c[1];
 				fresh->baseColor.blue = c[2];
@@ -345,6 +368,16 @@ namespace Crossfire
 			if (a_shown && gArrivals.size() < 64) {
 				gArrivals.push_back({ RE::NiPointer<RE::BSTempEffect>(a_shown), a_light, a_ground, Scale(a_scale), a_casts });
 				Wake();
+			}
+		}
+
+		// a ground clash's surface answer: as Arrive, its blocks of matter taking the surface's own color (Core::Matter)
+		void ArriveSurface(RE::BSTempEffectParticle* a_shown, Core::Rgb a_color, float a_ground, float a_scale, bool a_casts)
+		{
+			const auto before = gArrivals.size();
+			Arrive(a_shown, a_color, a_ground, a_scale, a_casts);
+			if (gArrivals.size() > before) {
+				gArrivals.back().surface = true;
 			}
 		}
 
@@ -374,7 +407,7 @@ namespace Crossfire
 				auto* shown = static_cast<RE::BSTempEffectParticle*>(a.effect.get());
 				if (shown && shown->particleObject) {
 					auto* root = shown->particleObject.get();
-					if (a.light && Tint(root, *a.light)) {
+					if (a.light && Tint(root, *a.light, a.surface)) {
 						gStats.tinted.fetch_add(1, std::memory_order_relaxed);
 					}
 					if (auto* node = root->GetObjectByName(ground)) {
@@ -395,8 +428,9 @@ namespace Crossfire
 		// what a clash shows where a projectile went: its own (or its element's) explosion when it only shows, else its
 		// element's stand-in model, and its look's design in its own color (and `a_also`'s, when it looks different).
 		// False when there was nothing to show, or the limiter held it back. a_design false: the burst only, no design.
+		// a_size: the designs' size by the spells' strength (Core::DesignSize); the burst itself keeps its own
 		bool ShowBurst(RE::Projectile* a_p, const RE::BGSProjectile* a_base, const Info& a_info, Vec3 a_at, std::uint64_t a_pair,
-			const Core::Config& a_cfg, const Info* a_also = nullptr, bool a_design = true)
+			const Core::Config& a_cfg, const Info* a_also = nullptr, bool a_design = true, float a_size = 1.0f)
 		{
 			auto*       explosion = BurstOf(a_p, a_base, a_info.element, a_cfg);
 			const char* model = !explosion && a_cfg.standInBursts ? StandInModel(a_info.element) : nullptr;
@@ -412,10 +446,11 @@ namespace Crossfire
 				ModelHere(model, a_at, a_cfg.burstScale, a_p);
 			}
 			const float heading = HeadingOf(a_p);
-			const float ground = GroundBelow(a_p, a_at, a_cfg.burstScale);
-			Arrive(ModelHere(art, a_at, a_cfg.burstScale, a_p, heading), LightOf(&a_info), ground, a_cfg.burstScale, true);
+			const float scale = a_cfg.burstScale * a_size;
+			const float ground = GroundBelow(a_p, a_at, scale);
+			Arrive(ModelHere(art, a_at, scale, a_p, heading), LightOf(&a_info), ground, scale, true);
 			// one light a clash: the second family's design is tinted but casts none
-			Arrive(ModelHere(also, a_at, a_cfg.burstScale, a_p, heading), LightOf(a_also), ground, a_cfg.burstScale, !art);
+			Arrive(ModelHere(also, a_at, scale, a_p, heading), LightOf(a_also), ground, scale, !art);
 			return true;
 		}
 
@@ -428,13 +463,58 @@ namespace Crossfire
 
 		// a special pair's own design on top of both bursts (fire and frost: steam; the same spell: resonance) - only where
 		// a burst was allowed, so it obeys the same limits
-		void ShowPair(const Info& a, const Info& b, Vec3 a_at, RE::Projectile* a_p, const Core::Config& a_cfg)
+		// each noted hit plays the spell's own design small (any Heat), bigger in Surge, and the surface's answer beside it
+		void PlayGround(const Core::Config& a_cfg)
 		{
-			const bool same = a.spell && a.spell == b.spell;
+			{
+				std::scoped_lock lock(gGroundLock);
+				gGroundNow.swap(gGroundNoted);
+			}
+			if (gGroundNow.empty()) {
+				return;
+			}
+			std::erase_if(gGroundSeen, [](const auto& a_kv) { return gClock - a_kv.second > 2.0; });
+			const bool  surge = Plugin::PlayerView().state == Heat::Meter::State::kSurge;
+			const bool  spellBurst = surge ? (a_cfg.groundSurge || a_cfg.groundBursts) : a_cfg.groundBursts;
+			const float scale = a_cfg.burstScale * Core::GroundSize(surge && a_cfg.groundSurge);
+			for (const auto& h : gGroundNow) {
+				// a hit on someone is the spell's own hit, not the ground's
+				if (const auto target = h.collidee.get(); target && target->As<RE::Actor>()) {
+					continue;
+				}
+				if (const auto it = gGroundSeen.find(h.projectile); it != gGroundSeen.end() && gClock - it->second < 0.3) {
+					continue;
+				}
+				gGroundSeen[h.projectile] = gClock;
+				const Vec3  at{ h.at.x, h.at.y, h.at.z };
+				const float heading = std::atan2(h.back.x, h.back.y);
+				const float ground = GroundBelow(nullptr, at, scale);
+				const auto  look = LookOfSpell(h.spell);
+				if (spellBurst) {
+					Arrive(ModelHere(ClashArt(look.look), at, scale, nullptr, heading), look.color, ground, scale, true);
+				}
+				if (a_cfg.groundSurfaces) {
+					const auto  surface = Core::SurfaceDesignOf(Core::SurfaceOf(h.material), look.look);
+					const char* art = !surface.any ? nullptr : (surface.steam ? PairArtFor(look.look, "Steam", false) : ClashArt(surface.look));
+					// one light a hit: the surface's answer casts one only when the spell's own burst is off
+					ArriveSurface(ModelHere(art, at, scale, nullptr, heading), surface.color, ground, scale, !spellBurst);
+				}
+			}
+			gGroundNow.clear();
+		}
+
+		// a_pFromA: a_p is a's projectile. A design is made with its first look's caster behind it, so it turns half round
+		// when the projectile it rides is the second look's (a pull reaches the absorbing caster, a push leaves the pusher)
+		void ShowPair(const Info& a, const Info& b, Vec3 a_at, RE::Projectile* a_p, bool a_pFromA, const Core::Config& a_cfg, float a_size = 1.0f)
+		{
+			const bool  same = a.spell && a.spell == b.spell;
+			const float scale = a_cfg.burstScale * a_size;
+			const bool  first = Core::PairFromFirst(a.look, b.look) == a_pFromA;
+			const float heading = HeadingOf(a_p) + (first ? 0.0f : std::numbers::pi_v<float>);
 			if (const char* art = a_cfg.designs ? PairArtFor(a.look, Core::PairOf(a.look, b.look, same), same) : nullptr) {
-				if (auto* shown = ModelHere(art, a_at, a_cfg.burstScale, a_p, HeadingOf(a_p))) {
+				if (auto* shown = ModelHere(art, a_at, scale, a_p, heading)) {
 					gStats.pairs.fetch_add(1, std::memory_order_relaxed);
-					Arrive(shown, same ? LightOf(&a) : std::nullopt, GroundBelow(a_p, a_at, a_cfg.burstScale), a_cfg.burstScale, false);
+					Arrive(shown, same ? LightOf(&a) : std::nullopt, GroundBelow(a_p, a_at, scale), scale, false);
 				}
 			}
 		}
@@ -451,7 +531,7 @@ namespace Crossfire
 
 		// true when it burst where it went
 		// a_also: the other projectile's look, when it dies in the same clash (one burst shows both designs)
-		bool Settle(Entry& a_e, bool a_kill, float a_before, float a_after, Vec3 a_at, std::uint64_t a_pair, const Core::Config& a_cfg,
+		bool Settle(Entry& a_e, bool a_kill, float a_before, float a_after, Vec3 a_at, std::uint64_t a_pair, const Core::Config& a_cfg, float a_size,
 			const Info* a_also = nullptr)
 		{
 			auto* p = a_e.ref.get();
@@ -459,7 +539,7 @@ namespace Crossfire
 				return false;  // a bolt's line kept after its projectile went: immune, nothing to change
 			}
 			if (a_kill) {
-				const bool burst = a_cfg.explosions && ShowBurst(p, a_e.base, a_e.info, a_at, a_pair, a_cfg, a_also);
+				const bool burst = a_cfg.explosions && ShowBurst(p, a_e.base, a_e.info, a_at, a_pair, a_cfg, a_also, true, a_size);
 				KillEntry(a_e, gStats.destroyed);
 				return burst;
 			}
@@ -517,7 +597,7 @@ namespace Crossfire
 			if (a_cfg.modEvents && gEvents.Allow(a_pair)) {
 				if (auto* source = SKSE::GetModCallbackEventSource()) {
 					// strArg "Fire,Frost"; numArg: 1 the first was destroyed, 2 the second, 3 both; sender: the first's shooter
-					SKSE::ModCallbackEvent event{ "ArcaneOverdrive_Clash",
+					SKSE::ModCallbackEvent event{ "Crossfire_Clash",
 						std::format("{},{}", Core::ElementName(a.info.element), Core::ElementName(b.info.element)),
 						static_cast<float>((a_o.killA ? 1 : 0) + (a_o.killB ? 2 : 0)), a.shooterRef.get() };
 					source->SendEvent(&event);
@@ -549,19 +629,50 @@ namespace Crossfire
 		gXP = {};
 		gEvents = {};
 		gStats.tracked.store(0, std::memory_order_relaxed);
+		// a ground hit noted in the world going away is not played in the next one
+		{
+			std::scoped_lock lock(gGroundLock);
+			gGroundNoted.clear();
+		}
+		gGroundSeen.clear();
 	}
 
-	void          Wake() noexcept { gWoken = true; }
-	bool          Awake() noexcept { return gRunning.load(std::memory_order_relaxed) || gWoken.load(std::memory_order_relaxed); }
+	void Wake() noexcept { Plugin::gArmed.fetch_or(Plugin::kClashesWoken, std::memory_order_relaxed); }
+
+	void NoteGroundHit(RE::Projectile* a_projectile, const RE::Projectile::ImpactData* a_impact)
+	{
+		// null: the game added no impact; the player's spells only (her handle as the pass last read it - a projectile of hers
+		// is never the first thing after a load: her casts wake the pass)
+		if (!a_projectile || !a_impact) {
+			return;
+		}
+		const auto& rd = a_projectile->GetProjectileRuntimeData();
+		const auto  me = gPlayerNative.load(std::memory_order_relaxed);
+		if (!rd.spell || !me || rd.shooter.native_handle() != me) {
+			return;
+		}
+		GroundHit hit{ rd.spell, a_impact->desiredTargetLoc, a_impact->negativeVelocity, a_impact->collidee,
+			a_impact->material ? static_cast<std::uint32_t>(a_impact->material->materialID) : 0u, reinterpret_cast<std::uintptr_t>(a_projectile) };
+		{
+			std::scoped_lock lock(gGroundLock);
+			if (gGroundNoted.size() >= 32) {
+				return;
+			}
+			gGroundNoted.push_back(hit);
+		}
+		Wake();
+	}
+	bool          Awake() noexcept { return (Plugin::gArmed.load(std::memory_order_relaxed) & (Plugin::kClashesWoken | Plugin::kClashesRunning)) != 0; }
 	std::uint32_t PassFrames() noexcept { return gPassFrames.load(std::memory_order_relaxed); }
 
 	void Update(float a_delta)
 	{
 		// before anything is read: a wake from here on runs the pass again next frame
-		gRunning = true;
+		Plugin::gArmed.fetch_or(Plugin::kClashesRunning, std::memory_order_relaxed);
 		// a wake starts the quiet time again: what woke the pass may not be in the manager's lists yet
-		if (gWoken.exchange(false)) {
+		if ((Plugin::gArmed.fetch_and(~std::uint32_t{ Plugin::kClashesWoken }, std::memory_order_relaxed) & Plugin::kClashesWoken) != 0) {
 			gQuietFor = 0.0f;
+			gLightsOnly = false;
 		}
 		gPassFrames.fetch_add(1, std::memory_order_relaxed);
 		gFlying = false;
@@ -571,20 +682,32 @@ namespace Crossfire
 			float dt{ 0.0f };
 			~ToRest()
 			{
-				if (gFlying || !gLinger.empty() || Struggles::Active() || !gArrivals.empty() || LightsLit() != 0) {
+				if (gFlying || !gLinger.empty() || Struggles::Active() || !gArrivals.empty()) {
 					gQuietFor = 0.0f;
+					gLightsOnly = false;
 					return;
 				}
 				gQuietFor += dt;
 				if (gQuietFor >= std::max(kQuietSeconds, Live().explosionCooldown)) {
+					// a light still fading needs only its own look each frame, never the clash judging
+					if (LightsLit() != 0) {
+						gLightsOnly = true;
+						return;
+					}
 					gQuietFor = 0.0f;
-					gRunning = false;
+					gLightsOnly = false;
+					Plugin::gArmed.fetch_and(~std::uint32_t{ Plugin::kClashesRunning }, std::memory_order_relaxed);
 				}
 			}
 		} toRest{ std::isfinite(a_delta) ? std::clamp(a_delta, 0.0f, 0.25f) : 0.0f };
 		NotePassRan();
 		const auto& cfg = Live();
 		UpdateLights(std::isfinite(a_delta) ? a_delta : 0.0f);
+		// before the switch: the hand effects are tinted with the clashes off too, and an arrival never keeps the pass awake for good
+		ArtArrived(cfg);
+		if (gLightsOnly) {
+			return;
+		}
 		if (!cfg.enabled) {
 			if (!gTracks.empty() || Struggles::Active()) {
 				Struggles::Reset(true);  // held beams get their range back first, while their handles still mean something
@@ -592,6 +715,7 @@ namespace Crossfire
 			}
 			return;
 		}
+		PlayGround(cfg);
 		if (!std::isfinite(a_delta) || a_delta <= 0.0f) {
 			gFlying = true;  // not a sign of rest: whatever flew still flies when time runs again
 			return;          // time stood still this frame: nothing moved, so nothing is judged
@@ -599,7 +723,6 @@ namespace Crossfire
 		a_delta = std::min(a_delta, 0.25f);
 		++gFrame;
 		gClock += static_cast<double>(a_delta);
-		ArtArrived(cfg);
 
 		auto* player = RE::PlayerCharacter::GetSingleton();
 		auto* myCell = player ? player->GetParentCell() : nullptr;
@@ -611,7 +734,9 @@ namespace Crossfire
 		const Vec3  me = V(player->GetPosition());
 		const float maxDistance2 = cfg.maxDistance * cfg.maxDistance;
 		const auto  playerHandle = player->GetHandle().native_handle();
-		const auto  radius = [&](float a_own) { return Core::Radius(a_own, cfg); };
+		// the impact hooks' filter for the ground clash reads it from any thread (NoteGroundHit)
+		gPlayerNative.store(playerHandle, std::memory_order_relaxed);
+		const auto radius = [&](float a_own) { return Core::Radius(a_own, cfg); };
 
 		Gather();
 		gEntries.clear();
@@ -793,6 +918,11 @@ namespace Crossfire
 			gBodies.push_back(b);
 			gFlying = true;
 		}
+		// one clashable projectile alone meets nothing: the pass rests after its quiet second, and the next one's arrival (Load3D)
+		// wakes it again
+		if (gEntries.size() < 2) {
+			gFlying = false;
+		}
 		// the bolts: remember each live one's line; a line whose projectile has gone clashes on until BoltLinger runs out
 		for (auto& [h, l] : gLinger) {
 			l.seen = false;
@@ -863,11 +993,11 @@ namespace Crossfire
 		}
 		Struggles::Frame(gStreams, cfg, a_delta, gFrame);
 		if (cfg.debugLog && gFrame % 300 == 0 && !gEntries.empty()) {
-			SKSE::log::info("pass: {} projectile(s) in range, {} of them lockable stream(s), {} handle(s) in the manager", gEntries.size(),
+			SKSE::log::info("pass: {} projectile(s) in range ({} lockable stream(s)), {} handle(s) in the manager", gEntries.size(),
 				gStreams.size(), gHandles.size());
 			for (const auto& st : gStreams) {
 				SKSE::log::info("  stream: {}{:08X} from ({:.0f}, {:.0f}, {:.0f}) aim ({:.2f}, {:.2f}, {:.2f}) length {:.0f} radius {:.0f}",
-					st.player ? "yours " : "", st.base ? st.base->GetFormID() : 0, st.now.x, st.now.y, st.now.z, st.dir.x, st.dir.y, st.dir.z, st.length,
+					st.player ? "the player's " : "", st.base ? st.base->GetFormID() : 0, st.now.x, st.now.y, st.now.z, st.dir.x, st.dir.y, st.dir.z, st.length,
 					st.radius);
 			}
 		}
@@ -915,10 +1045,11 @@ namespace Crossfire
 				gSettled.insert(meeting);
 				const auto    pair = PairKey(a.shooter, b.shooter);
 				Core::Outcome o{ true, !a.ghost, !b.ghost, a.track->strength, b.track->strength };
+				const float   size = cfg.designsBySize ? Core::DesignSize((std::max)(a.track->strength, b.track->strength)) : 1.0f;
 				if (cfg.debugLog) {
-					SKSE::log::info("bolts meet: {:08X}{}{} vs {:08X}{}{} at ({:.0f}, {:.0f}, {:.0f})", a.base->GetFormID(), a.player ? " (yours)" : "",
-						a.ghost ? " (line)" : "", b.base->GetFormID(), b.player ? " (yours)" : "", b.ghost ? " (line)" : "", c.touch.point.x,
-						c.touch.point.y, c.touch.point.z);
+					SKSE::log::info("bolts meet: {:08X}{}{} vs {:08X}{}{} at ({:.0f}, {:.0f}, {:.0f}), design x{:.2f}", a.base->GetFormID(),
+						a.player ? " (the player's)" : "", a.ghost ? " (line)" : "", b.base->GetFormID(), b.player ? " (the player's)" : "",
+						b.ghost ? " (line)" : "", c.touch.point.x, c.touch.point.y, c.touch.point.z, size);
 				}
 				Tell(a, b, o, c.touch.point, pair, cfg);
 				ClashEvent(Core::ElementName(a.info.element), Core::ElementName(b.info.element), !a.ghost, !b.ghost, a.player || b.player);
@@ -927,8 +1058,8 @@ namespace Crossfire
 					const Entry* live = !a.ghost && a.ref ? &a : (!b.ghost && b.ref ? &b : nullptr);
 					const Entry& shown = live ? *live : a;
 					const Entry& other = &shown == &a ? b : a;
-					if (ShowBurst(live ? live->ref.get() : nullptr, shown.base, shown.info, c.touch.point, pair, cfg, &other.info)) {
-						ShowPair(a.info, b.info, c.touch.point, live ? live->ref.get() : nullptr, cfg);
+					if (ShowBurst(live ? live->ref.get() : nullptr, shown.base, shown.info, c.touch.point, pair, cfg, &other.info, true, size)) {
+						ShowPair(a.info, b.info, c.touch.point, live ? live->ref.get() : nullptr, live == &a, cfg, size);
 					}
 				}
 				for (Entry* x : { &a, &b }) {
@@ -947,22 +1078,23 @@ namespace Crossfire
 			gStats.clashes.fetch_add(1, std::memory_order_relaxed);
 			gSettled.insert(meeting);
 			ClashEvent(Core::ElementName(a.info.element), Core::ElementName(b.info.element), o.killA, o.killB, a.player || b.player);
-			const auto pair = PairKey(a.shooter, b.shooter);
+			const auto  pair = PairKey(a.shooter, b.shooter);
+			const float size = cfg.designsBySize ? Core::DesignSize((std::max)(sa, sb)) : 1.0f;
 			if (cfg.debugLog) {
-				SKSE::log::info("clash: {:08X} {} {:.0f} by {:08X}{} vs {:08X} {} {:.0f} by {:08X}{} at ({:.0f}, {:.0f}, {:.0f}), t {:.2f}: {} / {}",
+				SKSE::log::info("clash: {:08X} {} {:.0f} by {:08X}{} vs {:08X} {} {:.0f} by {:08X}{} at ({:.0f}, {:.0f}, {:.0f}), t {:.2f}: {} / {}, design x{:.2f}",
 					a.base->GetFormID(), Core::ElementName(a.info.element), sa, a.shooterRef ? a.shooterRef->GetFormID() : 0,
-					a.player ? " (yours)" : "", b.base->GetFormID(), Core::ElementName(b.info.element), sb,
-					b.shooterRef ? b.shooterRef->GetFormID() : 0, b.player ? " (yours)" : "", c.touch.point.x, c.touch.point.y, c.touch.point.z,
+					a.player ? " (the player's)" : "", b.base->GetFormID(), Core::ElementName(b.info.element), sb,
+					b.shooterRef ? b.shooterRef->GetFormID() : 0, b.player ? " (the player's)" : "", c.touch.point.x, c.touch.point.y, c.touch.point.z,
 					c.touch.t, o.killA ? "destroyed" : (o.strengthA < sa ? std::format("left {:.0f}", o.strengthA) : "untouched"),
-					o.killB ? "destroyed" : (o.strengthB < sb ? std::format("left {:.0f}", o.strengthB) : "untouched"));
+					o.killB ? "destroyed" : (o.strengthB < sb ? std::format("left {:.0f}", o.strengthB) : "untouched"), size);
 			}
 			Tell(a, b, o, c.touch.point, pair, cfg);  // before Settle: it reads the strengths as they were
 			RE::Projectile* at = !a.ghost && a.ref ? a.ref.get() : (!b.ghost && b.ref ? b.ref.get() : nullptr);
 			// both destroyed: the first burst carries both designs - the burst limiter would hold the second back
-			const bool burstA = Settle(a, o.killA, sa, o.strengthA, c.touch.point, pair, cfg, o.killB ? &b.info : nullptr);
-			const bool burstB = Settle(b, o.killB, sb, o.strengthB, c.touch.point, pair, cfg, o.killA ? &a.info : nullptr);
+			const bool burstA = Settle(a, o.killA, sa, o.strengthA, c.touch.point, pair, cfg, size, o.killB ? &b.info : nullptr);
+			const bool burstB = Settle(b, o.killB, sb, o.strengthB, c.touch.point, pair, cfg, size, o.killA ? &a.info : nullptr);
 			if (burstA || burstB) {
-				ShowPair(a.info, b.info, c.touch.point, at, cfg);
+				ShowPair(a.info, b.info, c.touch.point, at, !a.ghost && a.ref, cfg, size);
 			}
 			Reward(a, b, o.killB, cfg);
 			Reward(b, a, o.killA, cfg);
@@ -1006,10 +1138,18 @@ namespace Crossfire
 		if (!p) {
 			return false;
 		}
-		return ShowBurst(p, e.base, e.info, a_at, a_pair, a_config, a_also, a_design);
+		// a struggle's design sized by its stream's strength, as a bolt clash's is (DesignsBySize)
+		const float size = a_config.designsBySize && e.track ? Core::DesignSize(e.track->strength) : 1.0f;
+		return ShowBurst(p, e.base, e.info, a_at, a_pair, a_config, a_also, a_design, size);
 	}
 
-	bool ShowDesign(std::string_view a_look, std::string_view a_pair, std::optional<Core::Rgb> a_color, float a_ahead, float a_up)
+	void TintArt(RE::BSTempEffectParticle* a_shown, Core::Rgb a_color)
+	{
+		// no ground node and no light of its own: only its blocks take the color
+		Arrive(a_shown, a_color, -100.0f, 1.0f, false);
+	}
+
+	bool ShowDesign(std::string_view a_look, std::string_view a_pair, std::optional<Core::Rgb> a_color, float a_ahead, float a_up, float a_size)
 	{
 		std::optional<Core::Look> look;
 		for (std::size_t l = 0; l < Core::kLooks; ++l) {
@@ -1019,11 +1159,12 @@ namespace Crossfire
 		}
 		auto* tasks = SKSE::GetTaskInterface();
 		// the art is looked up at data load: until then (and for a look or pair with no mesh) there is nothing to show
+		const float size = std::isfinite(a_size) && a_size > 0.0f ? std::clamp(a_size, 0.25f, 4.0f) : 1.0f;
 		if (!look || !ClashArtReady() || !tasks || !std::isfinite(a_ahead) || !std::isfinite(a_up) ||
 			!(a_pair.empty() ? ClashArt(*look) : PairArtFor(*look, a_pair, a_pair == "Resonance"))) {
 			return false;
 		}
-		tasks->AddTask([look = *look, pair = std::string(a_pair), a_color, a_ahead, a_up]() {
+		tasks->AddTask([look = *look, pair = std::string(a_pair), a_color, a_ahead, a_up, size]() {
 			Safe::Guarded("a design shown for DevBench", [&] {
 				auto* player = RE::PlayerCharacter::GetSingleton();
 				if (!player) {
@@ -1033,8 +1174,8 @@ namespace Crossfire
 				const auto       p = player->GetPosition();
 				const Core::Vec3 at{ p.x + a_ahead * std::sin(heading), p.y + a_ahead * std::cos(heading), p.z + a_up };
 				const char*      art = pair.empty() ? ClashArt(look) : PairArtFor(look, pair, pair == "Resonance");
-				Arrive(ModelHere(art, at, 1.0f, nullptr, heading), a_color ? a_color : std::optional(Core::LookTint(look)), (std::max)(-a_up, -400.0f),
-					1.0f, pair.empty());
+				Arrive(ModelHere(art, at, size, nullptr, heading), a_color ? a_color : std::optional(Core::LookTint(look)), (std::max)(-a_up, -400.0f),
+					size, pair.empty());
 			});
 		});
 		return true;

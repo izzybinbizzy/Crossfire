@@ -1,11 +1,11 @@
-// Arcane Overdrive - SKSE plugin
+// Crossfire - SKSE plugin
 // Copyright (C) 2026 izzydoingit
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
-// The Overdrive bar as TrueHUD's special bar (TrueHUD by Ersh, GPL-3.0; TrueHUDAPI.h copied unchanged): the extra bar under
+// The Surge bar as TrueHUD's special bar (TrueHUD by Ersh, GPL-3.0; TrueHUDAPI.h copied unchanged): the extra bar under
 // the player's health, magicka and stamina, and on the floating bars of enemies whose spells build heat. Filled with the
-// charge, colored by the Heat's stage, flashed when Overdrive is ready and at a misfire. TrueHUD lets one mod own its
-// special bar at a time: when another holds it, Arcane says so in its log and on the Debug page, and leaves it be.
+// charge, colored by the Heat's stage, flashed when Surge is ready and at a misfire. TrueHUD lets one mod own its
+// special bar at a time: when another holds it, Crossfire says so in its log and on the Debug page, and leaves it be.
 
 #include "Guarded.h"
 #include "Plugin.h"
@@ -48,11 +48,11 @@ namespace Plugin
 		std::atomic<int>         gState{ static_cast<int>(TrueHudState::kMissing) };
 
 		// the bar's color for the Heat's stage, 0xRRGGBB: tan cold, amber, orange, flame, red in the red zone, white-hot in
-		// Overdrive, ash in the burnout
+		// Surge, ash in the burnout
 		std::uint32_t ColorOf(const MeterView& a_v)
 		{
 			using S = Heat::Meter::State;
-			if (a_v.state == S::kOverdrive) {
+			if (a_v.state == S::kSurge) {
 				return 0xFFF0C8;
 			}
 			if (a_v.state == S::kCooldown) {
@@ -96,7 +96,7 @@ namespace Plugin
 			}
 			if (gOwned || r != APIResult::AlreadyTaken || !gTakenLogged) {
 				SKSE::log::info("TrueHUD's special bar: {} (asked: {}, registered: {})",
-					gOwned ? "the Overdrive bar" : "not ours - asked again at the next cast", static_cast<int>(r), static_cast<int>(registered));
+					gOwned ? "the Surge bar" : "not ours - asked again at the next cast", static_cast<int>(r), static_cast<int>(registered));
 				gTakenLogged = !gOwned;
 			}
 		}

@@ -1,202 +1,519 @@
-// Translation of the settings pages - shared by izzydoingit's SKSE plugins (the same file in each).
+// Translation of the settings pages - shared by izzydoingit's SKSE plugins (master: Tools\Shared Plugin Code).
 // Copyright (C) 2026 izzydoingit. GPL-3.0-or-later.
 //
-// SKSE Menu Framework translates only its own menu, so each plugin reads its own file:
-//   Data/SKSE/Plugins/<plugin folder>/Translation.json
-// a flat JSON object, every line "English text": "translated text". The mod ships it with the English on both sides (it
-// changes nothing); a translator replaces the right-hand side. A missing file, a missing line or an empty translation keeps
-// the English. A translation whose placeholders (%d, %s, %.0f ... or {}) do not match its English line is not used - it would
-// print garbage or crash - and the log says which.
+// The standard Skyrim translation files: each mod ships Data\Interface\Translations\<name>_ENGLISH.txt (UTF-16 with a byte order
+// mark, one "$Key<TAB>text" line per menu line, made by translationfiles.py from the menu's own lines). A translator copies it to
+// <name>_<LANGUAGE>.txt - the game's own language word: GERMAN, FRENCH, RUSSIAN ... - and changes the text after the tab. SKSE
+// reads such a file only for an enabled plugin of the same name (skse64 Translation.cpp ImportTranslationFiles) and these mods ship
+// none, so the file of the game's language is read here, line by line as the game reads one, into the mod's own table from one
+// main-thread task after data load - the game's translator is never written (an insert into that shared table crashed a player's
+// start, 2026-12-09) - and a menu line is looked up there by its key on the main thread the first time it is shown. A missing file or line keeps the English; a translation whose placeholders do not match its English line
+// is not used and the log names it (TranslationText.h Usable).
 #pragma once
 
-#include <algorithm>
-#include <filesystem>
-#include <fstream>
-#include <iterator>
+#include "TranslationText.h"
+
+#include "RE/Skyrim.h"
+#include "REX/W32/KERNEL32.h"
+#include "SKSE/SKSE.h"
+
+#include <cstdint>
+#include <cstring>
+#include <format>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
-
-#include <nlohmann/json.hpp>
 
 namespace Translation
 {
+	using TranslationText::Fill;
+	using TranslationText::Shown;
+
 	namespace Detail
 	{
-		inline std::unordered_map<std::string, std::string>& Map()
+		struct Hash
 		{
-			static std::unordered_map<std::string, std::string> map;
-			return map;
+			using is_transparent = void;
+			[[nodiscard]] std::size_t operator()(std::string_view a_text) const noexcept { return std::hash<std::string_view>{}(a_text); }
+		};
+
+		struct State
+		{
+			std::mutex                                                          lock;
+			std::string                                                         name;
+			std::string                                                         path;    // the file of the game's language, as Load's task found it
+			std::unordered_map<std::string, std::string, Hash, std::equal_to<>> lines;   // a line's cache key (CacheKey) -> what the menu shows
+			std::thread::id                                                     main{};  // the game's main thread, the one place the translator is read
+			std::unordered_set<std::string>                                     asked;   // cache keys asked for off it (copied: a caller's text may not outlive the call)
+			std::vector<std::function<void()>>                                  later;   // WhenReady work waiting for the main thread
+			bool                                                                queued{ false };
+			bool                                                                read{ false };      // the main thread has run Load's task
+			bool                                                                drained{ false };   // every WhenReady work queued before it has run
+			bool                                                                readable{ false };  // a file the game's reader takes was found
+			std::unordered_map<std::string, std::string>                        file;               // the file's "$key" -> its line (UTF-8); the game's translator is never written
+		};
+
+		[[nodiscard]] inline State& Get()
+		{
+			static State state;
+			return state;
 		}
 
-		// the printf conversions (%% excluded) and the {} fields of a line, in order. A '*' width or precision belongs to its
-		// conversion ("%*s" is not "%s" - it takes one more argument). a_format: the line is printed through printf, so the
-		// space and ' flags count too ("% d" takes an argument there); otherwise "100% is" stays plain text.
-		inline std::vector<std::string> Placeholders(std::string_view a_s, bool a_format = false)
+		// a line the caller says how it shows is kept apart from the same line guessed (the verdict may differ): a control mark in
+		// front, which no English line of ours starts with
+		[[nodiscard]] inline std::string CacheKey(std::string_view a_english, Shown a_shown)
 		{
-			const std::string_view   flags = a_format ? std::string_view("-+#0123456789.lhzjtLIw* '") : std::string_view("-+#0123456789.lhzjtLIw*");
-			std::vector<std::string> out;
-			for (std::size_t i = 0; i < a_s.size(); ++i) {
-				if (a_s[i] == '%') {
-					if (i + 1 < a_s.size() && a_s[i + 1] == '%') {
-						++i;
-						continue;
-					}
-					// a conversion is flags/width/length then one conversion letter - MSVC's own %S, %C, %Z and its I, I32,
-					// I64 and w sizes included ("%I64u" is one conversion, not "%I" and text)
-					std::size_t j = i + 1;
-					while (j < a_s.size() && flags.find(a_s[j]) != std::string_view::npos) {
-						++j;
-					}
-					const bool known = j < a_s.size() && std::string_view("diouxXeEfFgGaAcspnSCZ").find(a_s[j]) != std::string_view::npos;
-					// printf reads ANY '%' as a conversion: one it does not know (a translated "50 % r") or a '%' at the very
-					// end counts too, so it never matches the English and never reaches printf
-					if (known || a_format) {
-						out.emplace_back(a_s.substr(i, j - i + 1));
-						i = j;
-					}
-				} else if (a_s[i] == '{') {
-					const auto j = a_s.find('}', i);
-					if (j == std::string_view::npos) {
-						out.emplace_back("{");
-						break;
-					}
-					out.emplace_back(a_s.substr(i, j - i + 1));
-					i = j;
+			if (a_shown == Shown::kGuess) {
+				return std::string(a_english);
+			}
+			return std::string(1, a_shown == Shown::kText ? '\x01' : '\x02') + std::string(a_english);
+		}
+
+		[[nodiscard]] inline std::pair<std::string_view, Shown> FromCacheKey(std::string_view a_key) noexcept
+		{
+			if (!a_key.empty() && (a_key.front() == '\x01' || a_key.front() == '\x02')) {
+				return { a_key.substr(1), a_key.front() == '\x01' ? Shown::kText : Shown::kPrintf };
+			}
+			return { a_key, Shown::kGuess };
+		}
+
+		// what Load finds of the file the game's reader would take for this mod
+		struct Found
+		{
+			std::string   path;
+			std::uint64_t bytes{ 0 };
+			bool          language{ false };  // sLanguage names one (the file's name needs it)
+			bool          marked{ false };    // starts with the UTF-16 mark the reader needs
+			bool          tooBig{ false };    // past 8 MiB: not scanned or imported
+			std::uint32_t cut{ 0 };           // lines the reader cuts (longer than the 511 units it reads at once, its CR counted)
+			std::uint32_t stop{ 0 };          // the line the reader stops at (it takes an empty read as the end of the file), 0 = none
+		};
+
+		// the file of the game's language (CommonLib's ParseTranslation builds the same path, Translation.cpp 55-63), through the
+		// game's loader, so a file packed in an archive is read too. A translation of any size is read, as the game reads its own
+		[[nodiscard]] inline Found FindFile(std::string_view a_name)
+		{
+			Found       found;
+			auto*       ini = RE::INISettingCollection::GetSingleton();
+			const auto* setting = ini ? ini->GetSetting("sLanguage:General") : nullptr;
+			found.language = setting && setting->GetType() == RE::Setting::Type::kString && setting->data.s;
+			found.path = std::format("Interface\\Translations\\{}_{}.txt", a_name, found.language ? setting->data.s : "ENGLISH");
+			RE::BSResourceNiBinaryStream file{ found.path };
+			if (!file.good() || !file.stream) {
+				return found;
+			}
+			found.bytes = static_cast<std::uint64_t>(file.stream->totalSize);
+			// a translation file is at most a few hundred KB: one past 8 MiB is not scanned or imported (English stands)
+			if (found.bytes > (std::uint64_t{ 8 } << 20)) {
+				found.tooBig = true;
+				return found;
+			}
+			std::uint16_t unit = 0;
+			std::uint64_t got = 0;
+			file.stream->DoRead(&unit, sizeof(unit), got);
+			found.marked = got == sizeof(unit) && unit == 0xFEFF;
+			// no more units are read than the file holds: a read that fails without lowering its count still ends the loop
+			std::uint64_t left = found.bytes / sizeof(unit);
+			if (!found.marked) {
+				return found;
+			}
+			// CommonLib's ReadLine_w: up to 511 units before the newline, CR included; a read of 0 units ends the whole import, so an
+			// empty line stops it, and so does a line of any whole number of 511-unit reads (the next read meets its bare newline)
+			std::uint32_t length = 0;
+			std::uint32_t line = 1;
+			for (;;) {
+				got = 0;
+				if (left > 1) {
+					--left;
+					file.stream->DoRead(&unit, sizeof(unit), got);
 				}
+				const bool end = got != sizeof(unit);
+				if (end || unit == u'\n') {
+					if (length > 511) {
+						++found.cut;
+					}
+					if (!end && found.stop == 0 && length % 511 == 0) {
+						found.stop = line;
+					}
+					if (end) {
+						return found;
+					}
+					length = 0;
+					++line;
+				} else {
+					++length;
+				}
+			}
+		}
+	}
+
+	namespace Detail
+	{
+		// UTF-16 to UTF-8 for one line of the file. CommonLib's utf16_to_utf8 allocates inside noexcept, where a low-memory throw ends
+		// the game; this one's allocation throws into ImportOnMain's catch, and the menu stays English
+		[[nodiscard]] inline std::optional<std::string> Utf8(std::wstring_view a_in)
+		{
+			if (a_in.empty()) {
+				return std::string{};
+			}
+			// the UTF-8 code page by its number: the Windows headers make CP_UTF8 a macro, which REX::W32::CP_UTF8 cannot name
+			constexpr unsigned int kUtf8 = 65001;
+			const auto             size = static_cast<int>(a_in.size());
+			const int              length = REX::W32::WideCharToMultiByte(kUtf8, 0, a_in.data(), size, nullptr, 0, nullptr, nullptr);
+			if (length <= 0) {
+				return std::nullopt;
+			}
+			std::string out(static_cast<std::size_t>(length), '\0');
+			if (REX::W32::WideCharToMultiByte(kUtf8, 0, a_in.data(), size, out.data(), length, nullptr, nullptr) != length) {
+				return std::nullopt;
 			}
 			return out;
 		}
 
-		// where the file's top object closes - braces inside quoted text don't count - or npos
-		inline std::size_t RootClose(std::string_view a_text)
+		// the file read the way the game reads one (skse64 Translation.cpp ImportTranslationFiles: a UTF-16 mark, then "$key<TAB>text"
+		// lines of up to 511 units, a read of none ends it) into the mod's own table - never into the game's translator. Inserting into
+		// that shared table crashed a player's start (Nexus "Random CTD on Startup" 2026-12-09: Translation.h:214, BSTHashMap.h:504,
+		// an entry's next pointer read 0xDEADBEEF - freed memory inside the game's table). A key written twice keeps its first line,
+		// as the game's table keeps the first
+		inline void ReadInto(const std::string& a_path, std::unordered_map<std::string, std::string>& a_out)
 		{
-			int  depth = 0;
-			bool quoted = false;
-			for (std::size_t i = 0; i < a_text.size(); ++i) {
-				const char c = a_text[i];
-				if (quoted) {
-					if (c == '\\') {
-						++i;
-					} else if (c == '"') {
-						quoted = false;
+			RE::BSResourceNiBinaryStream file{ a_path };
+			if (!file.good() || !file.stream || static_cast<std::uint64_t>(file.stream->totalSize) > (std::uint64_t{ 8 } << 20)) {
+				return;
+			}
+			std::uint16_t unit = 0;
+			std::uint64_t got = 0;
+			file.stream->DoRead(&unit, sizeof(unit), got);
+			if (got != sizeof(unit) || unit != 0xFEFF) {
+				return;
+			}
+			// no more units are read than the file holds: a read that fails without lowering its count still ends the file
+			std::uint64_t left = static_cast<std::uint64_t>(file.stream->totalSize) / sizeof(unit) - 1;
+			for (;;) {
+				// ReadLine_w's rule: up to 511 units before the newline; a read of none ends the file
+				std::wstring line;
+				while (line.size() < 511) {
+					got = 0;
+					if (left > 0) {
+						--left;
+						file.stream->DoRead(&unit, sizeof(unit), got);
 					}
-				} else if (c == '"') {
-					quoted = true;
-				} else if (c == '{' || c == '[') {
-					++depth;
-				} else if ((c == '}' || c == ']') && --depth <= 0) {
-					return depth == 0 && c == '}' ? i : std::string_view::npos;
+					if (got != sizeof(unit) || unit == u'\n') {
+						break;
+					}
+					line.push_back(static_cast<wchar_t>(unit));
+				}
+				if (line.empty()) {
+					return;
+				}
+				if (line.size() < 4 || line.front() != L'$') {
+					continue;
+				}
+				if (line.back() == L'\r') {
+					line.pop_back();
+				}
+				const auto tab = line.rfind(L'\t');
+				if (tab == std::wstring::npos || tab < 2) {
+					continue;
+				}
+				// a NUL inside a key or a text would end it early wherever it is shown as text: such a line is passed over
+				if (line.find(L'\0') != std::wstring::npos) {
+					continue;
+				}
+				auto key = Utf8(std::wstring_view(line).substr(0, tab));
+				auto text = Utf8(std::wstring_view(line).substr(tab + 1));
+				if (key && text) {
+					a_out.emplace(std::move(*key), std::move(*text));
 				}
 			}
-			return std::string_view::npos;
 		}
 
-		// the file's lines, or false with what is wrong. As the reader before it: what follows the top object is not read, and
-		// a comma after the last line is forgiven (translators leave one; the parser itself refuses both); anything but one
-		// object of text lines is refused whole.
-		inline bool Read(std::string a_text, std::unordered_map<std::string, std::string>& a_out, std::string& a_error)
+		// on the main thread: the mod's file of the game's language into the mod's own table (a key written twice keeps its first line)
+		inline void ImportOnMain() noexcept
 		{
-			if (const auto close = RootClose(a_text); close != std::string::npos && close > 0) {
-				a_text.resize(close + 1);
-				const auto comma = a_text.find_last_not_of(" \t\r\n", close - 1);
-				const auto before = comma != std::string::npos && comma > 0 ? a_text.find_last_not_of(" \t\r\n", comma - 1) : std::string::npos;
-				if (before != std::string::npos && a_text[comma] == ',' && a_text[before] != '{') {
-					a_text.erase(comma, 1);
+			std::string name;
+			try {
+				bool        readable = false;
+				std::string path;
+				{
+					auto&           s = Get();
+					std::lock_guard g{ s.lock };
+					name = s.name;
+					readable = s.readable;
+					path = s.path;
+				}
+				if (readable && !name.empty()) {
+					std::unordered_map<std::string, std::string> file;
+					ReadInto(path, file);
+					auto&           s = Get();
+					std::lock_guard g{ s.lock };
+					s.file = std::move(file);
+				}
+			} catch (...) {
+				try {
+					SKSE::log::warn("translation: {}'s file could not be read - the menu stays English", name);
+				} catch (...) {
+				}
+			}
+		}
+
+		// the log line for the file looked for
+		[[nodiscard]] inline std::string Described(const Found& a_found)
+		{
+			if (a_found.bytes == 0) {
+				return std::format("translation: no {} - the menu stays English", a_found.path);
+			}
+			if (a_found.tooBig) {
+				return std::format("translation: {} is larger than 8 MB, which no translation file is - make it smaller; the menu stays English",
+					a_found.path);
+			}
+			if (!a_found.marked) {
+				return std::format("translation: {} is not saved as UTF-16 with a byte order mark - the game's reader refuses it, the menu stays English",
+					a_found.path);
+			}
+			return std::format("translation: {} ({} bytes{}) is read into the mod's own table on the main thread{}{}; a missing line stays English",
+				a_found.path, a_found.bytes, a_found.language ? "" : ", the game names no language: the English file, as SKSE reads it",
+				a_found.cut ? std::format(" - {} line(s) of more than 511 characters are cut there", a_found.cut) : std::string{},
+				a_found.stop ? std::format(" - the game's reader stops at line {} (an empty line, or one of a whole number of 511 characters), so the lines after it stay English",
+								   a_found.stop) :
+							   std::string{});
+		}
+
+		// on the main thread: the file of the game's language looked for (the game's ini setting and its file system are the main
+		// thread's too), then read into the translator
+		inline void FindAndImport() noexcept
+		{
+			try {
+				auto&       s = Get();
+				std::string name;
+				{
+					std::lock_guard g{ s.lock };
+					name = s.name;
+				}
+				const auto found = FindFile(name);
+				{
+					std::lock_guard g{ s.lock };
+					// with no sLanguage the English file is the one looked for, and read, as SKSE's own reader reads it
+					s.readable = found.bytes > 0 && found.marked;
+					s.path = found.path;
+				}
+				SKSE::log::info("{}", Described(found));
+			} catch (...) {
+				try {
+					SKSE::log::warn("translation: the file of the game's language could not be looked for - the menu stays English");
+				} catch (...) {
+				}
+			}
+			ImportOnMain();
+		}
+
+		// on the main thread, once: from here the translator is read only on this thread, then the WhenReady work runs in its order.
+		// Work given while it runs joins the queue, and WhenReady runs work at once only after the queue is found empty, so no later
+		// registration can overtake or run beside an earlier one. a_translator false (Load's task never comes): the queue runs on the
+		// calling thread with the translator never read, so every name stays English
+		inline void BecomeReady(bool a_translator = true) noexcept
+		{
+			std::size_t ran = 0, given = 0;
+			try {
+				auto& s = Get();
+				{
+					std::lock_guard g{ s.lock };
+					if (a_translator) {
+						s.main = std::this_thread::get_id();
+						s.read = true;
+					}
+					s.asked.clear();
+					s.queued = false;
+				}
+				for (;;) {
+					std::vector<std::function<void()>> work;
+					{
+						std::lock_guard g{ s.lock };
+						if (s.later.empty()) {
+							s.drained = true;
+							break;
+						}
+						work.swap(s.later);
+					}
+					given += work.size();
+					for (auto& job : work) {
+						try {
+							job();
+							++ran;
+						} catch (...) {
+						}
+					}
+				}
+			} catch (...) {
+				// the queue could not be taken (the lock or its memory): it is given up, so later work runs at once instead of waiting forever
+				try {
+					auto&           s = Get();
+					std::lock_guard g{ s.lock };
+					s.drained = true;
+					s.later.clear();
+					SKSE::log::warn("translation: the menu registrations still queued could not be run on the main thread and were given up");
+				} catch (...) {
 				}
 			}
 			try {
-				const auto json = nlohmann::json::parse(a_text);
-				if (!json.is_object()) {
-					a_error = "the file must be one { } of \"English\": \"translation\" lines";
-					return false;
-				}
-				for (const auto& [key, value] : json.items()) {
-					if (!value.is_string()) {
-						a_error = "expected a quoted translation for \"" + key + "\"";
-						return false;
+				SKSE::log::info("translation: {} of {} menu registration(s) run on the main thread", ran, given);
+			} catch (...) {
+			}
+		}
+	}
+
+	// at data load, before the menu is registered. Nothing of the game is touched from this thread: one task queued here looks for
+	// <a_name>_<the game's language>.txt, reads it into the mod's own table on the main thread and logs what it found; the page names
+	// wait for it through WhenReady, and data load does not. Returns what to log
+	inline std::string Load(std::string_view a_name)
+	{
+		auto& state = Detail::Get();
+		{
+			std::lock_guard l{ state.lock };
+			state.name = a_name;
+			state.lines.clear();
+			state.asked.clear();
+			state.later.clear();
+			state.read = false;
+			state.drained = false;
+			state.readable = false;
+		}
+		auto* tasks = SKSE::GetTaskInterface();
+		if (!tasks) {
+			Detail::BecomeReady(false);
+			return std::format("translation: no task interface - {}'s menu stays English", a_name);
+		}
+		// a task that could not be added (its memory) runs nothing: the queue is drained here and the names stay English, or every
+		// WhenReady work after this would wait for a task that never comes
+		try {
+			tasks->AddTask([]() {
+				Detail::FindAndImport();
+				Detail::BecomeReady();
+			});
+		} catch (...) {
+			Detail::BecomeReady(false);
+			return std::format("translation: the main-thread task could not be queued - {}'s menu stays English", a_name);
+		}
+		return std::format("translation: {}'s file of the game's language is looked for and read on the main thread (its own line follows there)", a_name);
+	}
+
+	// work that names menu lines at data load - the page names given to SKSE Menu Framework: run on the main thread once Load's task
+	// has run, in the order given, so every name comes from the translator without data load waiting for it. Before Load, or with
+	// no task interface, it runs at once and its names stay English
+	inline void WhenReady(std::function<void()> a_work)
+	{
+		auto& state = Detail::Get();
+		{
+			std::lock_guard l{ state.lock };
+			if (!state.drained && !state.name.empty()) {
+				state.later.push_back(std::move(a_work));
+				return;
+			}
+		}
+		try {
+			a_work();
+		} catch (...) {
+		}
+	}
+
+	namespace Detail
+	{
+		// under state.lock, on the main thread only: the mod's own table read for one line, kept
+		inline const char* Resolve(State& a_state, std::string_view a_key);
+
+		// on the main thread: every line asked for off it, each taken out only once it is read, so a line whose read throws stays
+		// for the next task; no exception leaves the task (SKSE's queue runs it inside the game)
+		inline void ResolveAsked() noexcept
+		{
+			auto& s = Get();
+			try {
+				std::lock_guard g{ s.lock };
+				try {
+					while (!s.asked.empty()) {
+						const std::string key = *s.asked.begin();
+						static_cast<void>(Resolve(s, key));
+						s.asked.erase(key);
 					}
-					a_out[key] = value.get<std::string>();
+				} catch (...) {
 				}
-				return true;
-			} catch (const nlohmann::json::exception& e) {
-				a_error = e.what();
-				return false;
+				s.queued = false;
+			} catch (...) {
 			}
 		}
 	}
 
-	// Reads the file (call once, at data load, before the menu is registered). Returns what to log.
-	inline std::string Load(const std::filesystem::path& a_file)
+	// the line in the reader's language, or the English itself. Each line is looked up in the mod's own table once, on the main
+	// thread: asked first from another thread (the menu draws on the render thread) it shows its English until one task has read it.
+	// a_shown: how the caller shows it (a printf format, plain text), else guessed from the line
+	inline const char* T(const char* a_english, Shown a_shown = Shown::kGuess) noexcept
 	{
-		auto& map = Detail::Map();
-		map.clear();
-		std::ifstream in(a_file, std::ios::binary);
-		if (!in) {
-			// the name as UTF-8: path::string() throws for a name the ANSI code page cannot show
-			const auto name = a_file.filename().generic_u8string();
-			return "no translation file (" + std::string(name.begin(), name.end()) + "): the pages are in English";
-		}
-		std::string text{ std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>() };
-		if (text.starts_with("\xEF\xBB\xBF")) {
-			text.erase(0, 3);
-		}
-		std::unordered_map<std::string, std::string> read;
-		std::string                                  error;
-		if (!Detail::Read(std::move(text), read, error)) {
-			return "translation file not used - " + error;
-		}
-		std::size_t used = 0, same = 0, bad = 0;
-		std::string badLines;
-		for (auto& [en, tr] : read) {
-			if (tr.empty() || tr == en) {
-				++same;
-				continue;
+		// a draw or a callback asks for its line: a lookup or a task that cannot be made (low memory) shows the English, and the
+		// line stays asked for the next draw to queue
+		try {
+			auto&           state = Detail::Get();
+			std::lock_guard l{ state.lock };
+			if (state.name.empty() || !state.read) {
+				return a_english;
 			}
-			// an English line with a conversion or a "%%" is printed through printf: read both sides by printf's own rules
-			const auto lenient = Detail::Placeholders(en);
-			const bool format = en.find("%%") != std::string::npos ||
-			                    std::ranges::any_of(lenient, [](const std::string& p) { return p.starts_with('%'); });
-			if (Detail::Placeholders(en, format) != Detail::Placeholders(tr, format)) {
-				++bad;
-				if (badLines.size() < 400) {
-					badLines += "\n  placeholders differ, English kept: \"" + en + "\"";
+			// a guessed line is looked up by its own text, so a draw makes no string
+			const std::string      marked = a_shown == Shown::kGuess ? std::string{} : Detail::CacheKey(a_english, a_shown);
+			const std::string_view key = a_shown == Shown::kGuess ? std::string_view(a_english) : std::string_view(marked);
+			if (const auto it = state.lines.find(key); it != state.lines.end()) {
+				return it->second.c_str();
+			}
+			if (std::this_thread::get_id() == state.main) {
+				return Detail::Resolve(state, key);
+			}
+			state.asked.emplace(key);
+			if (!state.queued) {
+				if (auto* tasks = SKSE::GetTaskInterface()) {
+					// marked only once the task is in: a task that could not be added leaves the lines asked for the next draw to queue
+					tasks->AddTask([]() { Detail::ResolveAsked(); });
+					state.queued = true;
 				}
-				continue;
 			}
-			map.emplace(en, std::move(tr));
-			++used;
-		}
-		return "translation: " + std::to_string(used) + " line(s) translated, " + std::to_string(same) + " left in English, " +
-		       std::to_string(bad) + " not used" + badLines;
-	}
-
-	// the line in the reader's language, or the English itself
-	inline const char* T(const char* a_english)
-	{
-		const auto& map = Detail::Map();
-		if (map.empty()) {
+			return a_english;
+		} catch (...) {
 			return a_english;
 		}
-		const auto it = map.find(a_english);
-		return it != map.end() ? it->second.c_str() : a_english;
 	}
 
-	// a (translated) line's {} filled in order with the given words - never std::format on a translated line, where a stray
-	// brace would throw. Load already refused a translation whose {} count differs from its English.
-	inline std::string Fill(std::string_view a_line, std::string_view a_one, std::string_view a_two = {})
+	// a page or section name for SKSE Menu Framework: the line in the reader's language with a slash it brings marked
+	// (TranslationText::MenuName), so a translated name never splits into two menu levels
+	inline std::string MenuName(const char* a_english) { return TranslationText::MenuName(a_english, T(a_english)); }
+
+	inline const char* Detail::Resolve(State& a_state, std::string_view a_key)
 	{
-		std::string out;
-		int         n = 0;
-		for (std::size_t i = 0; i < a_line.size(); ++i) {
-			if (a_line[i] == '{' && i + 1 < a_line.size() && a_line[i + 1] == '}') {
-				out += n++ == 0 ? a_one : a_two;
-				++i;
-			} else {
-				out += a_line[i];
+		auto& state = a_state;
+		if (const auto it = state.lines.find(a_key); it != state.lines.end()) {
+			return it->second.c_str();
+		}
+		const auto [englishView, shownAs] = FromCacheKey(a_key);
+		const std::string english(englishView);
+		std::string       shown = english;
+		std::string       read;
+		const auto        key = TranslationText::KeyOf(state.name, english);
+		const auto        found = state.file.find(key);
+		const bool        translated = found != state.file.end();
+		if (translated) {
+			read = found->second;
+		}
+		if (translated && read != key) {
+			read = TranslationText::Unescape(read);
+			if (TranslationText::Usable(english, read, shownAs)) {
+				shown = std::move(read);
+			} else if (!read.empty() && read != english) {
+				SKSE::log::warn("translation: placeholders differ, English kept: \"{}\"", english);
 			}
 		}
-		return out;
+		return state.lines.emplace(std::string(a_key), std::move(shown)).first->second.c_str();
 	}
 }

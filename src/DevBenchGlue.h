@@ -2,7 +2,7 @@
 // DevBenchGlue.h - ONE identical copy in every plugin of ours that offers itself to DevBench (master: Dynamic Wards'
 // src\DevBenchGlue.h; `PC Runner\devbench glue check.py` fails a copy that differs). GPL-3.0-or-later like the plugin.
 //
-// How our plugins meet DevBench (alandtse's "Use devbench from your mod", adopted 2026-10-06):
+// How our plugins meet DevBench (devbench's "Use devbench from your mod" guide):
 //   inspect kind=<mod>  a READ of what the plugin holds now (RegisterToolExtension: "inspect" already means "read state").
 //   <mod>.control       a top-level TOOL for everything that changes something (RegisterTool, named consumer.verb as
 //                       devbench asks): an `action` enum, a real
@@ -22,6 +22,7 @@
 #include <future>
 #include <memory>
 #include <optional>
+#include <type_traits>
 #include <string>
 #include <utility>
 
@@ -36,10 +37,23 @@ namespace DevBenchGlue
 	// written as null: the reply is always valid JSON
 	inline std::string Dump(const json& a_j) { return a_j.dump(-1, ' ', false, json::error_handler_t::replace); }
 
-	inline void Reply(void* a_sink, DevBenchAPI::WriteFn a_write, const json& a_j)
+	// the writer is called ONCE whatever happens: a text that cannot be built (no memory) becomes a fixed refusal, and a writer
+	// that throws keeps its throw here - a handler's catch that answered again would call the writer a second time
+	inline void Reply(void* a_sink, DevBenchAPI::WriteFn a_write, const json& a_j) noexcept
 	{
-		if (a_write)
-			a_write(a_sink, Dump(a_j).c_str());
+		if (!a_write)
+			return;
+		std::string text;
+		try {
+			text = Dump(a_j);
+		} catch (...) {
+			text.clear();
+		}
+		try {
+			a_write(a_sink, text.empty() ? R"({"ok":false,"error":"the reply could not be built"})" : text.c_str());
+		} catch (...) {
+			// called once: its throw ends here
+		}
 	}
 
 	// a refusal an agent can act on: what was wrong and the values that would have worked
@@ -64,7 +78,7 @@ namespace DevBenchGlue
 	}
 
 	// a number field, sent as a number or as its text ("5", "-1", "0.25"); nullopt when it is missing, not a number or
-	// not finite. Parsed without the C locale (a decimal comma never sneaks in).
+	// not finite. Parsed without the C locale (a decimal comma is never read as a point).
 	inline std::optional<double> Number(const json& a_args, const char* a_key)
 	{
 		if (!a_args.is_object() || !a_args.contains(a_key))
@@ -116,7 +130,7 @@ namespace DevBenchGlue
 				promise->set_value(fn());
 			} catch (...) {
 				try {
-					promise->set_value(Refusal("the change failed on the main thread"));
+					promise->set_value(Refusal("the work failed on the main thread"));  // a read (inspect) or a change
 				} catch (...) {
 					// out of memory even for the refusal: the promise breaks and the caller reads no answer
 				}
@@ -136,16 +150,36 @@ namespace DevBenchGlue
 	}
 
 	// what a tool replies when the main thread did not run its work within the wait
-	inline json NotRunYet()
+	// a_readWith: the read that shows this work's result (none: inspect)
+	inline json NotRunYet(const char* a_readWith = nullptr)
 	{
 		return json{ { "ok", true }, { "queued", true },
-			{ "note", "the game has not run it yet (loading or paused); it runs on the next frame - read inspect to see it" } };
+			{ "note", std::string("the game has not finished it yet (loading or paused): it was not cancelled and runs on the main thread - "
+								  "read ") +
+						  (a_readWith ? a_readWith : "inspect") + " to see it before asking again" } };
 	}
 
-	// topic is "<mod>.<what>"; nothing happens without DevBench
-	inline void Emit(const char* a_topic, const json& a_payload)
+	// topic is "<mod>.<what>"; nothing happens without DevBench. A diagnostic event is called from game callbacks and SKSE tasks: a
+	// text it cannot build (no memory) drops the event, never ends the caller
+	inline void Emit(const char* a_topic, const json& a_payload) noexcept
 	{
-		if (auto* devbench = DevBenchAPI::GetDevBenchInterface001())
-			devbench->EmitEvent(a_topic, Dump(a_payload).c_str());
+		try {
+			if (auto* devbench = DevBenchAPI::GetDevBenchInterface001())
+				devbench->EmitEvent(a_topic, Dump(a_payload).c_str());
+		} catch (...) {
+		}
+	}
+
+	// the same with the payload made inside the guard, and only when DevBench is there: a_make returns the json, and a payload that
+	// cannot be made (no memory) drops the event, never ends the caller
+	template <class Make>
+		requires std::is_invocable_r_v<json, Make>
+	inline void Emit(const char* a_topic, Make&& a_make) noexcept
+	{
+		try {
+			if (auto* devbench = DevBenchAPI::GetDevBenchInterface001())
+				devbench->EmitEvent(a_topic, Dump(std::forward<Make>(a_make)()).c_str());
+		} catch (...) {
+		}
 	}
 }

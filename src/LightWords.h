@@ -1,4 +1,4 @@
-// Arcane Overdrive - SKSE plugin
+// Crossfire - SKSE plugin
 // Copyright (C) 2026 izzydoingit
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
@@ -11,40 +11,26 @@
 
 #pragma once
 
+#include "HandFactor.h"
+
 namespace LightWords
 {
 	// our lights' names: the hand scaling leaves both alone
-	inline constexpr const char* kHandGlow = "SpellMasteryHeatLight";  // Hands.cpp's own hand glow
-	inline constexpr const char* kClash = "ArcaneClashLight";          // ClashLights.cpp's: the clash designs' and the afterglows'
+	inline constexpr const char* kHandGlow = "CrossfireLight";    // Hands.cpp's own hand glow
+	inline constexpr const char* kClash = "CrossfireClashLight";  // ClashLights.cpp's: the clash designs' and the afterglows'
 
 	inline constexpr std::uint32_t kInverseSquare = 1u << 10, kInitialised = 1u << 8;
-	inline constexpr float         kK = 3918.88f;   // cutoff = K * fade / (reach^2 + size^2)
-	inline constexpr float         kSize = 1.414f;  // the light's size, carried in its radius' z
+	inline constexpr float         kK = HandFactor::kIslK;  // cutoff = K * fade / (reach^2 + size^2)
+	inline constexpr float         kSize = 1.414f;          // the light's size, carried in its radius' z
 
-	[[nodiscard]] inline bool LightLimitFix()
-	{
-		static const bool cs = REX::W32::GetModuleHandleA("CommunityShaders.dll") != nullptr;
-		return cs;
-	}
+	// read once at data load by Lighting.cpp (the shared GameLighting.h), before any light of ours is made
+	inline std::atomic<bool> gCommunityShaders{ false };
+	inline std::atomic<bool> gInverseSquare{ false };
 
-	// its add-on's shader, or an Attenuation.hlsli in Light Limit Fix naming InverseSquare; what cannot be read counts as neither
-	[[nodiscard]] inline bool InverseSquareDrawn() noexcept
-	{
-		static const bool drawn = []() noexcept {
-			try {
-				std::error_code ec;
-				if (std::filesystem::exists("Data/Shaders/InverseSquareLighting/InverseSquareLighting.hlsli", ec)) {
-					return true;
-				}
-				std::ifstream     in("Data/Shaders/LightLimitFix/Attenuation.hlsli", std::ios::binary);
-				const std::string text{ std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>() };
-				return text.find("InverseSquare") != std::string::npos;
-			} catch (...) {
-				return false;
-			}
-		}();
-		return drawn;
-	}
+	[[nodiscard]] inline bool LightLimitFix() noexcept { return gCommunityShaders.load(std::memory_order_relaxed); }
+
+	// one of Light Limit Fix's shaders draws inverse square (its CODE names it, comments left out - GameLighting.h), with the DLL loaded
+	[[nodiscard]] inline bool InverseSquareDrawn() noexcept { return gInverseSquare.load(std::memory_order_relaxed); }
 
 	// after SetLightAttenuation, which writes the same words: the flags written whole (a light of our own - Initialised, as
 	// Light Limit Fix marks the lights it makes, and InverseSquare where it is drawn), the cutoff for this fade and reach, and the
@@ -56,6 +42,22 @@ namespace LightWords
 		const std::array<std::uint32_t, 2> words{ drawn ? kInverseSquare | kInitialised : kInitialised, drawn ? std::bit_cast<std::uint32_t>(cutoff) : 0u };
 		std::memcpy(reinterpret_cast<std::byte*>(&a_light->GetLightRuntimeData()), words.data(), sizeof(words));
 		a_light->GetLightRuntimeData().ambient.blue = 0.0f;
+	}
+
+	// another mod's light (the hand scaling, AU20): whether it is drawn inverse square - a shader draws it so and its own flag
+	// word says so; without that the words are its ambient color and are never read - and its cutoff, read and written as bytes
+	[[nodiscard]] inline std::array<std::uint32_t, 2> Words(RE::NiLight* a_light) noexcept
+	{
+		std::array<std::uint32_t, 2> w{};
+		std::memcpy(w.data(), reinterpret_cast<const std::byte*>(&a_light->GetLightRuntimeData()), sizeof(w));
+		return w;
+	}
+	[[nodiscard]] inline bool  InverseSquare(RE::NiLight* a_light) noexcept { return InverseSquareDrawn() && (Words(a_light)[0] & kInverseSquare) != 0; }
+	[[nodiscard]] inline float Cutoff(RE::NiLight* a_light) noexcept { return std::bit_cast<float>(Words(a_light)[1]); }
+	inline void                SetCutoff(RE::NiLight* a_light, float a_cutoff) noexcept
+	{
+		const auto word = std::bit_cast<std::uint32_t>(std::clamp(a_cutoff, 0.01f, 0.99f));
+		std::memcpy(reinterpret_cast<std::byte*>(&a_light->GetLightRuntimeData()) + sizeof(std::uint32_t), &word, sizeof(word));
 	}
 
 	[[nodiscard]] inline RE::ShadowSceneNode* Scene() { return RE::BSShaderManager::State::GetSingleton().shadowSceneNode[0]; }

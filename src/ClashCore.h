@@ -1,4 +1,4 @@
-// Arcane Overdrive - SKSE plugin: the clashes and spell struggles (Crossfire's code, brought home)
+// Crossfire - SKSE plugin: the clashes and spell struggles
 // Copyright (C) 2026 izzydoingit
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
@@ -309,6 +309,47 @@ namespace Crossfire::Core
 	};
 	// a design's own color: its tint and its light's for a spell with no light of its own (an arrow, a plain bolt)
 	[[nodiscard]] Rgb LookTint(Look a_look) noexcept;
+	// a clash's design against the stronger spell's strength: a Firebolt's 41 is 1, a Fireball's 133 a third bigger
+	[[nodiscard]] float DesignSize(float a_strength) noexcept;
+	// the ground clash (his 1106): what the surface a spell strikes is made of, by the game's material id (MaterialIDs.h)
+	enum class Surface : std::uint8_t
+	{
+		kPlain,
+		kStone,
+		kSnow,
+		kWater,
+		kWood
+	};
+	[[nodiscard]] Surface SurfaceOf(std::uint32_t a_materialId) noexcept;
+	// the surface's answer: the design whose pieces match it, in the surface's own color (never the spell's)
+	struct SurfaceDesign
+	{
+		bool any{ false };
+		Look look{ Look::kEarth };
+		bool steam{ false };  // the Steam pair's design, not a look's own
+		Rgb  color{ 255, 255, 255 };
+	};
+	[[nodiscard]] SurfaceDesign SurfaceDesignOf(Surface a_surface, Look a_spell) noexcept;
+	// a ground burst's size against a mid-air clash's: small, and bigger in Surge
+	[[nodiscard]] float GroundSize(bool a_surge) noexcept;
+
+	// which of the four hand-effect shapes a look wears: 0 magic motes, 1 embers and flame, 2 ice glints and mist, 3 arcs and sparks
+	[[nodiscard]] constexpr std::size_t HandShape(Look a_look) noexcept
+	{
+		switch (a_look) {
+		case Look::kFire:
+		case Look::kSun:
+			return 1;
+		case Look::kFrost:
+		case Look::kWater:
+		case Look::kWind:
+			return 2;
+		case Look::kShock:
+			return 3;
+		default:
+			return 0;
+		}
+	}
 
 	struct LookFacts
 	{
@@ -325,12 +366,23 @@ namespace Crossfire::Core
 	[[nodiscard]] Look             LookOf(const LookFacts& a_facts) noexcept;
 	[[nodiscard]] std::string_view FileOf(std::string_view a_path) noexcept;  // the part after the last \ or /
 
-	// a special pair's own design when these two meet (Steam, Plasma, ShatterStorm, Eclipse; Resonance for the same
-	// spell), or empty
+	// one pair design: the two looks it was made for (the first one's caster behind it) and its mesh's name
+	struct PairDesign
+	{
+		Look             a{ Look::kFire };
+		Look             b{ Look::kFire };
+		std::string_view name{};
+	};
+	[[nodiscard]] std::span<const PairDesign> PairDesigns() noexcept;
+	// true when a design for these two was made with a's caster behind it (or it has no direction to keep)
+	[[nodiscard]] bool PairFromFirst(Look a, Look b) noexcept;
+	// a special pair's own design when these two meet (Steam for fire with frost or water, Plasma, ShatterStorm, Eclipse;
+	// Resonance for the same spell), or empty
 	[[nodiscard]] std::string_view PairOf(Look a, Look b, bool a_sameSpell) noexcept;
 
-	// How a block of a clash mesh takes the spell's light color - the contract with the mesh builder: a block named
-	// "...Hot" goes toward white, "...Pale" mostly white, a white one takes the color as it is, any other keeps its own.
+	// How a block of a clash mesh (or a hand effect) takes the spell's light color - the contract with the mesh builder: a block
+	// named "...Hot" goes toward white, "...Pale" mostly white, "...Own" keeps its own (a full-color texture), a white one
+	// takes the color as it is, any other keeps its own.
 	enum class TintMode : std::uint8_t
 	{
 		kKeep,
@@ -340,6 +392,10 @@ namespace Crossfire::Core
 	};
 	[[nodiscard]] TintMode             TintModeOf(std::string_view a_block, float a_red, float a_green, float a_blue) noexcept;
 	[[nodiscard]] std::array<float, 3> Tinted(Rgb a_light, TintMode a_mode) noexcept;  // brightest channel 1
+	// the ground clash's surface answer: a block of matter (blended - stones, splinters, dust) that would keep its own color
+	// takes the surface's color as it is, its brightness kept, so stone reads grey and wood brown; a glowing block is tinted
+	[[nodiscard]] bool                 SurfaceMatter(std::string_view a_block, TintMode a_mode, bool a_blended) noexcept;
+	[[nodiscard]] std::array<float, 3> Matter(Rgb a_surface, float a_red, float a_green, float a_blue) noexcept;
 
 	// ------------------------------------------------------------------ limits on explosions
 	// At most `a_perFrame` explosions a frame, and none for the same key (a pair of shooters) within `a_cooldown`
@@ -404,21 +460,23 @@ namespace Crossfire::Core
 	inline constexpr float kGrace = 0.35f;     // a side not seen this long has stopped (a spray has gaps between particles)
 	inline constexpr float kOutlast = 0.2f;    // one that stops while pushed back at least this far ran dry or quit losing
 	inline constexpr float kDrawBand = 0.02f;  // at the time limit, closer to even than this is a draw
-	inline constexpr float kSurgeAt = 0.6f;    // how far back a side is pushed before it surges
-	inline constexpr float kSurgeTime = 3.0f;
-	inline constexpr float kBreathPace = 2.0f;       // a breath lasts two or three seconds, so a lock with one moves twice as fast
-	inline constexpr float kCooldownTime = 2.0f;     // after a struggle the pair pass through each other this long, then may lock again
-	inline constexpr float kSparkEvery = 0.5f;       // a burst at the lock while both push
-	inline constexpr float kLockDesignEvery = 1.0f;  // a lock's clash design at most this often (one plays 2 s)
-	inline constexpr float kWobble = 0.03f;          // the meeting point trembles this share of the way, for looks only
-	inline constexpr float kHandGap = 60.0f;         // the meeting point never comes closer to either caster's hands
-	inline constexpr float kKeepShare = 0.8f;        // of MinDistance: casters closer than this call a lock off
-	inline constexpr float kFacingCos = 0.643f;      // cos 50 degrees
-	inline constexpr float kMinLead = 0.15f;         // the least lead of the more skilled caster when skill always wins
-	inline constexpr float kSkillPoint = 0.02f;      // a point of skill over the other is 2% more push (at weight 1)
-	inline constexpr float kLevelPoint = 0.02f;      // and a level, 2%
-	inline constexpr float kKnotBeat = 1.2f;         // seconds between the meeting point's pulses on the struggle bar, from the lock
-	inline constexpr float kOnBeat = 0.15f;          // an Overdrive released this close to a pulse is on the beat
+	inline constexpr float kRallyAt = 0.6f;    // how far back a side is pushed before it rallies
+	inline constexpr float kRallyTime = 3.0f;
+	inline constexpr float kBreathPace = 2.0f;    // a breath lasts two or three seconds, so a lock with one moves twice as fast
+	inline constexpr float kCooldownTime = 2.0f;  // after a struggle the pair pass through each other this long, then may lock again
+	// a burst at the lock while both push: half a knot beat, so every second one is the pulse
+	inline constexpr float kSparkEvery = 0.6f;
+	inline constexpr float kWobble = 0.03f;      // the meeting point trembles this share of the way, for looks only
+	inline constexpr float kHandGap = 60.0f;     // the meeting point never comes closer to either caster's hands
+	inline constexpr float kKeepShare = 0.8f;    // of MinDistance: casters closer than this call a lock off
+	inline constexpr float kFacingCos = 0.643f;  // cos 50 degrees
+	inline constexpr float kMinLead = 0.15f;     // the least lead of the more skilled caster when skill always wins
+	inline constexpr float kSkillPoint = 0.02f;  // a point of skill over the other is 2% more push (at weight 1)
+	inline constexpr float kLevelPoint = 0.02f;  // and a level, 2%
+	// seconds between the lock's pulses: its flash, its thump and the bar's diamond
+	inline constexpr float kKnotBeat = 1.2f;
+	inline constexpr float kOnBeat = 0.15f;  // a Surge released this close to a pulse is on the beat
+	static_assert(kSparkEvery * 2.0f == kKnotBeat);
 
 	// One side's pusher, read from the live actor every frame. A field that is not finite counts as its default here.
 	struct Caster
@@ -447,10 +505,10 @@ namespace Crossfire::Core
 	[[nodiscard]] float LogPower(const Caster& a_caster, const StruggleConfig& a_config) noexcept;
 	// How much A outpushes B, -1..1: (Pa - Pb) / (Pa + Pb), so a caster twice as strong leads by 1/3. Exactly the negative
 	// of B's over A. With SkillAlwaysWins, when both cast from a school and one has at least a point more skill, that
-	// one leads by at least kMinLead whatever else there is: the rest only changes how fast. a_surge*: surging now.
-	// a_over*: in an Overdrive released during this lock (Overdrive Breakpoint), pushing BreakpointPower times harder.
-	[[nodiscard]] float Advantage(const Caster& a, const Caster& b, const StruggleConfig& a_config, bool a_surgeA = false,
-		bool a_surgeB = false, bool a_overA = false, bool a_overB = false) noexcept;
+	// one leads by at least kMinLead whatever else there is: the rest only changes how fast. a_rally*: rallying now.
+	// a_over*: in a Surge released during this lock (Surge Breakpoint), pushing BreakpointPower times harder.
+	[[nodiscard]] float Advantage(const Caster& a, const Caster& b, const StruggleConfig& a_config, bool a_rallyA = false,
+		bool a_rallyB = false, bool a_overA = false, bool a_overB = false) noexcept;
 	// the share of the way from the meeting point to a caster's hands the lock moves in a second at a lead of 1
 	[[nodiscard]] float PushRate(const StruggleConfig& a_config) noexcept;
 	// seconds from the lock to the breakthrough at this lead and pace (kBreathPace with a breath, else 1); 1e6 for never
@@ -479,22 +537,21 @@ namespace Crossfire::Core
 	{
 		std::uint32_t a{ 0 }, b{ 0 };  // the shooters' handles, a < b
 		Phase         phase{ Phase::kLocked };
-		Action        reaction{ Action::kClash };      // A's element against B's
-		bool          breath{ false };                 // either side is a breath: the lock moves at kBreathPace
-		bool          dragon{ false };                 // either side is a dragon
-		bool          aWon{ false };                   // after an ending: A broke through, or B gave way
-		float         balance{ 0.0f };                 // -1 A's hands, 0 where the streams met, +1 B's hands
-		float         startShare{ 0.5f };              // where the streams met, as a share of the way from A's muzzle to B's
-		float         age{ 0.0f };                     // seconds locked
-		float         quietA{ 0.0f }, quietB{ 0.0f };  // seconds each side has not been seen
-		float         timer{ 0.0f };                   // seconds in kBroken or kCooldown
-		float         lead{ 0.0f };                    // the last step's Advantage
-		float         surgeA{ 0.0f }, surgeB{ 0.0f };  // seconds of surge left
-		float         overA{ 0.0f }, overB{ 0.0f };    // seconds left of an Overdrive released during the lock (Breakpoint)
-		float         shoveAge{ -1.0f };               // the lock's age at the last Breakpoint shove, -1 none (the bar's flash)
-		bool          shoveOnBeat{ false };            // that shove came on the beat
-		float         nextSpark{ kSparkEvery };
-		bool          surgedA{ false }, surgedB{ false };  // each side surges once
+		Action        reaction{ Action::kClash };            // A's element against B's
+		bool          breath{ false };                       // either side is a breath: the lock moves at kBreathPace
+		bool          dragon{ false };                       // either side is a dragon
+		bool          aWon{ false };                         // after an ending: A broke through, or B gave way
+		float         balance{ 0.0f };                       // -1 A's hands, 0 where the streams met, +1 B's hands
+		float         startShare{ 0.5f };                    // where the streams met, as a share of the way from A's muzzle to B's
+		float         age{ 0.0f };                           // seconds locked
+		float         quietA{ 0.0f }, quietB{ 0.0f };        // seconds each side has not been seen
+		float         timer{ 0.0f };                         // seconds in kBroken or kCooldown
+		float         lead{ 0.0f };                          // the last step's Advantage
+		float         rallyA{ 0.0f }, rallyB{ 0.0f };        // seconds of rally left
+		float         overA{ 0.0f }, overB{ 0.0f };          // seconds left of a Surge released during the lock (Breakpoint)
+		float         shoveAge{ -1.0f };                     // the lock's age at the last Breakpoint shove, -1 none (the bar's flash)
+		bool          shoveOnBeat{ false };                  // that shove came on the beat
+		bool          ralliedA{ false }, ralliedB{ false };  // each side rallies once
 		std::uint64_t seed{ 0 };
 		Vec3          muzzleA, muzzleB;                // where each stream comes from (Place)
 		float         reachA{ 0.0f }, reachB{ 0.0f };  // how far each stream can reach
@@ -516,7 +573,8 @@ namespace Crossfire::Core
 		float         lead{ 0.0f };
 		float         drainA{ 0.0f }, drainB{ 0.0f };    // magicka each side pays this step for being pushed back
 		bool          spark{ false };                    // a burst at the lock
-		bool          surgeA{ false }, surgeB{ false };  // a surge began
+		bool          beat{ false };                     // this spark is the knot's pulse
+		bool          rallyA{ false }, rallyB{ false };  // a rally began
 	};
 
 	// A new struggle for two shooters whose streams met at `a_meet`. The sides are stored in handle order (a < b), with
@@ -535,13 +593,13 @@ namespace Crossfire::Core
 	// the magicka a side pays over `a_dt` for being pushed back `a_towardMe` (0..1) of the way, on top of its spell's
 	[[nodiscard]] float MagickaDrain(float a_towardMe, float a_cost, float a_dt, const StruggleConfig& a_config) noexcept;
 
-	// Overdrive Breakpoint (his pick for the struggle, 2026-10-24): a caster who releases Overdrive during a lock shoves the
+	// Surge Breakpoint (his pick for the struggle, 2026-10-24): a caster who releases Surge during a lock shoves the
 	// meeting point toward the other's hands, harder when released on the bar's pulse, and pushes harder for the burst.
 	// on the beat: within kOnBeat of a pulse of the meeting point, which pulses every kKnotBeat seconds of the lock
 	[[nodiscard]] bool OnTheBeat(float a_age) noexcept;
 	// the shove for a release at this age of the lock, a share of the way (BreakpointShove, times BreakpointBeat on the beat)
 	[[nodiscard]] float BreakpointShove(float a_age, const StruggleConfig& a_config) noexcept;
-	// a_sideA (else B) released Overdrive for a_seconds: the meeting point shoved, the push raised for that long -> the shove
+	// a_sideA (else B) released Surge for a_seconds: the meeting point shoved, the push raised for that long -> the shove
 	// given (0 when Breakpoint is off or the struggle is not locked)
 	float Breakpoint(Struggle& a_struggle, bool a_sideA, float a_seconds, const StruggleConfig& a_config) noexcept;
 
@@ -652,9 +710,9 @@ namespace Crossfire::Core
 		float enemyPower{ 1.0f };       // whoever struggles against the player
 		float dragonPower{ 1.0f };
 		float magickaPressure{ 0.5f };  // times the spell's cost, per second, for the side pushed right back
-		bool  surge{ false };
-		float surgePower{ 1.5f };
-		bool  breakpoint{ true };        // Overdrive released during a lock shoves the meeting point (Overdrive Breakpoint)
+		bool  rally{ false };
+		float rallyPower{ 1.5f };
+		bool  breakpoint{ true };        // Surge released during a lock shoves the meeting point (Surge Breakpoint)
 		float breakpointShove{ 0.25f };  // the share of the way it moves
 		float breakpointBeat{ 1.6f };    // times that, released on the meeting point's pulse
 		float breakpointPower{ 2.0f };   // how much harder its caster pushes for the rest of the burst
@@ -673,7 +731,7 @@ namespace Crossfire::Core
 		// [Show]
 		bool  lockBursts{ true };
 		float cameraShake{ 0.4f };
-		bool  bar{ true };         // the struggle bar (Overdrive Breakpoint's look, his yes - checklist 318)
+		bool  bar{ true };         // the struggle bar (Surge Breakpoint's look, his yes - checklist 318)
 		float barHeight{ 82.0f };  // percent of the way down the screen
 		float barScale{ 1.0f };
 		float barOpacity{ 0.9f };
@@ -709,6 +767,10 @@ namespace Crossfire::Core
 		bool  standInBursts{ true };       // a spell with no burst of its own (Firebolt) bursts as its element's spells do
 		float burstScale{ 1.5f };          // how big a clash's burst is
 		bool  designs{ true };             // a clash's own designed effect, on top of its burst
+		bool  designsBySize{ true };       // ... sized by the stronger spell's strength (DesignSize)
+		bool  groundBursts{ true };        // the player's spell striking the ground or a wall bursts there, at any Heat (his 1106)
+		bool  groundSurfaces{ true };      // ... and the surface answers (stone, snow, water, wood)
+		bool  groundSurge{ true };         // ... bigger in Surge
 		float clashLight{ 100.0f };        // percent: the real light a clash's design casts (0 = none)
 		bool  particleLights{ true };      // the designs' light carriers, which ENB and Community Shaders turn into particle lights
 		int   maxExplosionsPerFrame{ 4 };
@@ -727,13 +789,13 @@ namespace Crossfire::Core
 		float steerCone{ 20.0f };   // degrees off the line between the two
 		float steerTurn{ 120.0f };  // degrees a second
 		// [Events]
-		bool modEvents{ true };  // "ArcaneOverdrive_Clash" for Papyrus
+		bool modEvents{ true };  // "Crossfire_Clash" for Papyrus
 		// [Debug]
 		bool debugLog{ false };
 		// [Struggle] [Power] [Aftermath] [Show]
 		StruggleConfig struggle;
 
-		// rules (SpellMasteryHeat Clash Rules.ini and SpellMasteryHeat Clash\*.ini)
+		// rules (Crossfire Clash Rules.ini and Crossfire Clash\*.ini)
 		std::array<std::vector<std::string>, kElements> keywords;
 		Table                                           reactions{ DefaultTable() };
 		std::vector<FormRef>                            exclude;

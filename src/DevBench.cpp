@@ -1,14 +1,14 @@
-// Spell Mastery Heat - SKSE plugin
+// Crossfire - SKSE plugin
 // Copyright (C) 2026 izzydoingit
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
-// DevBench, when it is in the load order: `inspect kind=spellmasteryheat` returns the Debug page as JSON - the player's
-// two bars, the stage, what the gate says, Overdrive or cooldown and its seconds left, the misfires, the last school, the
+// DevBench, when it is in the load order: `inspect kind=crossfire` returns the Debug page as JSON - the player's
+// two bars, the stage, what the gate says, Surge or cooldown and its seconds left, the misfires, the last school, the
 // bonus and magicka regeneration now, the hand lights being scaled, the key, the preset and the settings - and `menu
-// action=invoke name=spellmasteryheat` sets the Overdrive bar (set=charge value=0..100) or the Heat bar (set=heat), forces a
-// stage (set=stage value=0 Cold .. 3 Overheating, 4 Overdrive), starts Overdrive (set=overdrive), presses or holds the
-// Overdrive key (set=key, set=hold value=0|1), picks a preset (set=preset value=0..2) or a visual preset (set=visuals value=0
-// Full, 1 Performance), reads the advanced file again (set=reload), or sets any setting (set=setting key=<ini key> value=<n>).
+// action=invoke name=crossfire` sets the Surge bar (set=charge value=0..100) or the Heat bar (set=heat), forces a
+// stage (set=stage value=0 Cold .. 3 Overheating, 4 Surge), starts Surge (set=surge), presses or holds the
+// Surge key (set=key, set=hold value=0|1), picks a preset (set=preset value=0..2) or a visual preset (set=visuals value=0
+// Full, 1 Performance), reads the advanced files again (set=reload), or sets any setting (set=setting key=<ini key> value=<n>).
 // DevBench never saves; a later change made in the menu saves the settings as they are then. Nothing here runs unless DevBench
 // asks.
 
@@ -23,14 +23,14 @@ namespace Plugin
 {
 	namespace
 	{
-		constexpr const char* kKey = "spellmasteryheat";
+		constexpr const char* kKey = "crossfire";
 		constexpr unsigned    kNeedsBuild = 10500;  // DevBench 1.5.0: RegisterToolExtension
 
 		constexpr const char* kInspect =
-			R"({"description":"Arcane Overdrive - the player's Overdrive bar (charge 0-100) and Heat bar (heat 0-100), stage, the gate (open, cold, hot, focus) with the sweet spot's edges, red zone, focus held, misfires, state (building, Overdrive, cooldown) and seconds left, ready, last school, spell power and magicka regeneration multipliers now, effects boosted, enemies with heat, hand lights being scaled (and held steady), the Overdrive key, the visual preset (Full, Performance or Custom), the cost (the main thread's work a frame, and each pass's, microseconds), the spells' overcharge (size, red-zone wildness, focus pull, explosions / hazards / hit effects grown, the lingering embers, afterglows and smoulders played), TrueHUD's special bar (missing, off, taken by another mod, ours), and the settings. Read only.","inputSchema":{"type":"object","properties":{}},"readOnly":true})";
+			R"({"description":"Crossfire - the player's Surge bar (charge 0-100) and Heat bar (heat 0-100), stage, the gate (open, cold, hot, focus) with the sweet spot's edges, red zone, focus held, misfires, state (building, Surge, cooldown) and seconds left, ready, last school, spell power and magicka regeneration multipliers now, effects boosted, enemies with heat, hand lights being scaled (and held steady), the Surge key, the visual preset (Full, Performance or Custom), the cost (the main thread's work a frame, and each pass's, microseconds), the spells' overcharge (size, red-zone wildness, focus pull, explosions / hazards / hit effects grown, the lingering embers, afterglows and smoulders played), TrueHUD's special bar (missing, off, taken by another mod, ours), and the settings. Read only.","inputSchema":{"type":"object","properties":{}},"readOnly":true})";
 
 		constexpr const char* kMenu =
-			R"({"description":"Arcane Overdrive - set=charge value=0..100 sets the player's Overdrive bar; set=heat value=0..100 sets the Heat bar; set=stage value=0..4 forces Cold, Warm, Hot, Overheating (the heat) or Overdrive; set=overdrive starts Overdrive, gate or not; set=key presses the Overdrive key; set=hold value=0|1 holds it down or lets it go (the focus gate); set=preset value=0..2 picks Milk Drinker, Dragonborn or Aedra; set=visuals value=0|1 picks the Full or Performance visual preset (the advanced file's [Performance] lines say what Performance turns off, the clashes' designs, light and particle lights included); set=reload reads the advanced file again; set=setting key=<key of either settings file> value=<whole number> sets any setting. Not saved from here.","inputSchema":{"type":"object","properties":{"set":{"type":"string"},"key":{"type":"string"},"value":{"type":"number"}}}})";
+			R"({"description":"Crossfire - set=charge value=0..100 sets the player's Surge bar; set=heat value=0..100 sets the Heat bar; set=stage value=0..4 forces Cold, Warm, Hot, Overheating (the heat) or Surge; set=surge starts Surge, gate or not; set=key presses the Surge key; set=hold value=0|1 holds it down or lets it go (the focus gate); set=preset value=0..2 picks Milk Drinker, Dragonborn or Aedra; set=visuals value=0|1 picks the Full or Performance visual preset (the Advanced Settings file's [Performance Preset] lines say what Performance turns off, the clashes' designs, light and particle lights included); set=reload reads the advanced files again; set=setting key=<key of either settings file> value=<whole number> sets any setting. Not saved from here.","inputSchema":{"type":"object","properties":{"set":{"type":"string"},"key":{"type":"string"},"value":{"type":"number"}}}})";
 
 		using json = nlohmann::json;
 
@@ -47,8 +47,8 @@ namespace Plugin
 			out["charge"] = v.charge;
 			out["heat"] = v.heat;
 			out["stage"] = std::string(Heat::StageName(v.stage));
-			out["state"] = v.state == Heat::Meter::State::kOverdrive ? "overdrive" : v.state == Heat::Meter::State::kCooldown ? "cooldown" :
-			                                                                                                                    "building";
+			out["state"] = v.state == Heat::Meter::State::kSurge ? "surge" : v.state == Heat::Meter::State::kCooldown ? "cooldown" :
+			                                                                                                            "building";
 			out["secondsLeft"] = v.timer;
 			out["ready"] = v.ready;
 			static constexpr const char* kGate[]{ "open", "cold", "hot", "focus" };
@@ -69,11 +69,13 @@ namespace Plugin
 			out["magickaRegen"] = v.regen;
 			out["boosted"] = v.boosted;
 			out["enemies"] = v.enemies;
-			out["handLights"] = { { "scaled", h.scaled }, { "heldSteady", h.frozen }, { "own", h.own }, { "left", h.factor[0] }, { "right", h.factor[1] } };
-			out["overdriveKey"] = SettingsText::KeyName(Config().overdriveKey);
-			const auto ov = OverloadNow();
+			out["handLights"] = { { "scaled", h.scaled }, { "heldSteady", h.frozen }, { "own", h.own }, { "owned", h.owned }, { "left", h.factor[0] }, { "right", h.factor[1] } };
+			out["surgeKey"] = SettingsText::KeyName(Config().surgeKey);
+			const auto ov = SurgeNow();
 			const auto mk = MarksNow();
-			out["marks"] = { { "alive", mk.alive }, { "made", mk.made }, { "hurt", mk.hurt } };
+			out["marks"] = { { "alive", mk.alive }, { "made", mk.made }, { "hurt", mk.hurt }, { "size", mk.size } };
+			const auto cues = CuesNow();
+			out["cues"] = { { "played", cues.played }, { "missing", cues.missing } };
 			// both passes asleep and these two standing still: nothing of the mod runs on a cold game
 			out["awake"] = { { "meters", MetersAwake() }, { "clashes", Crossfire::Awake() }, { "meterFrames", MeterFrames() }, { "clashFrames", Crossfire::PassFrames() } };
 			const auto fc = FrameCostNow();
@@ -90,8 +92,8 @@ namespace Plugin
 			out["trueHud"] = kTrueHud[static_cast<int>(TrueHudNow())];
 			out["overcharge"] = { { "power", ov.power }, { "arts", ov.arts }, { "projectiles", ov.projectiles }, { "handsOut", ov.out }, { "wild", ov.wild },
 				{ "pull", ov.pull }, { "impacts", ov.impacts }, { "hits", ov.hits }, { "explosions", ov.explosions }, { "hazards", ov.hazards },
-				{ "flares", ov.flares }, { "sparks", ov.sparks }, { "effectModels", ov.effectModels }, { "embers", ov.embers },
-				{ "afterglows", ov.afterglows }, { "hitGlows", ov.hitGlows }, { "smoulders", ov.smoulders } };
+				{ "flares", ov.flares }, { "flashes", ov.flashes }, { "vents", ov.vents }, { "sparks", ov.sparks }, { "effectModels", ov.effectModels }, { "embers", ov.embers },
+				{ "afterglows", ov.afterglows }, { "hitGlows", ov.hitGlows }, { "smoulders", ov.smoulders }, { "copiesSized", ov.copiesSized } };
 			json       settings;
 			const auto s = Config();
 			for (const auto& k : SettingsText::kKeys) {
@@ -132,12 +134,12 @@ namespace Plugin
 				BenchSetHeat(number);
 			} else if (set == "stage" && haveNumber && number >= 0.0f && number <= 4.0f) {
 				BenchForceStage(static_cast<Heat::Stage>(static_cast<int>(number)));
-			} else if (set == "overdrive") {
-				BenchForceStage(Heat::Stage::kOverdrive);
+			} else if (set == "surge") {
+				BenchForceStage(Heat::Stage::kSurge);
 			} else if (set == "key") {
-				PressOverdriveKey();
+				PressSurgeKey();
 			} else if (set == "hold" && haveNumber) {
-				HoldOverdriveKey(number != 0.0f);
+				HoldSurgeKey(number != 0.0f);
 			} else if (set == "preset" && haveNumber && number >= 0.0f && number < static_cast<float>(std::size(SettingsText::kPresets))) {
 				ApplyPreset(static_cast<std::size_t>(number));
 			} else if (set == "visuals" && haveNumber && (number == 0.0f || number == 1.0f)) {
@@ -152,7 +154,7 @@ namespace Plugin
 			}
 			if (a_write) {
 				a_write(a_sink, ok ? R"({"queued":true})" :
-									 R"j({"queued":false,"error":"set is charge or heat (value), stage (value 0-4), overdrive, key, hold (value 0 or 1), preset (value 0-2), visuals (value 0 or 1), reload or setting (key, value)"})j");
+									 R"j({"queued":false,"error":"set is charge or heat (value), stage (value 0-4), surge, key, hold (value 0 or 1), preset (value 0-2), visuals (value 0 or 1), reload or setting (key, value)"})j");
 			}
 		}
 
@@ -163,7 +165,7 @@ namespace Plugin
 				InspectNow(a_ctx, a_args, a_sink, a_write);
 			} catch (...) {
 				if (a_write) {
-					a_write(a_sink, R"({"error":"Arcane Overdrive could not build its report"})");
+					a_write(a_sink, R"({"error":"Crossfire could not build its report"})");
 				}
 			}
 		}
@@ -174,7 +176,7 @@ namespace Plugin
 				MenuNow(a_ctx, a_args, a_sink, a_write);
 			} catch (...) {
 				if (a_write) {
-					a_write(a_sink, R"({"queued":false,"error":"Arcane Overdrive could not handle that"})");
+					a_write(a_sink, R"({"queued":false,"error":"Crossfire could not handle that"})");
 				}
 			}
 		}

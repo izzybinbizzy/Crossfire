@@ -1,4 +1,4 @@
-// Arcane Overdrive - SKSE plugin: the clashes and spell struggles (Crossfire's code, brought home)
+// Crossfire - SKSE plugin: the clashes and spell struggles
 // Copyright (C) 2026 izzydoingit
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
@@ -14,6 +14,10 @@
 
 #include "ClashShared.h"
 #include "Plugin.h"
+#include "Po3Tweaks.h"
+
+#include <initializer_list>
+#include <string>
 
 namespace Crossfire
 {
@@ -43,6 +47,8 @@ namespace Crossfire
 		};
 
 		std::unordered_map<Key, Info, KeyHash> gCache;
+		// each spell's look for the effects of ours that are no clash (hand effects, afterglows), kept with the cache above
+		std::unordered_map<RE::FormID, SpellLook> gSpellLooks;
 
 		[[nodiscard]] std::string_view ResistName(RE::ActorValue a_av) noexcept
 		{
@@ -97,24 +103,9 @@ namespace Crossfire
 			return Core::Rgb{ c.red, c.green, c.blue };
 		}
 
-		// a record's editor ID: powerofthree's Tweaks keeps them when loaded (the game keeps few for spells, effects and
-		// projectiles), else the form's own; empty when neither has one
-		[[nodiscard]] std::string_view EditorIdOf(const RE::TESForm* a_form)
-		{
-			using GetFormEditorID = const char* (*)(std::uint32_t);
-			static const auto tweaks = [] {
-				const auto module = REX::W32::GetModuleHandleW(L"po3_Tweaks");
-				return module ? reinterpret_cast<GetFormEditorID>(REX::W32::GetProcAddress(module, "GetFormEditorID")) : nullptr;
-			}();
-			if (!a_form) {
-				return {};
-			}
-			const char* id = tweaks ? tweaks(a_form->GetFormID()) : nullptr;
-			if (!id || !*id) {
-				id = a_form->GetFormEditorID();
-			}
-			return id ? std::string_view(id) : std::string_view();
-		}
+		// a record's editor ID through the shared helper (powerofthree's Tweaks is required: the game keeps few for spells, effects
+		// and projectiles); empty when none is kept
+		[[nodiscard]] std::string EditorIdOf(const RE::TESForm* a_form) { return Po3Tweaks::EditorID(a_form); }
 
 		// the clash design: from the effect's tags, then words in the effect's, spell's and projectile's names and editor
 		// IDs (EditorIdOf) and the projectile's model file, then its element, then its light's hue
@@ -276,7 +267,38 @@ namespace Crossfire
 		return gCache.emplace(key, Work(a_projectile, a_base, key)).first->second;
 	}
 
-	void ClearInfo() { gCache.clear(); }
+	void ClearInfo()
+	{
+		gCache.clear();
+		gSpellLooks.clear();
+	}
+
+	SpellLook LookOfSpell(const RE::MagicItem* a_spell)
+	{
+		const RE::EffectSetting* effect = a_spell ? MainEffect(a_spell) : nullptr;
+		if (!effect) {
+			return {};
+		}
+		if (const auto it = gSpellLooks.find(a_spell->GetFormID()); it != gSpellLooks.end()) {
+			return it->second;
+		}
+		// the same facts InfoOf sorts a projectile by, so a spell in the hand and its bolt in the air look alike
+		const bool voice = a_spell->GetSpellType() == RE::MagicSystem::SpellType::kVoicePower;
+		Info       info;
+		info.element = ElementOf(effect, voice, false);
+		info.absorb = effect->data.archetype == RE::EffectArchetypes::ArchetypeID::kAbsorb;
+		info.resist = effect->data.resistVariable;
+		info.light = LightOf(effect);
+		SpellLook sl;
+		sl.look = LookFor(effect, a_spell, effect->data.projectileBase, info);
+		const bool lit = info.light && (info.light->r > 0 || info.light->g > 0 || info.light->b > 0);
+		sl.color = lit ? *info.light : Core::LookTint(sl.look);
+		if (gSpellLooks.size() > 4096) {
+			gSpellLooks.clear();  // cannot happen in a real game; a bound all the same
+		}
+		gSpellLooks.emplace(a_spell->GetFormID(), sl);
+		return sl;
+	}
 
 	RE::BGSExplosion* ExplosionOf(RE::Projectile* a_projectile, const RE::BGSProjectile* a_base)
 	{
@@ -302,9 +324,16 @@ namespace Crossfire
 	{
 		RE::SpellItem*                                 gFear = nullptr;
 		std::array<RE::BGSExplosion*, Core::kElements> gStandIn{};
-		std::array<std::string, Core::kLooks>          gClashArt{};         // meshes\ArcaneOverdrive\Clash<Look>.nif, when there is one
-		std::unordered_map<std::string, std::string>   gPairArt;            // a pair's name -> its mesh, when there is one
-		std::atomic<bool>                              gArtReady{ false };  // FindClashArt has run (DevBench may ask before)
+		std::array<std::string, Core::kLooks>          gClashArt{};  // meshes\Crossfire\Clash<Look>.nif, when there is one
+		// a pair's name looked up as given, no string made for it (each special-pair clash asks)
+		struct NameHash
+		{
+			using is_transparent = void;
+			[[nodiscard]] std::size_t operator()(std::string_view a_name) const noexcept { return std::hash<std::string_view>{}(a_name); }
+		};
+		// a pair's name -> its mesh, when there is one
+		std::unordered_map<std::string, std::string, NameHash, std::equal_to<>> gPairArt;
+		std::atomic<bool>                                                       gArtReady{ false };  // FindClashArt has run (DevBench may ask before)
 
 		// a stand-in plays again and again while two streams grind: one that also flashes the screen shows by its model only
 		[[nodiscard]] bool QuietStandIn(const RE::BGSExplosion* a_explosion)
@@ -363,13 +392,13 @@ namespace Crossfire
 	{
 		[[nodiscard]] std::string ArtIfThere(std::string_view a_file)
 		{
-			const auto                   name = std::format("ArcaneOverdrive\\{}.nif", a_file);
+			const auto                   name = std::format("Crossfire\\{}.nif", a_file);
 			RE::BSResourceNiBinaryStream stream("meshes\\" + name);
 			return stream.good() ? name : std::string();
 		}
 	}
 
-	// Clash art: `meshes\ArcaneOverdrive\Clash<Look>.nif` (loose or in an archive) plays where two projectiles meet, on top of
+	// Clash art: `meshes\Crossfire\Clash<Look>.nif` (loose or in an archive) plays where two projectiles meet, on top of
 	// the burst, and `ClashPair<Pair>.nif` where a special pair meets; a mesh that is not there is simply not shown
 	void FindClashArt()
 	{
@@ -381,12 +410,18 @@ namespace Crossfire
 			}
 		}
 		gPairArt.clear();
-		for (const std::string_view pair : { "Steam", "Plasma", "ShatterStorm", "Eclipse", "Resonance" }) {
-			if (auto art = ArtIfThere(std::format("ClashPair{}", pair)); !art.empty()) {
-				SKSE::log::info("pair art for {}: meshes\\{}", pair, art);
-				gPairArt.emplace(std::string(pair), std::move(art));
+		std::size_t found = 0;
+		const auto  look = [&found](std::string_view a_pair) {
+			if (auto art = ArtIfThere(std::format("ClashPair{}", a_pair)); !art.empty()) {
+				gPairArt.emplace(std::string(a_pair), std::move(art));
+				++found;
 			}
+		};
+		for (const auto& d : Core::PairDesigns()) {
+			look(d.name);
 		}
+		look("Resonance");
+		SKSE::log::info("pair art: {} of {} designs found", found, Core::PairDesigns().size() + 1);
 		// the same spell meeting itself may have a design of its own look (lightning's Resonance has no rings)
 		for (std::size_t l = 0; l < Core::kLooks; ++l) {
 			const auto key = std::format("Resonance{}", Core::LookName(static_cast<Core::Look>(l)));
@@ -408,7 +443,7 @@ namespace Crossfire
 
 	const char* PairArt(std::string_view a_pair)
 	{
-		const auto it = a_pair.empty() ? gPairArt.end() : gPairArt.find(std::string(a_pair));
+		const auto it = a_pair.empty() ? gPairArt.end() : gPairArt.find(a_pair);
 		return it != gPairArt.end() ? it->second.c_str() : nullptr;
 	}
 
@@ -437,31 +472,39 @@ namespace Crossfire
 		if (!data) {
 			return;
 		}
-		float best = 0.0f;
-		for (auto* s : data->GetFormArray<RE::SpellItem>()) {
-			if (!s || s->GetSpellType() != RE::MagicSystem::SpellType::kSpell ||
-				s->GetCastingType() != RE::MagicSystem::CastingType::kFireAndForget || s->GetDelivery() != RE::MagicSystem::Delivery::kAimed ||
-				s->GetAssociatedSkill() != RE::ActorValue::kIllusion) {
-				continue;
+		// Skyrim.esm's own first; a magic overhaul may remake those so none fits - then the cheapest of any plugin
+		for (const bool vanillaOnly : { true, false }) {
+			float best = 0.0f;
+			for (auto* s : data->GetFormArray<RE::SpellItem>()) {
+				if (!s || s->GetSpellType() != RE::MagicSystem::SpellType::kSpell ||
+					s->GetCastingType() != RE::MagicSystem::CastingType::kFireAndForget || s->GetDelivery() != RE::MagicSystem::Delivery::kAimed ||
+					s->GetAssociatedSkill() != RE::ActorValue::kIllusion) {
+					continue;
+				}
+				const auto* file = s->GetFile(0);
+				if (!file || (vanillaOnly && _stricmp(std::string(file->GetFilename()).c_str(), "Skyrim.esm") != 0)) {
+					continue;
+				}
+				const auto* top = s->GetCostliestEffectItem();
+				if (!top || !top->baseEffect || top->baseEffect->data.archetype != RE::EffectArchetypes::ArchetypeID::kDemoralize) {
+					continue;
+				}
+				const float cost = CostOf(s);
+				if (!gFear || cost < best) {
+					gFear = s;
+					best = cost;
+				}
 			}
-			const auto* file = s->GetFile(0);
-			if (!file || _stricmp(std::string(file->GetFilename()).c_str(), "Skyrim.esm") != 0) {
-				continue;
-			}
-			const auto* top = s->GetCostliestEffectItem();
-			if (!top || !top->baseEffect || top->baseEffect->data.archetype != RE::EffectArchetypes::ArchetypeID::kDemoralize) {
-				continue;
-			}
-			const float cost = CostOf(s);
-			if (!gFear || cost < best) {
-				gFear = s;
-				best = cost;
+			if (gFear) {
+				break;
 			}
 		}
 		if (gFear) {
-			SKSE::log::info("struggles: the fear spell for Intimidate is {:08X} {}", gFear->GetFormID(), gFear->GetName());
+			const auto* from = gFear->GetFile(0);
+			SKSE::log::info("struggles: the fear spell for Intimidate is {:08X} {} ({})", gFear->GetFormID(), gFear->GetName(),
+				from ? std::string(from->GetFilename()) : std::string("no file"));
 		} else {
-			SKSE::log::info("struggles: no fear spell found in Skyrim.esm, so Intimidate is unavailable");
+			SKSE::log::info("struggles: no aimed fear spell found in any plugin, so Intimidate is unavailable");
 		}
 	}
 

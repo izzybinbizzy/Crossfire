@@ -1,19 +1,19 @@
-// Arcane Overdrive - SKSE plugin: the clashes and spell struggles (Crossfire's code, brought home)
+// Crossfire - SKSE plugin: the clashes and spell struggles
 // Copyright (C) 2026 izzydoingit
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
-// For other SKSE plugins: Arcane Overdrive tells every plugin listening to it (SKSE's messaging interface,
-// RegisterListener("SpellMasteryHeat", ...)) about each clash, the moment it is settled, on the game's main thread.
+// For other SKSE plugins: Crossfire tells every plugin listening to it (SKSE's messaging interface,
+// RegisterListener("Crossfire", ...)) about each clash, the moment it is settled, on the game's main thread.
 // Copy this header; it depends on nothing.
 //
-//   SKSE::GetMessagingInterface()->RegisterListener("SpellMasteryHeat", [](SKSE::MessagingInterface::Message* a_msg) {
+//   SKSE::GetMessagingInterface()->RegisterListener("Crossfire", [](SKSE::MessagingInterface::Message* a_msg) {
 //       if (a_msg && a_msg->type == CrossfireAPI::kClash && a_msg->dataLen >= sizeof(CrossfireAPI::Clash)) {
 //           const auto* clash = static_cast<const CrossfireAPI::Clash*>(a_msg->data);
 //           ...
 //       }
 //   });
 //
-// Papyrus gets the mod event "ArcaneOverdrive_Clash" (see README.md).
+// Papyrus gets the mod event "Crossfire_Clash" (see README.md).
 
 #pragma once
 
@@ -21,7 +21,8 @@
 
 namespace CrossfireAPI
 {
-	inline constexpr std::uint32_t kClash = 'CFCL';
+	// "CFCL" as MSVC packs the four letters: written as a number, so every compiler reads the same value
+	inline constexpr std::uint32_t kClash = 0x4346434C;
 
 	// elements, as numbers: 0 Fire, 1 Frost, 2 Shock, 3 Poison, 4 Arcane, 5 Physical, 6 Force
 	struct Clash
@@ -35,8 +36,8 @@ namespace CrossfireAPI
 		std::uint32_t projectileA{ 0 }, projectileB{ 0 };  // form IDs of the projectile records (BGSProjectile)
 	};
 
-	// a spell struggle (two streams locked together) began or ended; Papyrus gets "ArcaneOverdrive_Struggle" (see README.md)
-	inline constexpr std::uint32_t kStruggle = 'CFST';
+	// a spell struggle (two streams locked together) began or ended; Papyrus gets "Crossfire_Struggle" (see README.md)
+	inline constexpr std::uint32_t kStruggle = 0x43465354;  // "CFST", as above
 
 	struct Struggle
 	{
@@ -48,6 +49,9 @@ namespace CrossfireAPI
 		float         balance{ 0 };                  // -1 A's hands .. +1 B's hands
 		std::uint32_t shooterA{ 0 }, shooterB{ 0 };  // form IDs
 	};
+
+	// the layouts other plugins read: a field added goes at the end, with a new version
+	static_assert(sizeof(Clash) == 36 && sizeof(Struggle) == 32);
 
 	inline constexpr std::uint8_t kDestroyedA = 1 << 0;
 	inline constexpr std::uint8_t kDestroyedB = 1 << 1;
