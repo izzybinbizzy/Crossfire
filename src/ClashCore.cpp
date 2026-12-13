@@ -1528,6 +1528,7 @@ namespace Crossfire::Core
 			End(a_s, step, StruggleEvent::kOverwhelmed, a_s.balance > 0.0f, a_config);
 			return step;
 		}
+		const float before = a_s.age;
 		a_s.age += dt;
 		a_s.quietA = a_sight.seenA ? 0.0f : a_s.quietA + dt;
 		a_s.quietB = a_sight.seenB ? 0.0f : a_s.quietB + dt;
@@ -1563,7 +1564,7 @@ namespace Crossfire::Core
 			step.drainA = a.paysMagicka ? MagickaDrain(-a_s.balance, a.cost, dt, a_config) : 0.0f;
 			step.drainB = b.paysMagicka ? MagickaDrain(a_s.balance, b.cost, dt, a_config) : 0.0f;
 			// sparks fall on the lock's own clock, so every second one is the pulse Breakpoint is timed to
-			const auto was = static_cast<int>(std::floor((a_s.age - dt) / kSparkEvery));
+			const auto was = static_cast<int>(std::floor(before / kSparkEvery));
 			const auto is = static_cast<int>(std::floor(a_s.age / kSparkEvery));
 			if (is > was && is > 0) {
 				step.spark = true;

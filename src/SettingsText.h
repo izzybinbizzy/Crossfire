@@ -127,7 +127,13 @@ namespace Plugin
 		// the Advanced Settings file and the player's Custom file beside it (AdvancedSettings::MainPath / CustomPath)
 		inline constexpr const char*      kAdvancedFolder = "Data/SKSE/Plugins";
 		inline constexpr std::string_view kAdvancedTitle = "Crossfire";
-		inline constexpr int              kPresetCount = 3;
+		// under TO RESET A VALUE in the Advanced Settings file: the presets set some of its values (WithPreset)
+		inline constexpr std::string_view kResetNote =
+			"A difficulty preset picked in the menu (Milk Drinker, Dragonborn, Aedra)\n"
+			"sets some of these values: deleting such a line gives back that preset's\n"
+			"value, not the default shown here. To keep the default, put its line in\n"
+			"the Custom file.";
+		inline constexpr int kPresetCount = 3;
 
 		// the menu's own file: what is switched on, and the choices
 		inline constexpr Key kMenuKeys[]{
@@ -428,6 +434,22 @@ namespace Plugin
 			return out;
 		}
 
+		// the Custom file's values laid over a_values, and which knobs it sets, from ONE read: a file changed between two reads
+		// can never give values of one version and the set of another
+		[[nodiscard]] inline std::vector<bool> CustomOver(std::string_view a_text, std::vector<float>& a_values)
+		{
+			const std::vector<float> none(kKnobCount, std::numeric_limits<float>::quiet_NaN());
+			const auto               r = AdvancedSettings::ReadBytes(std::string(a_text), kAdvancedKnobs, none);
+			std::vector<bool>        out(kKnobCount, false);
+			for (std::size_t i = 0; !r.failed && i < kKnobCount && i < r.values.size() && i < a_values.size(); ++i) {
+				if (std::isfinite(r.values[i])) {
+					a_values[i] = r.values[i];
+					out[i] = true;
+				}
+			}
+			return out;
+		}
+
 		// ------------------------------------------------------------------ the presets
 		struct Preset
 		{
@@ -505,8 +527,8 @@ namespace Plugin
 			ApplyPreset(a_s, a_preset, defaults, std::vector<bool>(kKnobCount, false));
 		}
 
-		// the Visuals presets (kVisuals): Full, or Performance. This file's switches only - the clashes' three are set by the
-		// caller in their own file. a_clashOn: whether each of those three is on now (designs, light, particle lights)
+		// the Visuals presets (kVisuals): Full, or Performance. This file's switches only - the clashes' six are set by the
+		// caller in their own file (ClashVisuals)
 		[[nodiscard]] inline bool OffInPerformance(const Settings& a_s, std::size_t a_visual)
 		{
 			return ((a_s.performanceOff >> a_visual) & 1u) != 0;
@@ -519,7 +541,8 @@ namespace Plugin
 				}
 			}
 		}
-		// what that preset sets the clashes' three to (designs, light, particle lights), for the caller to hand on
+		// what that preset sets the clashes' six to (ClashDesigns, ClashLight, ParticleLights, GroundBursts, GroundSurfaces,
+		// GroundSurge), for the caller to hand on
 		[[nodiscard]] inline std::array<bool, 6> ClashVisuals(const Settings& a_s, bool a_performance)
 		{
 			std::array<bool, 6> on{};

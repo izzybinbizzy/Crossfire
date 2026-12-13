@@ -36,6 +36,14 @@ namespace Crossfire
 	{
 		constexpr ImGuiMCP::ImVec4 kDim{ 0.75f, 0.72f, 0.66f, 1.0f };
 		using Translation::T;
+		// a control's ImGui id from its English key: two lines a language translates alike stay two controls
+		struct KeyId
+		{
+			explicit KeyId(const char* a_key) { ImGuiMCP::PushID(a_key); }
+			~KeyId() { ImGuiMCP::PopID(); }
+			KeyId(const KeyId&) = delete;
+			KeyId& operator=(const KeyId&) = delete;
+		};
 
 		// T() for a name that is not a string literal: the English is kept here, so the pointer T() hands back (the English
 		// itself when there is no translation) outlives the call (render thread only)
@@ -115,18 +123,20 @@ namespace Crossfire
 
 		void Check(Edit& a_e, const char* a_label, bool& a_value, const char* a_tip)
 		{
+			const KeyId id(a_label);
 			a_e.After(ImGuiMCP::Checkbox(T(a_label), &a_value));
-			ImGuiMCP::SetItemTooltip("%s", T(a_tip));
+			ImGuiMCP::SetItemTooltip("%s", T(a_tip, Translation::Shown::kText));
 		}
 
 		// a percent setting 0 - 300, saved when the slider is let go
 		void Percent(Edit& a_e, const char* a_label, float& a_value, const char* a_tip)
 		{
-			int        pct = static_cast<int>(std::lround(std::clamp(a_value, 0.0f, 300.0f)));
-			const bool moved = ImGuiMCP::SliderInt(T(a_label), &pct, 0, 300, "%d%%");
+			int         pct = static_cast<int>(std::lround(std::clamp(a_value, 0.0f, 300.0f)));
+			const KeyId id(a_label);
+			const bool  moved = ImGuiMCP::SliderInt(T(a_label), &pct, 0, 300, "%d%%");
 			a_value = static_cast<float>(pct);
 			a_e.Dragged(moved);
-			ImGuiMCP::SetItemTooltip("%s", T(a_tip));
+			ImGuiMCP::SetItemTooltip("%s", T(a_tip, Translation::Shown::kText));
 		}
 
 		// an element's color in the table
@@ -181,7 +191,7 @@ namespace Crossfire
 			}
 			TableNextRow(ImGuiTableRowFlags_Headers);
 			TableNextColumn();
-			TextColored(kDim, "%s", T("vs"));
+			TextColored(kDim, "%s", T("vs", Translation::Shown::kText));
 			for (std::size_t j = 0; j < Core::kElements; ++j) {
 				TableNextColumn();
 				TextColored(ElementColor(j), "%s", TS(Core::ElementName(static_cast<Core::Element>(j))));
@@ -213,8 +223,11 @@ namespace Crossfire
 			Heading(Icon::kShield, "Who clashes");
 			{
 				const char* who[]{ T("Everyone's projectiles"), T("Only with the player's") };
-				e.After(ImGuiMCP::Combo(T("Projectiles"), &c.who, who, 2));
-				ImGuiMCP::SetItemTooltip("%s", T("Everyone's, or only clashes that involve the player's projectiles."));
+				{
+					const KeyId id("Projectiles");
+					e.After(ImGuiMCP::Combo(T("Projectiles"), &c.who, who, 2));
+				}
+				ImGuiMCP::SetItemTooltip("%s", T("Everyone's, or only clashes that involve the player's projectiles.", Translation::Shown::kText));
 			}
 			Check(e, "Allies pass through", c.ignoreAllies, "Projectiles of casters on the same side never clash.");
 
@@ -262,12 +275,12 @@ namespace Crossfire
 			ImGuiMCP::EndDisabled();
 
 			Heading(Icon::kList, "What meets what");
-			ImGuiMCP::TextDisabled("%s", T("Row against column. Clash: the stronger wins if it is enough stronger, else both go. Edit Crossfire Clash Rules.ini to change."));
+			ImGuiMCP::TextDisabled("%s", T("Row against column. Clash: the stronger wins if it is enough stronger, else both go. Edit Crossfire Clash Rules.ini to change.", Translation::Shown::kText));
 			DrawTable(c);
-			if (ImGuiMCP::Button(T("Reload the files"))) {
+			if (const KeyId id("Reload the files"); ImGuiMCP::Button(T("Reload the files"))) {
 				ReloadSoon();
 			}
-			ImGuiMCP::SetItemTooltip("%s", T("Read Crossfire Clash Rules.ini, the Crossfire Clash folder and Crossfire Clashes.ini again."));
+			ImGuiMCP::SetItemTooltip("%s", T("Read Crossfire Clash Rules.ini, the Crossfire Clash folder and Crossfire Clashes.ini again.", Translation::Shown::kText));
 
 			Heading(Icon::kGauge, "This session");
 			Check(e, "Log every clash", c.debugLog, "Write each clash to Crossfire.log (in the SKSE folder under Documents\\My Games).");
@@ -279,7 +292,7 @@ namespace Crossfire
 			for (const auto& note : LoadNotes()) {
 				ImGuiMCP::TextDisabled("%s", note.c_str());
 			}
-			ImGuiMCP::TextDisabled("%s", T("Every number (sizes, strengths, burst limits, experience) is in Crossfire Clashes.ini."));
+			ImGuiMCP::TextDisabled("%s", T("Every number (sizes, strengths, burst limits, experience) is in Crossfire Clashes.ini.", Translation::Shown::kText));
 		}
 
 		void DrawStruggles()
@@ -314,10 +327,10 @@ namespace Crossfire
 			Heading(Icon::kEye, "The struggle bar");
 			Check(e, "Struggle bar", s.bar, "During a lock, a bar shows who is pushing, with the Surge bar as a ring at the player's end.");
 			layout.Beside();
-			if (ImGuiMCP::Button(T("Preview the bar"))) {
+			if (const KeyId id("Preview the bar"); ImGuiMCP::Button(T("Preview the bar"))) {
 				(void)RequestBarPreview();  // the menu's own button: the menu draws, so the HUD element is there
 			}
-			ImGuiMCP::SetItemTooltip("%s", T("Plays a few seconds of the bar: a lock, the Surge filling, then released on the pulse."));
+			ImGuiMCP::SetItemTooltip("%s", T("Plays a few seconds of the bar: a lock, the Surge filling, then released on the pulse.", Translation::Shown::kText));
 			Check(e, "Names over the bar", s.barNames, "Both casters' names over the bar.");
 			layout.Beside();
 			Check(e, "Skills under the bar", s.barSkills, "Both magic skills under the bar.");
@@ -339,14 +352,14 @@ namespace Crossfire
 				ImGuiMCP::Text(T("Locked with %s: %s %d against %d, %.1f s, the lock %s"), v.foe, T(v.school), v.mySkill, v.theirSkill, v.seconds,
 					v.balance > 0.02f ? T("moving toward the foe") : (v.balance < -0.02f ? T("moving toward the player") : T("even")));
 			} else {
-				ImGuiMCP::TextDisabled("%s", T("Not locked with anyone."));
+				ImGuiMCP::TextDisabled("%s", T("Not locked with anyone.", Translation::Shown::kText));
 			}
 			auto& n = Counters();
 			ImGuiMCP::TextDisabled(T("This session: %llu struggle(s), %llu broken through, %llu won and %llu lost by the player, %llu gave way, %llu draw(s)"),
 				static_cast<unsigned long long>(n.struggles.load()), static_cast<unsigned long long>(n.overwhelms.load()),
 				static_cast<unsigned long long>(n.won.load()), static_cast<unsigned long long>(n.lost.load()),
 				static_cast<unsigned long long>(n.gaveWay.load()), static_cast<unsigned long long>(n.draws.load()));
-			ImGuiMCP::TextDisabled("%s", T("Every number (weights, magicka, rallies, reeling, camera shake) is in Crossfire Clashes.ini."));
+			ImGuiMCP::TextDisabled("%s", T("Every number (weights, magicka, rallies, reeling, camera shake) is in Crossfire Clashes.ini.", Translation::Shown::kText));
 		}
 
 		// ---------------------------------------------------------------- the struggle bar (Surge Breakpoint), on the HUD
@@ -520,8 +533,8 @@ namespace Crossfire
 				v.theirSkill = 64;
 				std::snprintf(v.school, sizeof(v.school), "%s", "Destruction");
 				std::snprintf(v.theirSchool, sizeof(v.theirSchool), "%s", "Destruction");
-				std::snprintf(v.foe, sizeof(v.foe), "%s", T("Bandit Mage"));
-				std::snprintf(v.me, sizeof(v.me), "%s", T("Dragonborn"));
+				std::snprintf(v.foe, sizeof(v.foe), "%s", T("Bandit Mage", Translation::Shown::kText));
+				std::snprintf(v.me, sizeof(v.me), "%s", T("Dragonborn", Translation::Shown::kText));
 				me.charge = t < release ? 25.0f + 75.0f * t / release : (std::max)(100.0f - (t - release) * 100.0f / 6.0f, 0.0f);
 				me.state = t < release ? Heat::Meter::State::kBuilding : Heat::Meter::State::kSurge;
 				me.ready = t >= release - 0.4f && t < release;

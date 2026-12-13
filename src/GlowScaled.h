@@ -96,11 +96,12 @@ namespace Glow
 			return v;
 		}
 
-		// the base Apply would go on to use if it were given a_current now, in every watch state (ReachCutoffFactor needs it before the write)
-		[[nodiscard]] float BaseFor(float a_current) const noexcept
+		// the base Apply would go on to use if it were given a_current now, in every watch state (ReachCutoffFactor needs it before the write).
+		// a_frame: the frame number the Apply that follows is given, so a read it would not count is not counted here either
+		[[nodiscard]] float BaseFor(float a_current, std::uint32_t a_frame = 0) const noexcept
 		{
 			Scaled next = *this;
-			(void)next.Apply(a_current, 1.0f);
+			(void)next.Apply(a_current, 1.0f, a_frame);
 			return next.base;
 		}
 

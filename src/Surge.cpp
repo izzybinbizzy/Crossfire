@@ -803,7 +803,11 @@ namespace Plugin
 		std::size_t SpeedHits(float a_ferocity)
 		{
 			if (a_ferocity == 1.0f) {
-				// let go: PutBack gives their controllers back once nothing holds them
+				// let go: PutBack gives their controllers back once nothing holds them. An art still on someone is looked for
+				// again the next time the spells grow fierce: one walk then, nothing while they stay calm
+				if (!gHitRoots.empty()) {
+					gHitArtStarted = true;
+				}
 				gHitRoots.clear();
 				gHitArtRetry = false;
 				gHitArtAlive = false;
@@ -936,8 +940,9 @@ namespace Plugin
 		}
 		// the copy is this thread's alone until the game attaches it: written before anyone shows it
 		const float want = base * size;
-		a_copy->local.scale = want;
+		// remembered before it is sized: a failed insert leaves the copy as the game made it, never sized with no record
 		gCopies.push_back({ RE::NiPointer<RE::NiAVObject>(a_copy), base, want, 0 });
+		a_copy->local.scale = want;
 		gCopiesWaiting.store(true, std::memory_order_release);
 		gCopiesSized.fetch_add(1, std::memory_order_relaxed);
 	}

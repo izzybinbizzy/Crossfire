@@ -499,10 +499,11 @@ namespace Plugin
 					continue;
 				}
 				const auto info = Read(item);
-				if (info.held || !Counts(info, s)) {
+				if (!Counts(info, s)) {
 					continue;
 				}
-				if (auto* track = TrackOf(actor, s)) {
+				// every counted cast makes sure its caster has a meter; a held spell builds Heat while it is held (Held, below), not here
+				if (auto* track = TrackOf(actor, s); track && !info.held) {
 					track->meter.Cast(track == &gPlayer ? t : enemyTuning, info.school, CostOf(item, actor), info.element, c.dual);
 					if (s.debugLog && track == &gPlayer) {
 						SKSE::log::info("cast {} ({}{}): charge {:.0f}, heat {:.0f}, {}", item->GetName(), Heat::SchoolName(info.school), c.dual ? ", dual" : "",

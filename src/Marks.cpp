@@ -40,6 +40,7 @@ namespace Plugin
 		std::mutex                 gNotedLock;
 		std::vector<NotedImpact>   gNoted;                 // gNotedLock
 		const void*                gLastNoted{ nullptr };  // gNotedLock: compared only, never followed
+		RE::FormID                 gLastNotedFrom{ 0 };    // gNotedLock: the projectile that impact was added for
 		std::atomic<bool>          gOpen{ false };         // Overheating or in Surge, marks on: the hook hears only then
 		std::atomic<std::uint32_t> gPlayerNative{ 0 };     // her handle, for the hook's thread
 		std::atomic<std::uint32_t> gMade{ 0 }, gHurt{ 0 }, gAlive{ 0 };
@@ -167,6 +168,7 @@ namespace Plugin
 			std::scoped_lock lock(gNotedLock);
 			gNoted.clear();
 			gLastNoted = nullptr;
+			gLastNotedFrom = 0;
 		}
 
 		// an actor a mark may hurt: an enemy of the player's (the page's word), alive - never a guard, a bystander or her horse
@@ -259,11 +261,14 @@ namespace Plugin
 			n.at.z = hit->GetPositionZ();
 		}
 		std::scoped_lock lock(gNotedLock);
-		// a spray still on the same ground is handed back the impact it already holds: that is no new impact
-		if (a_impact != gLastNoted && gNoted.size() < 64) {
+		// a spray still on the same ground is handed back the impact it already holds: that is no new impact. A new projectile
+		// whose impact reuses a freed one's address is new
+		const auto from = a_projectile->GetFormID();
+		if ((a_impact != gLastNoted || from != gLastNotedFrom) && gNoted.size() < 64) {
 			gNoted.push_back(n);
 		}
 		gLastNoted = a_impact;
+		gLastNotedFrom = from;
 	}
 
 	bool MarksOpen() noexcept { return gOpen.load(std::memory_order_relaxed); }

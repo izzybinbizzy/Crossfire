@@ -878,19 +878,31 @@ namespace
 			std::vector<bool> custom(SettingsText::kKnobCount, false);
 			const auto        band = SettingsText::KnobIndex("BandLow"), charge = SettingsText::KnobIndex("ChargeSpeed");
 			const auto        red = SettingsText::KnobIndex("RedLine"), marks = SettingsText::KnobIndex("MarkMax");
-			files[band] = 40.0f;
-			custom[charge] = true;
-			const auto aedra = SettingsText::WithPreset(files, custom, 2);
-			CHECK(aedra[band] == 40.0f && aedra[charge] == 100.0f && aedra[red] == 80.0f && aedra[marks] == 6.0f);
-			CHECK(SettingsText::WithPreset(files, custom, 99) == files);  // no such preset: the files as they are
-			std::istringstream customFile("[Heat]\nRedLine = 70\n[Surge]\nChargeSpeed = 9999\nNope = 1\nBandLow = many\n");
-			const auto         set = SettingsText::CustomSet(customFile);
-			CHECK(set[red] && set[charge] && !set[band] && std::ranges::count(set, true) == 2);
-			// a preset picked in the game goes over the files as last read the same way
-			Settings picked;
-			SettingsText::ApplyPreset(picked, 2, files, custom);
-			CHECK(picked.preset == 2 && Near(picked.tuning.bandLow, 40.0f) && Near(picked.tuning.gain, 1.0f) && Near(picked.tuning.redLine, 80.0f) &&
-				  picked.tuning.backlash && picked.enemies);
+			// a knob gone from the table is named here, never read past the end below
+			const bool known = band < SettingsText::kKnobCount && charge < SettingsText::kKnobCount && red < SettingsText::kKnobCount &&
+			                   marks < SettingsText::kKnobCount;
+			CHECK(known);
+			if (known) {
+				files[band] = 40.0f;
+				custom[charge] = true;
+				const auto aedra = SettingsText::WithPreset(files, custom, 2);
+				CHECK(aedra[band] == 40.0f && aedra[charge] == 100.0f && aedra[red] == 80.0f && aedra[marks] == 6.0f);
+				CHECK(SettingsText::WithPreset(files, custom, 99) == files);  // no such preset: the files as they are
+				std::istringstream customFile("[Heat]\nRedLine = 70\n[Surge]\nChargeSpeed = 9999\nNope = 1\nBandLow = many\n");
+				const auto         set = SettingsText::CustomSet(customFile);
+				CHECK(set[red] && set[charge] && !set[band] && std::ranges::count(set, true) == 2);
+				// the values and the set from one read: the same knobs set, their numbers laid over the files, the rest untouched
+				const std::string_view sameFile = "[Heat]\nRedLine = 70\n[Surge]\nChargeSpeed = 9999\nNope = 1\nBandLow = many\n";
+				auto                   over = files;
+				const auto             setOver = SettingsText::CustomOver(sameFile, over);
+				CHECK(setOver == set);
+				CHECK(over[red] == 70.0f && over[band] == files[band] && over[marks] == files[marks] && over[charge] != files[charge]);
+				// a preset picked in the game goes over the files as last read the same way
+				Settings picked;
+				SettingsText::ApplyPreset(picked, 2, files, custom);
+				CHECK(picked.preset == 2 && Near(picked.tuning.bandLow, 40.0f) && Near(picked.tuning.gain, 1.0f) && Near(picked.tuning.redLine, 80.0f) &&
+					  picked.tuning.backlash && picked.enemies);
+			}
 		}
 
 		// a hand-edited menu file: a value clamped, a key that is not whole kept at its default, a number of the Advanced
@@ -1015,7 +1027,8 @@ namespace
 		std::stringstream defaultMenu;
 		SettingsText::WriteMenu(defaultMenu, Settings{});
 		CHECK(menuOk && shippedMenu == defaultMenu.str());
-		AdvancedSettingsChecks::Shipped(Check, here + "../package/SKSE/Plugins", SettingsText::kAdvancedTitle, SettingsText::kAdvancedKnobs);
+		AdvancedSettingsChecks::Shipped(Check, here + "../package/SKSE/Plugins", SettingsText::kAdvancedTitle, SettingsText::kAdvancedKnobs,
+			SettingsText::kResetNote);
 		std::stringstream shippedMenuIn(shippedMenu);
 		Settings          fromFile;
 		fromFile.enabled = false;

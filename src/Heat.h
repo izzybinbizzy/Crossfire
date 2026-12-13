@@ -401,6 +401,9 @@ namespace Heat
 			const float shown = Charge(a_t);
 			if (_sinceCast < grace) {
 				wait = std::min(wait, grace - _sinceCast);
+			} else if (drain > 0.0f && shown >= kFull) {
+				// a full bar shows READY: the first drop below full ends that, the next frame, not a whole point later
+				return 0.01f;
 			} else if (drain > 0.0f && shown > 0.0f) {
 				const float part = shown - std::floor(shown);
 				wait = std::min(wait, (part > 0.0f ? part : 1.0f) / drain);
@@ -414,6 +417,12 @@ namespace Heat
 				const float next = std::max(std::ceil(_heat) - 1.0f, 0.01f);
 				if (_heat > next) {
 					wait = std::min(wait, std::log(_heat / next) / k);
+				}
+				// a stage line between whole points (Warm at 25.5): woken when the cooling crosses it
+				for (const float line : ThresholdsOf(a_t)) {
+					if (line > 0.0f && _heat > line && line > next) {
+						wait = std::min(wait, std::log(_heat / line) / k);
+					}
 				}
 			}
 			if (const float red = SecondsToRedLine(a_t); red > 0.0f) {

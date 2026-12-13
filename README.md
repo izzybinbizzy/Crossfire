@@ -57,8 +57,8 @@ their author (see `src/DevBenchAPI.LICENSE.txt`) and copied unchanged. devbench 
 unchanged. Reticle Arcs is not required.
 
 `src/TrueDirectionalMovementAPI.h` is True Directional Movement's interface by Ershin
-([ersh1/TrueDirectionalMovement](https://github.com/ersh1/TrueDirectionalMovement)), GPL-3.0, copied unchanged.
-True Directional Movement is not required.
+([ersh1/TrueDirectionalMovement](https://github.com/ersh1/TrueDirectionalMovement)), GPL-3.0-or-later with its Modding Exception and GPL-3.0 Linking Exception (its COPYING and EXCEPTIONS files),
+copied unchanged. True Directional Movement is not required.
 
-`src/TrueHUDAPI.h` is TrueHUD's interface by Ershin ([ersh1/TrueHUD](https://github.com/ersh1/TrueHUD)), GPL-3.0, copied
-unchanged. TrueHUD is not required.
+`src/TrueHUDAPI.h` is TrueHUD's interface by Ershin ([ersh1/TrueHUD](https://github.com/ersh1/TrueHUD)),
+GPL-3.0-or-later with its Modding Exception and GPL-3.0 Linking Exception (its COPYING and EXCEPTIONS files), copied unchanged. TrueHUD is not required.

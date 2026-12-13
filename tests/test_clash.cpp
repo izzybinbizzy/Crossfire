@@ -932,6 +932,10 @@ namespace
 			k.magickaPressure = u(g) * 3;
 			k.rally = u(g) < 0.5f;
 			k.rallyPower = 1 + u(g) * 2;
+			k.breakpoint = u(g) < 0.5f;
+			k.breakpointShove = u(g);
+			k.breakpointBeat = 1 + u(g) * 2;
+			k.breakpointPower = 1 + u(g) * 3;
 			k.breakCast = u(g) < 0.5f;
 			k.breakTime = u(g) * 5;
 			k.stagger = u(g) < 0.5f;
@@ -963,6 +967,8 @@ namespace
 				  kb.dualBonus == k.dualBonus && kb.breathStrength == k.breathStrength && kb.wordBonus == k.wordBonus &&
 				  kb.enemyPower == k.enemyPower && kb.dragonPower == k.dragonPower && kb.magickaPressure == k.magickaPressure &&
 				  kb.rally == k.rally && kb.rallyPower == k.rallyPower);
+			CHECK(kb.breakpoint == k.breakpoint && kb.breakpointShove == k.breakpointShove && kb.breakpointBeat == k.breakpointBeat &&
+				  kb.breakpointPower == k.breakpointPower);
 			CHECK(kb.breakCast == k.breakCast && kb.breakTime == k.breakTime && kb.stagger == k.stagger && kb.staggerPlayer == k.staggerPlayer &&
 				  kb.staggerStrength == k.staggerStrength && kb.overwhelmDamage == k.overwhelmDamage && kb.finishers == k.finishers &&
 				  kb.finisherForce == k.finisherForce && kb.intimidate == k.intimidate && kb.xp == k.xp && kb.messages == k.messages);

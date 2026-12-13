@@ -117,10 +117,11 @@ namespace Crossfire
 			return out;
 		}
 
-		void ResolveExclusions(const Core::Config& a_config, std::vector<std::string>& a_notes)
+		// the forms a_config excludes, as a set the caller publishes (Take: only once the reload is taken)
+		std::unordered_set<RE::FormID> ResolveExclusions(const Core::Config& a_config, std::vector<std::string>& a_notes)
 		{
-			gExcluded.clear();
-			auto* data = RE::TESDataHandler::GetSingleton();
+			std::unordered_set<RE::FormID> excluded;
+			auto*                          data = RE::TESDataHandler::GetSingleton();
 			for (const auto& ref : a_config.exclude) {
 				RE::TESForm* form = nullptr;
 				if (!ref.file.empty()) {
@@ -132,7 +133,7 @@ namespace Crossfire
 					form = RE::TESForm::LookupByEditorID(ref.editorID);
 				}
 				if (form) {
-					gExcluded.insert(form->GetFormID());
+					excluded.insert(form->GetFormID());
 				} else {
 					// the mod it names is not installed, or the editor ID is not kept in memory (most are not without
 					// powerofthree's Tweaks): not an error
@@ -141,6 +142,7 @@ namespace Crossfire
 					a_notes.push_back("  exclude: " + what + " not found");
 				}
 			}
+			return excluded;
 		}
 
 		// copy what the menu can change, keep the rules
@@ -174,7 +176,9 @@ namespace Crossfire
 				if (start != std::string::npos && line[start] == '[') {
 					const auto        end = line.find(']', start);
 					const std::string name = line.substr(start + 1, end == std::string::npos ? std::string::npos : end - start - 1);
-					keep = SameText(name, "Elements") || SameText(name, "Reactions") || SameText(name, "Exclude");
+					// trimmed as the loader trims it: "[ Reactions ]" is the Reactions section there, and so it stays here
+					const auto trimmed = IniText::Trim(name);
+					keep = SameText(trimmed, "Elements") || SameText(trimmed, "Reactions") || SameText(trimmed, "Exclude");
 				}
 				if (keep) {
 					out += line;
@@ -248,7 +252,7 @@ namespace Crossfire
 		{
 			auto& config = a_loaded.config;
 			auto& notes = a_loaded.notes;
-			ResolveExclusions(config, notes);
+			auto  excluded = ResolveExclusions(config, notes);
 			{
 				std::scoped_lock lock(gMenuLock);
 				if (a_expect && gMenuGen != *a_expect) {
@@ -258,6 +262,7 @@ namespace Crossfire
 				gNotes = std::move(notes);
 				gLiveGen = ++gMenuGen;
 			}
+			gExcluded = std::move(excluded);
 			gSettingsUnread.store(a_loaded.settingsUnread, std::memory_order_relaxed);
 			gLive = config;
 			Publish();

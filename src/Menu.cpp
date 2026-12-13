@@ -36,6 +36,14 @@ namespace Plugin
 		constexpr ImGuiMCP::ImVec4 kGold{ 1.0f, 0.86f, 0.55f, 1.0f };
 		constexpr ImGuiMCP::ImVec4 kEmber{ 0.98f, 0.62f, 0.32f, 0.9f };
 		using Translation::T;
+		// a control's ImGui id from its English key: two lines a language translates alike stay two controls
+		struct KeyId
+		{
+			explicit KeyId(const char* a_key) { ImGuiMCP::PushID(a_key); }
+			~KeyId() { ImGuiMCP::PopID(); }
+			KeyId(const KeyId&) = delete;
+			KeyId& operator=(const KeyId&) = delete;
+		};
 
 		// T() for a name that is not a string literal (a stage's, a school's, a preset's): the English is kept here, so the pointer
 		// T() hands back (the English itself when there is no translation) outlives the call (render thread only)
@@ -96,14 +104,15 @@ namespace Plugin
 			TextColored(kGold, "%s", FontAwesome::UnicodeToUtf8(a_icon).c_str());
 			FontAwesome::Pop();
 			SameLine();
-			TextColored(kGold, "%s", T(a_text));
+			TextColored(kGold, "%s", T(a_text, Translation::Shown::kText));
 			Dummy(ImVec2{ 0.0f, 4.0f });
 		}
 
-		void Tip(const char* a_text) { ImGuiMCP::SetItemTooltip("%s", T(a_text)); }
+		void Tip(const char* a_text) { ImGuiMCP::SetItemTooltip("%s", T(a_text, Translation::Shown::kText)); }
 
 		void Toggle(const char* a_label, bool& a_value, const char* a_tip, bool& a_save)
 		{
+			const KeyId id(a_label);
 			a_save |= ImGuiMCP::Checkbox(T(a_label), &a_value);
 			Tip(a_tip);
 		}
@@ -111,7 +120,8 @@ namespace Plugin
 		// a share shown as a percent, 0 - a_most: in force while it is dragged, saved once when it is let go
 		void Share(const char* a_label, float& a_share, int a_most, const char* a_tip, bool& a_save)
 		{
-			int pct = std::clamp(SettingsText::ToPct(a_share), 0, a_most);
+			int         pct = std::clamp(SettingsText::ToPct(a_share), 0, a_most);
+			const KeyId id(a_label);
 			if (ImGuiMCP::SliderInt(T(a_label), &pct, 0, a_most, "%d%%")) {
 				a_share = SettingsText::Pct(pct, 0, a_most);
 			}
@@ -127,6 +137,7 @@ namespace Plugin
 			for (int i = 0; i < n; ++i) {
 				shown[i] = T(a_items[i]);
 			}
+			const KeyId id(a_label);
 			return ImGuiMCP::Combo(T(a_label), a_value, shown.data(), n);
 		}
 
@@ -202,7 +213,7 @@ namespace Plugin
 				const std::string name = CapturingKey() ? T("press a key... (Esc cancels)") : SettingsText::KeyName(s.surgeKey);
 				ImGuiMCP::Text(T("Surge key: %s"), name.c_str());
 				ImGuiMCP::SameLine();
-				if (ImGuiMCP::Button(T("Set the key"))) {
+				if (const KeyId id("Set the key"); ImGuiMCP::Button(T("Set the key"))) {
 					CaptureKey(true);
 				}
 				Tip("Click, then tap any key, mouse button or gamepad button.");
@@ -369,26 +380,28 @@ namespace Plugin
 			Toggle("Burnout sound", s.soundBurnout, "A fading whoosh as the burnout starts.", save);
 			Toggle("Shove sound", s.soundShove, "A ping when Surge Breakpoint shoves a spell struggle.", save);
 
+			ImGuiMCP::EndDisabled();
+
 			Heading(Icon::kWand, "Every number");
 			ImGuiMCP::TextWrapped("%s", T(
 											"How fast the bars fill and cool, the sweet spot's edges, the timings, the bonuses, the marks and the rest "
 											"are in Data\\SKSE\\Plugins\\Crossfire - Advanced Settings.ini, each line explained. Changed lines "
-											"kept in Crossfire - Advanced Settings - Custom.ini beside it outlast every update."));
-			if (ImGuiMCP::Button(T("Read the advanced files again"))) {
+											"kept in Crossfire - Advanced Settings - Custom.ini beside it outlast every update.",
+											Translation::Shown::kText));
+			if (const KeyId id("Read the advanced files again"); ImGuiMCP::Button(T("Read the advanced files again"))) {
 				static_cast<void>(ReloadAdvanced());
 			}
 			Tip("After editing either file while the game runs.");
 			if (AdvancedFilesUnread()) {
-				ImGuiMCP::TextWrapped("%s", T("An advanced settings file could not be read, so its numbers are not in use; Crossfire.log names it. Fix or delete that file, then read the files again."));
+				ImGuiMCP::TextWrapped("%s", T("An advanced settings file could not be read, so its numbers are not in use; Crossfire.log names it. Fix or delete that file, then read the files again.", Translation::Shown::kText));
 			}
 			if (SaveFailed() && !MenuFileUnread()) {
-				ImGuiMCP::TextWrapped("%s", T("The last change could not be saved to Crossfire.ini; Crossfire.log says why. It is in use until the game closes."));
+				ImGuiMCP::TextWrapped("%s", T("The last change could not be saved to Crossfire.ini; Crossfire.log says why. It is in use until the game closes.", Translation::Shown::kText));
 			}
 			if (MenuFileUnread()) {
-				ImGuiMCP::TextWrapped("%s", T("Crossfire.ini could not be read cleanly at the start (Crossfire.log says why): changes here are not saved this session. Fix or delete Crossfire.ini, then restart the game."));
+				ImGuiMCP::TextWrapped("%s", T("Crossfire.ini could not be read cleanly at the start (Crossfire.log says why): changes here are not saved this session. Fix or delete Crossfire.ini, then restart the game.", Translation::Shown::kText));
 			}
 
-			ImGuiMCP::EndDisabled();
 			ImGuiMCP::PopItemWidth();
 
 			// only what changed on this page goes back, key by key: a change DevBench or the key capture made meanwhile is kept
@@ -467,13 +480,13 @@ namespace Plugin
 			ImGuiMCP::SetNextItemWidth(200.0f);
 			ImGuiMCP::SliderInt("##charge", &charge, 0, 100, T("Surge bar %d"));
 			ImGuiMCP::SameLine();
-			if (ImGuiMCP::Button(T("Set the Surge bar"))) {
+			if (const KeyId id("Set the Surge bar"); ImGuiMCP::Button(T("Set the Surge bar"))) {
 				BenchSetCharge(static_cast<float>(charge));
 			}
 			ImGuiMCP::SetNextItemWidth(200.0f);
 			ImGuiMCP::SliderInt("##heat", &heat, 0, 100, T("Heat %d"));
 			ImGuiMCP::SameLine();
-			if (ImGuiMCP::Button(T("Set the Heat"))) {
+			if (const KeyId id("Set the Heat"); ImGuiMCP::Button(T("Set the Heat"))) {
 				BenchSetHeat(static_cast<float>(heat));
 			}
 			Tip("Sets the player's bars now, to try the gate, the bonus and the hand lights; the Heat cools again at once.");

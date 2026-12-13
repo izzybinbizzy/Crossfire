@@ -87,7 +87,10 @@ namespace Surge
 	[[nodiscard]] inline std::uint32_t Step(float a_time, double a_perSecond) noexcept
 	{
 		const double t = std::isfinite(a_time) ? static_cast<double>(a_time) : 0.0;
-		return static_cast<std::uint32_t>(static_cast<std::uint64_t>(static_cast<std::int64_t>(std::floor(t * a_perSecond))) & 0xFFFFFFFFu);
+		// reduced into 32 bits before the cast: a product past int64's range would make the conversion undefined
+		const double steps = std::floor(t * a_perSecond);
+		const double wrapped = std::isfinite(steps) ? std::fmod(steps, 4294967296.0) : 0.0;
+		return static_cast<std::uint32_t>(static_cast<std::uint64_t>(static_cast<std::int64_t>(wrapped)) & 0xFFFFFFFFu);
 	}
 
 	// a step's roll, 0 to 1: the same step, seed and salt always roll the same

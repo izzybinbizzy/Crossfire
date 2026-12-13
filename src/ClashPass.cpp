@@ -243,7 +243,8 @@ namespace Crossfire
 
 		// the burst, placed where the two met - before the projectile is killed, while its cell is sure - at BurstScale.
 		// With no projectile (two bolts' lines), in the player's cell
-		void BurstHere(RE::BGSExplosion* a_explosion, Vec3 a_at, float a_scale, RE::Projectile* a_projectile)
+		// true when the explosion was placed
+		bool BurstHere(RE::BGSExplosion* a_explosion, Vec3 a_at, float a_scale, RE::Projectile* a_projectile)
 		{
 			auto*              data = RE::TESDataHandler::GetSingleton();
 			RE::TESObjectREFR* place = a_projectile;
@@ -252,7 +253,7 @@ namespace Crossfire
 			}
 			auto* cell = place ? place->GetParentCell() : nullptr;
 			if (!data || !cell || !Core::Finite(a_at)) {
-				return;
+				return false;
 			}
 			const auto handle = data->CreateReferenceAtLocation(a_explosion, N(a_at), a_projectile ? a_projectile->GetAngle() : RE::NiPoint3{},
 				cell, place->GetWorldspace(), nullptr, nullptr, RE::ObjectRefHandle(), false, true);
@@ -266,10 +267,12 @@ namespace Crossfire
 					}
 				}
 				gStats.explosions.fetch_add(1, std::memory_order_relaxed);
+				return true;
 			}
+			return false;
 		}
 
-		[[nodiscard]] float Scale(float a_scale) noexcept { return std::isfinite(a_scale) ? std::clamp(a_scale, 0.5f, 3.0f) : 1.0f; }
+		[[nodiscard]] float Scale(float a_scale) noexcept { return std::isfinite(a_scale) ? std::clamp(a_scale, 0.2f, 3.0f) : 1.0f; }
 
 		// a model played where the two met, for two seconds (the clash art, or a stand-in burst's model), turned to the
 		// heading given (a design's pieces that fly back to the casters follow its local Y)
@@ -339,7 +342,7 @@ namespace Crossfire
 				const std::string_view block{ name ? name : "" };
 				const auto             mode = Core::TintModeOf(block, mat->baseColor.red, mat->baseColor.green, mat->baseColor.blue);
 				const auto*            alpha = data->alphaProperty.get();
-				const bool             blended = alpha && alpha->GetDestBlendMode() != RE::NiAlphaProperty::AlphaFunction::kOne;
+				const bool             blended = alpha && alpha->GetAlphaBlending() && alpha->GetDestBlendMode() != RE::NiAlphaProperty::AlphaFunction::kOne;
 				const bool             matter = a_surface && Core::SurfaceMatter(block, mode, blended);
 				if (mode == Core::TintMode::kKeep && !matter) {
 					return RE::BSVisit::BSVisitControl::kContinue;
@@ -429,7 +432,8 @@ namespace Crossfire
 
 		// what a clash shows where a projectile went: its own (or its element's) explosion when it only shows, else its
 		// element's stand-in model, and its look's design in its own color (and `a_also`'s, when it looks different).
-		// False when there was nothing to show, or the limiter held it back. a_design false: the burst only, no design.
+		// False when nothing was shown: nothing to show, the limiter held it back, or nothing could be placed (a second projectile
+		// then still tries its own). a_design false: the burst only, no design.
 		// a_size: the designs' size by the spells' strength (Core::DesignSize); the burst itself keeps its own
 		// a_back: the share of size and light the burst and its designs keep (StepBack: below 1 under a pair design)
 		bool ShowBurst(RE::Projectile* a_p, const RE::BGSProjectile* a_base, const Info& a_info, Vec3 a_at, std::uint64_t a_pair,
@@ -445,18 +449,21 @@ namespace Crossfire
 			if ((!explosion && !model && !art && !also && !a_pairArt) || !gBursts.Allow(a_pair)) {
 				return false;
 			}
+			bool shown = a_pairArt;  // the pair's design plays after this, whatever this places
 			if (explosion) {
-				BurstHere(explosion, a_at, a_cfg.burstScale * a_back, a_p);
+				shown = BurstHere(explosion, a_at, a_cfg.burstScale * a_back, a_p) || shown;
 			} else if (model) {
-				ModelHere(model, a_at, a_cfg.burstScale * a_back, a_p);
+				shown = ModelHere(model, a_at, a_cfg.burstScale * a_back, a_p) != nullptr || shown;
 			}
 			const float heading = HeadingOf(a_p);
 			const float scale = a_cfg.burstScale * a_size * a_back;
 			const float ground = GroundBelow(a_p, a_at, scale);
-			Arrive(ModelHere(art, a_at, scale, a_p, heading), LightOf(&a_info), ground, scale, true, a_back);
+			auto*       first = ModelHere(art, a_at, scale, a_p, heading);
+			Arrive(first, LightOf(&a_info), ground, scale, true, a_back);
 			// one light a clash: the second family's design is tinted but casts none
-			Arrive(ModelHere(also, a_at, scale, a_p, heading), LightOf(a_also), ground, scale, !art, a_back);
-			return true;
+			auto* second = ModelHere(also, a_at, scale, a_p, heading);
+			Arrive(second, LightOf(a_also), ground, scale, !art, a_back);
+			return shown || first || second;
 		}
 
 		// a pair's design: the same spell meeting itself may have one for its look (lightning's has no rings)
@@ -496,7 +503,12 @@ namespace Crossfire
 			const bool  surge = Plugin::PlayerView().state == Heat::Meter::State::kSurge;
 			const bool  spellBurst = surge ? (a_cfg.groundSurge || a_cfg.groundBursts) : a_cfg.groundBursts;
 			const float scale = a_cfg.burstScale * Core::GroundSize(surge && a_cfg.groundSurge);
+			// the frame's burst budget holds for ground art too (MaxExplosionsPerFrame)
+			int left = a_cfg.maxExplosionsPerFrame;
 			for (const auto& h : gGroundNow) {
+				if (left <= 0) {
+					break;
+				}
 				// a hit on someone is the spell's own hit, not the ground's
 				if (const auto target = h.collidee.get(); target && target->As<RE::Actor>()) {
 					continue;
@@ -505,6 +517,7 @@ namespace Crossfire
 					continue;
 				}
 				gGroundSeen[h.projectile] = gClock;
+				--left;
 				const Vec3  at{ h.at.x, h.at.y, h.at.z };
 				const float heading = std::atan2(h.back.x, h.back.y);
 				const float ground = GroundBelow(nullptr, at, scale);
@@ -741,7 +754,8 @@ namespace Crossfire
 				Struggles::Reset(true);  // held beams get their range back first, while their handles still mean something
 				Reset();                 // off: whatever we remembered is stale when it is switched on again
 			}
-			// a ground hit noted just before the switch went off is never played when it comes back on
+			// a ground hit noted just before the switch went off is never played when it comes back on, nor a bolt line kept
+			gLinger.clear();
 			std::scoped_lock lock(gGroundLock);
 			gGroundNoted.clear();
 			return;
