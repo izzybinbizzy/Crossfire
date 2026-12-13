@@ -105,7 +105,9 @@ namespace Crossfire
 				return json{ { "ok", true }, { "look", look }, { "pair", pair }, { "queued", true }, { "note", "queued for the main thread; models (and tinted, when tinted) rising proves it played" } };
 			}
 			if (action == "bar") {
-				RequestBarPreview();
+				if (!RequestBarPreview()) {
+					return DevBenchGlue::Refusal("no HUD draws the struggle bar (SKSE Menu Framework is not installed)");
+				}
 				return json{ { "ok", true }, { "note", "the struggle bar's preview shows for 6 s (a lock, the Surge filling, released on the pulse)" } };
 			}
 			return DevBenchGlue::Refusal("unknown action '" + action + "'", json::array({ "counters", "reload", "settings", "show", "bar" }));

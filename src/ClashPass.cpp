@@ -559,14 +559,15 @@ namespace Crossfire
 		// true when it burst where it went
 		// a_also: the other projectile's look, when it dies in the same clash (one burst shows both designs)
 		bool Settle(Entry& a_e, bool a_kill, float a_before, float a_after, Vec3 a_at, std::uint64_t a_pair, const Core::Config& a_cfg, float a_size,
-			const Info* a_also = nullptr, float a_back = 1.0f, bool a_pairArt = false)
+			const Info* a_also = nullptr, float a_back = 1.0f, bool a_pairArt = false, bool a_quiet = false)
 		{
 			auto* p = a_e.ref.get();
 			if (a_e.ghost || !p) {
 				return false;  // a bolt's line kept after its projectile went: immune, nothing to change
 			}
 			if (a_kill) {
-				const bool burst = a_cfg.explosions && ShowBurst(p, a_e.base, a_e.info, a_at, a_pair, a_cfg, a_also, true, a_size, a_back, a_pairArt);
+				// a_quiet: the other projectile's burst already carried both designs - this one goes without a second showing
+				const bool burst = !a_quiet && a_cfg.explosions && ShowBurst(p, a_e.base, a_e.info, a_at, a_pair, a_cfg, a_also, true, a_size, a_back, a_pairArt);
 				KillEntry(a_e, gStats.destroyed);
 				return burst;
 			}
@@ -782,6 +783,8 @@ namespace Crossfire
 			return;
 		}
 
+		// a live projectile still out of range keeps the pass awake: it gets no second Load3D to wake it when it flies into range
+		bool farAway = false;
 		for (const auto& h : gHandles) {
 			const std::uint32_t native = h.native_handle();
 			if (!native || gKilled.contains(native)) {
@@ -803,6 +806,9 @@ namespace Crossfire
 			const Vec3 now = V(p->GetPosition());
 			const Vec3 off = now - me;
 			if (!Core::Finite(now) || Core::Dot(off, off) > maxDistance2) {
+				// only one still flying: an arrow lodged in a wall far off must never keep the pass running
+				const auto& v = rd.linearVelocity;
+				farAway = farAway || (Core::Finite(now) && v.x * v.x + v.y * v.y + v.z * v.z > 1.0f);
 				continue;
 			}
 			const auto* base = p->GetProjectileBase();
@@ -951,7 +957,7 @@ namespace Crossfire
 		// one clashable projectile alone meets nothing: the pass rests after its quiet second, and the next one's arrival (Load3D)
 		// wakes it again
 		if (gEntries.size() < 2) {
-			gFlying = false;
+			gFlying = farAway;
 		}
 		// the bolts: remember each live one's line; a line whose projectile has gone clashes on until BoltLinger runs out
 		for (auto& [h, l] : gLinger) {
@@ -1125,7 +1131,8 @@ namespace Crossfire
 			const float back = StepBack(a.info, b.info, cfg);
 			const bool  pairArt = PairArtOf(a.info, b.info, cfg) != nullptr;
 			const bool  burstA = Settle(a, o.killA, sa, o.strengthA, c.touch.point, pair, cfg, size, o.killB ? &b.info : nullptr, back, pairArt);
-			const bool  burstB = Settle(b, o.killB, sb, o.strengthB, c.touch.point, pair, cfg, size, o.killA ? &a.info : nullptr, back, pairArt);
+			const bool  burstB = Settle(b, o.killB, sb, o.strengthB, c.touch.point, pair, cfg, size, o.killA ? &a.info : nullptr, back, pairArt,
+				o.killA && o.killB && burstA);
 			if (burstA || burstB) {
 				ShowPair(a.info, b.info, c.touch.point, at, !a.ghost && a.ref, a.dir, cfg, size);
 			}

@@ -154,16 +154,6 @@ namespace Plugin
 		WakeMeters();
 	}
 
-	void PresetInto(Settings& a_s, std::size_t a_preset)
-	{
-		AdvancedFiles files;
-		{
-			std::lock_guard lock(gLock);
-			files = gFiles;
-		}
-		SettingsText::ApplyPreset(a_s, a_preset, files.values, files.custom);
-	}
-
 	void ApplyVisualPreset(bool a_performance)
 	{
 		std::array<bool, 6> clash{};

@@ -568,15 +568,19 @@ namespace Plugin
 					it = gEnemies.erase(it);
 					continue;
 				}
+				// one no longer hostile (calmed, yielded) or dead loses its meter before anything of this frame is charged to it, so its
+				// spells stop taking the bonus (Multiplier): the factions are asked when the game says it left combat or died
+				if (std::ranges::find(gLeftNow, actor->GetFormID()) != gLeftNow.end() && !Heats(actor, s)) {
+					it = gEnemies.erase(it);
+					continue;
+				}
 				Held(actor, track, enemyTuning, s, dt);
 				track.meter.Advance(enemyTuning, dt);
 				if (const float back = Regen(actor, track, enemyTuning, dt); back > 0.0f) {
 					takeBack.emplace_back(actorPtr, back);
 				}
-				// one no longer hostile (calmed, yielded) or dead loses its meter, so its spells stop taking the bonus (Multiplier): the
-				// factions are asked when the game says it left combat or died. An idle meter holds nothing: its next cast makes it anew
-				const bool left = std::ranges::find(gLeftNow, actor->GetFormID()) != gLeftNow.end();
-				if (track.meter.Idle() || (left && !Heats(actor, s))) {
+				// an idle meter holds nothing: its next cast makes it anew
+				if (track.meter.Idle()) {
 					it = gEnemies.erase(it);
 				} else {
 					NoteEnemyGrowth(actorPtr, track, enemyTuning, s);

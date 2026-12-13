@@ -16,6 +16,9 @@
 #include "Plugin.h"
 #include "SettingsFile.h"
 
+#include <cstdint>
+#include <mutex>
+#include <optional>
 #include <sstream>
 
 namespace Crossfire
@@ -181,7 +184,8 @@ namespace Crossfire
 			return out;
 		}
 
-		void Save(const Core::Config& a_config)
+		// true when the file was written
+		bool Save(const Core::Config& a_config)
 		{
 			// the menu's thread and DevBench's may both save: one at a time, never on the main thread
 			static std::mutex saving;
@@ -191,14 +195,14 @@ namespace Crossfire
 				if (!told.exchange(true)) {
 					SKSE::log::warn("clash settings not saved: {} could not be read whole at the last load, so it is left as it is", kSettings);
 				}
-				return;
+				return false;
 			}
 			const std::filesystem::path path(kSettings);
 			// read again now: the player may have edited its rule sections since the load
 			const auto file = SettingsFile::Whole(path);
 			if (file.Unreadable()) {
 				SKSE::log::warn("clash settings not saved: {} is there but {}", kSettings, file.why);
-				return;
+				return false;
 			}
 			const std::string rules = RuleSections(file.text);
 			if (!Plugin::WriteWhole(path, Core::WriteSettings(a_config) + (rules.empty() ? std::string() : '\n' + rules), std::ios::binary)) {
@@ -208,7 +212,9 @@ namespace Crossfire
 				if (std::ranges::find(gNotes, kNote) == gNotes.end()) {
 					gNotes.emplace_back(kNote);
 				}
+				return false;
 			}
+			return true;
 		}
 
 		// what the files hold, read on the calling thread (no game call): the main thread takes it with Take
@@ -236,22 +242,26 @@ namespace Crossfire
 			return out;
 		}
 
-		// main thread: the exclusions resolved, the live copy and the menu's copy taken
-		void Take(Loaded a_loaded)
+		// main thread: the exclusions resolved, the menu's copy and the live copy taken. a_expect: the menu generation the files were
+		// read at - a menu change made since wins, and nothing is taken (false)
+		bool Take(Loaded a_loaded, std::optional<std::uint64_t> a_expect)
 		{
 			auto& config = a_loaded.config;
 			auto& notes = a_loaded.notes;
 			ResolveExclusions(config, notes);
-			gSettingsUnread.store(a_loaded.settingsUnread, std::memory_order_relaxed);
-			gLive = config;
-			Publish();
-			ClearInfo();
 			{
 				std::scoped_lock lock(gMenuLock);
+				if (a_expect && gMenuGen != *a_expect) {
+					return false;
+				}
 				gMenu = config;
 				gNotes = std::move(notes);
 				gLiveGen = ++gMenuGen;
 			}
+			gSettingsUnread.store(a_loaded.settingsUnread, std::memory_order_relaxed);
+			gLive = config;
+			Publish();
+			ClearInfo();
 			std::size_t keywords = 0;
 			for (const auto& list : config.keywords) {
 				keywords += list.size();
@@ -262,10 +272,11 @@ namespace Crossfire
 				config.enabled ? "on" : "off", config.who, config.overpowerRatio, config.radiusScale, config.radiusBonus,
 				config.explosions ? (config.safeExplosionsOnly ? "safe only" : "all") : "off", keywords, config.exclude.size(), gExcluded.size(),
 				config.struggle.enabled ? "on" : "off", config.struggle.skillWeight, config.struggle.pushTime);
+			return true;
 		}
 	}
 
-	void LoadSettings() { Take(ReadAll()); }
+	void LoadSettings() { (void)Take(ReadAll(), std::nullopt); }
 
 	const Core::Config& Live() { return gLive; }
 
@@ -288,6 +299,10 @@ namespace Crossfire
 
 	namespace
 	{
+		// a saving change is accepted and written under this, and a reload reads under it: a reload never pairs a new generation with
+		// a file that change has not reached yet
+		std::mutex gSaving;
+
 		// the menu's copy, as it stands after change a_gen, goes to the main thread. Two threads may hand over in either order, so
 		// both the file and the live copy take a change only when it is newer than the one they hold
 		void Hand(Core::Config a_config, bool a_save, std::uint64_t a_gen)
@@ -299,13 +314,12 @@ namespace Crossfire
 			// the file is written here, on the thread that changed it: the menu's copy holds every value the main thread takes
 			// (TakeSettings keeps only the rules, which the file's own rule sections carry over), so no disk work is done in the
 			// main thread's task
+			// the caller holds gSaving when a_save
 			if (a_save) {
-				static std::mutex    saving;
 				static std::uint64_t saved = 0;
-				std::scoped_lock     lock(saving);
-				if (a_gen > saved) {
+				// marked saved only once written: a save refused while the file was held is tried again by the next hand-over
+				if (a_gen > saved && Safe::Guarded("the clash settings saved", false, [&a_config] { return Save(a_config); })) {
 					saved = a_gen;
-					Safe::Guarded("the clash settings saved", [&a_config] { Save(a_config); });
 				}
 			}
 			tasks->AddTask([config = std::move(a_config), a_gen]() {
@@ -337,6 +351,10 @@ namespace Crossfire
 
 	void SetVisuals(const std::array<bool, 6>& a_on, bool a_save)
 	{
+		std::unique_lock save(gSaving, std::defer_lock);
+		if (a_save) {
+			save.lock();
+		}
 		std::uint64_t gen = 0;
 		auto          now = [&] {
 			std::scoped_lock lock(gMenuLock);
@@ -364,6 +382,10 @@ namespace Crossfire
 
 	void Submit(const Core::Config& a_config, bool a_save)
 	{
+		std::unique_lock save(gSaving, std::defer_lock);
+		if (a_save) {
+			save.lock();
+		}
 		std::uint64_t gen = 0;
 		auto          now = [&] {
 			std::scoped_lock lock(gMenuLock);
@@ -376,6 +398,10 @@ namespace Crossfire
 
 	bool SubmitIf(const Core::Config& a_config, bool a_save, std::uint64_t a_gen)
 	{
+		std::unique_lock save(gSaving, std::defer_lock);
+		if (a_save) {
+			save.lock();
+		}
 		bool          taken = false;
 		std::uint64_t gen = 0;
 		auto          now = [&] {
@@ -402,25 +428,25 @@ namespace Crossfire
 		}
 		// the disk work here, on the menu's or DevBench's thread; the main thread only takes what was read - unless a menu change was
 		// made after the read, which the reload would otherwise throw away
-		std::uint64_t at = 0;
+		std::uint64_t         at = 0;
+		std::optional<Loaded> loaded;
 		{
-			std::scoped_lock lock(gMenuLock);
-			at = gMenuGen;
+			std::scoped_lock save(gSaving);
+			{
+				std::scoped_lock lock(gMenuLock);
+				at = gMenuGen;
+			}
+			loaded = Safe::Guarded("the clash settings read again", std::optional<Loaded>{}, [] { return std::optional<Loaded>(ReadAll()); });
 		}
-		auto loaded = Safe::Guarded("the clash settings read again", std::optional<Loaded>{}, [] { return std::optional<Loaded>(ReadAll()); });
 		if (!loaded) {
 			return;
 		}
 		tasks->AddTask([loaded = std::move(*loaded), at]() mutable {
 			Safe::Guarded("the clash settings reloaded", [&] {
-				{
-					std::scoped_lock lock(gMenuLock);
-					if (gMenuGen != at) {
-						SKSE::log::info("settings reload skipped: a menu change came after it was read");
-						return;
-					}
+				if (!Take(std::move(loaded), at)) {
+					SKSE::log::info("settings reload skipped: a menu change came after it was read");
+					return;
 				}
-				Take(std::move(loaded));
 				Wake();
 				SKSE::log::info("settings reloaded from the menu");
 			});

@@ -1547,12 +1547,13 @@ namespace Crossfire::Core
 			}
 		}
 
-		// a Surge released during the lock pushes harder until its burst is over
-		a_s.overA = std::max(a_s.overA - dt, 0.0f);
-		a_s.overB = std::max(a_s.overB - dt, 0.0f);
+		// a Surge released during the lock pushes harder until its burst is over: a step it was alive at the start of pushes boosted,
+		// so its last fraction of a step is not lost
 		const bool over = a_config.breakpoint;
 		a_s.lead = step.lead = Advantage(a, b, a_config, a_config.rally && a_s.rallyA > 0.0f, a_config.rally && a_s.rallyB > 0.0f,
 			over && a_s.overA > 0.0f, over && a_s.overB > 0.0f);
+		a_s.overA = std::max(a_s.overA - dt, 0.0f);
+		a_s.overB = std::max(a_s.overB - dt, 0.0f);
 		// one side unseen for a moment (a gap in its spray): the lock holds where it is
 		if (both) {
 			// the lock holds where the streams met for kLockIn; only the part of this step after that pushes

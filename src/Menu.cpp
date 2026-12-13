@@ -148,6 +148,7 @@ namespace Plugin
 			Settings        s = before;
 			auto&           t = s.tuning;
 			bool            save = false;
+			bool            presetTaken = false;
 			const float     column = ImGuiMCP::GetContentRegionAvail().x * 0.5f;
 			ImGuiMCP::PushItemWidth(column * 0.9f);
 
@@ -155,14 +156,18 @@ namespace Plugin
 			ImGuiMCP::BeginDisabled(!s.enabled);
 
 			// the presets: picking one sets its switches and numbers and is kept in the menu's file; its numbers go under the player's
-			// own lines in the advanced files (PresetInto); any value changed after it reads Custom
+			// own lines in the advanced files (Plugin::ApplyPreset); any value changed after it reads Custom
 			Heading(Icon::kStar, "Difficulty");
 			{
 				const auto               now = SettingsText::PresetOf(s);
 				static const char* const kNames[] = { TR_MARK("Milk Drinker (easy)"), TR_MARK("Dragonborn (the default)"), TR_MARK("Aedra (hard)"), TR_MARK("Custom") };
 				int                      pick = now ? static_cast<int>(*now) : 3;
 				if (Pick("Preset", &pick, kNames, 4) && pick < 3) {
-					PresetInto(s, static_cast<std::size_t>(pick));
+					// committed on the live settings at once, over the advanced files as they stand now (a reload since this frame
+					// began included); the per-key write-back below then leaves it alone
+					ApplyPreset(static_cast<std::size_t>(pick));
+					s = Config();
+					presetTaken = true;
 					save = true;
 				}
 				Tip("From forgiving to punishing; a value changed by hand shows Custom.");
@@ -388,7 +393,7 @@ namespace Plugin
 
 			// only what changed on this page goes back, key by key: a change DevBench or the key capture made meanwhile is kept
 			for (const auto& k : SettingsText::kKeys) {
-				if (k.get(s) != k.get(before)) {
+				if (!presetTaken && k.get(s) != k.get(before)) {
 					ApplySetting(k.name, k.get(s));
 				}
 			}

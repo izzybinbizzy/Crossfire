@@ -35,6 +35,7 @@ namespace Plugin
 			RE::FormID    spell{ 0 };
 			std::uint64_t place{ 0 };
 			RE::FormID    cell{ 0 };
+			float         size{ 1.0f };  // as big as the player's impacts were when it landed (gMarkSize)
 		};
 		std::mutex                 gNotedLock;
 		std::vector<NotedImpact>   gNoted;                 // gNotedLock
@@ -42,7 +43,8 @@ namespace Plugin
 		std::atomic<bool>          gOpen{ false };         // Overheating or in Surge, marks on: the hook hears only then
 		std::atomic<std::uint32_t> gPlayerNative{ 0 };     // her handle, for the hook's thread
 		std::atomic<std::uint32_t> gMade{ 0 }, gHurt{ 0 }, gAlive{ 0 };
-		std::atomic<float>         gSize{ 1.0f };  // the largest alive mark's size, for DevBench
+		std::atomic<float>         gSize{ 1.0f };      // the largest alive mark's size, for DevBench
+		std::atomic<float>         gMarkSize{ 1.0f };  // the size a mark left now takes, published by the pass for the hook
 
 		// a shock mark's crackle: where it lies and when it crackles next (it has no hazard model to keep it alive)
 		struct MarkSparks
@@ -150,9 +152,11 @@ namespace Plugin
 				if (element < 1 || element > kShock || (n.cell && (!cell || !cell->IsAttached()))) {
 					continue;
 				}
-				const auto added = gPool.Add(PointOf(n.at), element, a_r, n.place, a_size);
+				// the size it landed at; a_size only for an impact noted before any size was published
+				const float size = std::isfinite(n.size) && n.size > 0.0f ? n.size : a_size;
+				const auto  added = gPool.Add(PointOf(n.at), element, a_r, n.place, size);
 				if (added.id) {
-					Show(added, n.at, element, a_r.life, cell ? cell : a_player->GetParentCell(), a_size);
+					Show(added, n.at, element, a_r.life, cell ? cell : a_player->GetParentCell(), size);
 				}
 			}
 		}
@@ -247,7 +251,8 @@ namespace Plugin
 			return;
 		}
 		const auto* cell = a_projectile->GetParentCell();
-		NotedImpact n{ a_impact->desiredTargetLoc, rd.spell->GetFormID(), PlaceOf(a_projectile), cell ? cell->GetFormID() : 0 };
+		NotedImpact n{ a_impact->desiredTargetLoc, rd.spell->GetFormID(), PlaceOf(a_projectile), cell ? cell->GetFormID() : 0,
+			gMarkSize.load(std::memory_order_relaxed) };
 		// a spell that struck someone hit them at chest height: the mark goes on the ground at their feet, where it burns and where
 		// its reach finds them
 		if (const auto hit = a_impact->collidee.get(); hit && hit->As<RE::Actor>()) {
@@ -303,9 +308,13 @@ namespace Plugin
 			// as big as the player's spells and their impacts are now (UpdateSurge ran earlier this frame: Meters.cpp's order)
 			const float size = a_s.spellGrowth && a_s.impactsGrow ? Surge::ImpactSize(SurgeNow().power, a_s.impactGrowth) : 1.0f;
 			Capture(player, r, size);
+			gMarkSize = size;  // the impacts landing before the next pass take this frame's size
 		} else {
-			// below Overheating nothing is captured, and the hook hears nothing
+			// below Overheating nothing new is captured, and the hook hears nothing - but what it accepted while open still leaves its mark
 			if (gOpen.load(std::memory_order_relaxed)) {
+				gOpen = false;
+				const float size = a_s.spellGrowth && a_s.impactsGrow ? Surge::ImpactSize(SurgeNow().power, a_s.impactGrowth) : 1.0f;
+				Capture(player, r, size);
 				ForgetImpacts();
 			}
 			if (gPool.All().empty()) {
@@ -376,6 +385,7 @@ namespace Plugin
 		ForgetImpacts();
 		gAlive = 0;
 		gSize = 1.0f;
+		gMarkSize = 1.0f;
 	}
 
 	MarksView MarksNow() { return { gAlive.load(), gMade.load(), gHurt.load(), gSize.load() }; }

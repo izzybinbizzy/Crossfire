@@ -376,8 +376,8 @@ namespace Crossfire::Core
 	[[nodiscard]] std::span<const PairDesign> PairDesigns() noexcept;
 	// true when a design for these two was made with a's caster behind it (or it has no direction to keep)
 	[[nodiscard]] bool PairFromFirst(Look a, Look b) noexcept;
-	// a special pair's own design when these two meet (Steam for fire with frost or water, Plasma, ShatterStorm, Eclipse;
-	// Resonance for the same spell), or empty
+	// the pair design these two looks meet in, from PairDesigns' table (Steam for fire with frost, Scald for fire with water, ...),
+	// in either order; the same spell meeting itself: Resonance. Empty when the table has none
 	[[nodiscard]] std::string_view PairOf(Look a, Look b, bool a_sameSpell) noexcept;
 
 	// How a block of a clash mesh (or a hand effect) takes the spell's light color - the contract with the mesh builder: a block

@@ -26,6 +26,7 @@
 #include "MenuStyle.h"
 #include "Translation.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 
@@ -314,7 +315,7 @@ namespace Crossfire
 			Check(e, "Struggle bar", s.bar, "During a lock, a bar shows who is pushing, with the Surge bar as a ring at the player's end.");
 			layout.Beside();
 			if (ImGuiMCP::Button(T("Preview the bar"))) {
-				RequestBarPreview();
+				(void)RequestBarPreview();  // the menu's own button: the menu draws, so the HUD element is there
 			}
 			ImGuiMCP::SetItemTooltip("%s", T("Plays a few seconds of the bar: a lock, the Surge filling, then released on the pulse."));
 			Check(e, "Names over the bar", s.barNames, "Both casters' names over the bar.");
@@ -526,13 +527,16 @@ namespace Crossfire
 				me.ready = t >= release - 0.4f && t < release;
 				me.stage = Heat::Stage::kHot;
 			}
-			// the last lock drawn is kept: the bar fades out with it, not with an empty view
+			// the last lock drawn is kept, with the Surge ring it was drawn with: the bar fades out as it was, not with an empty view
 			const bool          live = v.active;
 			static StruggleView held;
+			static decltype(me) heldMe;
 			if (live) {
 				held = v;
+				heldMe = me;
 			} else {
 				v = held;
+				me = heldMe;
 			}
 			auto* io = GetIO();
 			if (!io) {
@@ -650,7 +654,20 @@ namespace Crossfire
 		void __stdcall RenderBar() { Safe::Guarded("the struggle bar", DrawBar); }
 	}
 
-	void RequestBarPreview() { gPreviewAsked = true; }
+	namespace
+	{
+		// the bar is drawn only through SKSE Menu Framework's HUD element: without it no preview can show
+		std::atomic<bool> gBarDrawn{ false };
+	}
+
+	bool RequestBarPreview()
+	{
+		if (!gBarDrawn.load(std::memory_order_relaxed)) {
+			return false;
+		}
+		gPreviewAsked = true;
+		return true;
+	}
 
 	void NotePassRan() noexcept { gLastPass.store(NowMs(), std::memory_order_relaxed); }
 
@@ -662,5 +679,6 @@ namespace Crossfire
 		SKSEMenuFramework::AddSectionItem(Translation::MenuName("Clashes"), Render);
 		SKSEMenuFramework::AddSectionItem(Translation::MenuName("Spell struggles"), RenderStruggles);
 		SKSEMenuFramework::AddHudElement(RenderBar);
+		gBarDrawn = true;
 	}
 }

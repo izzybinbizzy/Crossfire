@@ -145,8 +145,9 @@ namespace Plugin
 				HoldSurgeKey(number != 0.0f);
 			} else if (set == "preset" && haveNumber && number >= 0.0f && number < static_cast<float>(std::size(SettingsText::kPresets))) {
 				ApplyPreset(static_cast<std::size_t>(number));
-			} else if (set == "visuals" && haveNumber && (number == 0.0f || number == 1.0f)) {
-				ApplyVisualPreset(number == 1.0f);
+			} else if (set == "visuals" && (text == "0" || text == "1")) {
+				// exactly 0 or 1: a float read would round 0.99999999 up to 1
+				ApplyVisualPreset(text == "1");
 			} else if (set == "reload") {
 				ok = ReloadAdvanced();
 			} else if (set == "setting") {

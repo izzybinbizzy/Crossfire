@@ -407,6 +407,10 @@ namespace Heat
 			}
 			const float k = Clamp(a_t.cool, 0.0f, 5.0f) * Clamp(a_t.heatDown, 0.1f, 5.0f);
 			if (_heat > 0.0f && k > 0.0f) {
+				// exactly on a whole point (a stage line among them): the next frame's cooling crosses it - no sleep past it
+				if (_heat == std::ceil(_heat)) {
+					return 0.01f;  // under the pass's 0.05 s sleep floor (Meters.cpp): it runs the next frame
+				}
 				const float next = std::max(std::ceil(_heat) - 1.0f, 0.01f);
 				if (_heat > next) {
 					wait = std::min(wait, std::log(_heat / next) / k);

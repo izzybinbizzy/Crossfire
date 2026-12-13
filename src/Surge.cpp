@@ -32,6 +32,7 @@
 #include "Surge.h"
 #include "Plugin.h"
 
+#include <chrono>
 #include <array>
 #include <iterator>
 #include <optional>
@@ -248,7 +249,7 @@ namespace Plugin
 		};
 		std::vector<Lingering>     gLingering;  // main thread
 		std::vector<RecentHit>     gRecentHits;
-		const RE::MagicItem*       gCasting[2]{ nullptr, nullptr };  // each hand's spell being cast last frame
+		RE::FormID                 gCasting[2]{ 0, 0 };  // each hand's spell being cast last frame, by form id (a spell made in play can go)
 		std::mutex                 gHitLock;
 		std::vector<NotedHit>      gNotedHits;  // from the hit event, any thread
 		std::atomic<std::uint32_t> gEmbers{ 0 }, gAfterglows{ 0 }, gHitGlows{ 0 }, gSmoulders{ 0 };
@@ -294,7 +295,10 @@ namespace Plugin
 				std::scoped_lock lock(gHitLock);
 				hits.swap(gNotedHits);
 			}
-			std::erase_if(gRecentHits, [](const RecentHit& r) { return gTime - r.at > kHitAgain; });
+			// on the real clock: gTime stands still while the pass sleeps between hits, so a hit after a sleep was held back as recent
+			static const auto start = std::chrono::steady_clock::now();
+			const float       now = std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count();
+			std::erase_if(gRecentHits, [now](const RecentHit& r) { return now - r.at > kHitAgain; });
 			const float k = HeatShare(a_heat, Heat::ThresholdsOf(a_s.tuning)[0]);  // from Warm
 			if (k <= 0.0f || !(a_s.hitAfterglow || a_s.smoulder)) {
 				return;
@@ -312,7 +316,7 @@ namespace Plugin
 				}
 				auto* at = root->GetObjectByName(chest);
 				at = at ? at : root;
-				gRecentHits.push_back({ h.target, gTime });
+				gRecentHits.push_back({ h.target, now });
 				const auto sl = Crossfire::LookOfSpell(spell);
 				if (auto* node = a_s.hitAfterglow ? at->AsNode() : nullptr) {
 					// it hangs at the chest, higher than a hand: brighter and wider than the hand's to reach the ground round them
@@ -1113,9 +1117,11 @@ namespace Plugin
 				}
 				const RE::MagicItem* casting = caster ? caster->currentSpell : nullptr;
 				if (gCasting[hand] && !casting) {
-					CastEnded(player, hand, gCasting[hand], a_v.heat, a_s);
+					if (const auto* ended = RE::TESForm::LookupByID<RE::MagicItem>(gCasting[hand])) {
+						CastEnded(player, hand, ended, a_v.heat, a_s);
+					}
 				}
-				gCasting[hand] = casting;
+				gCasting[hand] = casting ? casting->GetFormID() : 0;
 			}
 			TakeHits(a_v.heat, a_s);
 			Linger(player);
@@ -1149,7 +1155,7 @@ namespace Plugin
 			gLight[0] = 1.0f;
 			gLight[1] = 1.0f;
 			gLingering.clear();
-			gCasting[0] = gCasting[1] = nullptr;
+			gCasting[0] = gCasting[1] = 0;
 			DropCopies();
 			std::scoped_lock lock(gHitLock);
 			gNotedHits.clear();  // hits noted while off are not acted on when it comes back on
@@ -1209,7 +1215,7 @@ namespace Plugin
 		gRiding.clear();
 		gLingering.clear();
 		gRecentHits.clear();
-		gCasting[0] = gCasting[1] = nullptr;
+		gCasting[0] = gCasting[1] = 0;
 		gVentUntil = -1.0f;
 		gVentNext[0] = gVentNext[1] = 0.0f;
 		{

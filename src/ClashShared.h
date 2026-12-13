@@ -20,7 +20,7 @@ namespace Crossfire
 	// exclusions), every Crossfire Clash\*.ini (patches, alphabetical), Crossfire Clashes.ini (the menu's).
 	// Live() is the game's main thread's own copy; the menu works on a copy of its own (MenuCopy/Submit), handed over as a
 	// task on the main thread.
-	void                              LoadSettings();                                     // main thread: at data load, and "Reload" in the menu
+	void                              LoadSettings();                                     // main thread, at data load; the menu's "Reload" calls ReloadSoon
 	[[nodiscard]] const Core::Config& Live();                                             // main thread only
 	[[nodiscard]] Core::Config        MenuCopy();                                         // any thread
 	[[nodiscard]] Core::Config        MenuCopy(std::uint64_t& a_gen);                     // any thread; a_gen: which change it is
@@ -194,7 +194,8 @@ namespace Crossfire
 
 	// ------------------------------------------------------------------ ClashMenu.cpp: the two pages and the struggle bar
 	void RegisterMenu();
-	void RequestBarPreview();     // any thread: the struggle bar's sample shows for a few seconds (the menu's button, DevBench)
+	// any thread: the struggle bar's sample shows for a few seconds (the menu's button, DevBench); false when no HUD draws the bar
+	bool RequestBarPreview();
 	void NotePassRan() noexcept;  // main thread, each pass: the struggle bar hides when the pass stops (the game paused)
 
 	// ------------------------------------------------------------------ ClashDevBench.cpp
