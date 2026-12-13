@@ -40,6 +40,7 @@ namespace Plugin
 		struct KeyId
 		{
 			explicit KeyId(const char* a_key) { ImGuiMCP::PushID(a_key); }
+			explicit KeyId(int a_index) { ImGuiMCP::PushID(a_index); }
 			~KeyId() { ImGuiMCP::PopID(); }
 			KeyId(const KeyId&) = delete;
 			KeyId& operator=(const KeyId&) = delete;
@@ -494,7 +495,7 @@ namespace Plugin
 				if (st > 0) {
 					ImGuiMCP::SameLine();
 				}
-				if (ImGuiMCP::Button(TS(Heat::StageName(static_cast<Heat::Stage>(st))))) {
+				if (const KeyId id(st); ImGuiMCP::Button(TS(Heat::StageName(static_cast<Heat::Stage>(st))))) {
 					BenchForceStage(static_cast<Heat::Stage>(st));
 				}
 			}

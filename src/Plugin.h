@@ -25,7 +25,7 @@ namespace Plugin
 	void                          SetConfig(const Settings& a_settings);
 	bool                          ApplySetting(std::string_view a_key, int a_value);
 	void                          ApplyPreset(std::size_t a_preset);      // SettingsText::kPresets
-	void                          ApplyVisualPreset(bool a_performance);  // Full or Performance (kVisuals), the clashes' three too; not saved
+	void                          ApplyVisualPreset(bool a_performance);  // Full or Performance (kVisuals), the clashes' six too; not saved
 	void                          LoadSettings();
 	bool                          ReloadAdvanced();  // the Advanced Settings file and the Custom file read again (a hand edit while the game runs)
 	void                          SaveSettings();
@@ -94,7 +94,7 @@ namespace Plugin
 	void                    NoteFrameCost(float a_us);  // main thread: the meters' and the clashes' time this frame
 	[[nodiscard]] FrameCost FrameCostNow();
 	[[nodiscard]] float     Multiplier(RE::Actor* a_caster, const RE::MagicItem* a_item, const RE::EffectSetting* a_effect);  // any thread
-	// a_text written to a_path.tmp, then swapped in whole (a crash mid-write cannot leave half a file); false and logged on failure
+	// a_text staged in a file of its own, then moved in whole (a crash mid-write cannot leave half a file); false and logged on failure
 	bool WriteWhole(const std::filesystem::path& a_path, std::string_view a_text, std::ios::openmode a_mode);
 	void ReleaseAll();               // the meters reset and every light, art and mark of ours let go
 	void ResetAll();                 // a game is loading

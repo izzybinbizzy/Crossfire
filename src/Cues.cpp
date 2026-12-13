@@ -4,8 +4,9 @@
 //
 // The Surge cycle's sounds: five of the game's own sound records (Skyrim.esm), played once at each beat of the cycle -
 // the bar full and ready, Surge firing, a misfire, the burnout starting, a Breakpoint shove in a spell struggle. No file
-// of ours: the records follow any sound mod that replaces them. Each has its own menu switch, all on by default. Called from the meters' pass and the struggle pass on the main thread, only on a change of
-// state - nothing here runs on a frame where nothing happened.
+// of ours: the records follow any sound mod that replaces them. Each has its own menu switch, all on by default. Called from
+// the meters' pass and the struggle pass on the main thread, only on a change of state - nothing here runs on a frame where
+// nothing happened.
 
 #include "Guarded.h"
 #include "Plugin.h"

@@ -54,19 +54,24 @@ namespace Crossfire
 			gBoltsLock.store(gLive.enabled && (gLive.lockYours || gLive.lockOthers), std::memory_order_relaxed);
 		}
 
-		// false: the file is there and could not be read whole (a lock, a cut-short file) - said in the log and the notes, never
-		// taken for no file (the plugin framework, section 3)
+		// false: the file is there and could not be read whole (a lock, a cut-short file), or only with a few letters lost - said
+		// in the log and the notes, never taken for no file and never written over (the plugin framework, section 3)
 		[[nodiscard]] bool ParseFile(const std::filesystem::path& a_path, Core::Config& a_config, std::vector<std::string>& a_notes)
 		{
 			const auto file = SettingsFile::Whole(a_path);
 			const auto name = Core::PathText(a_path.filename());
-			if (file.Unreadable()) {
+			if (file.state == SettingsFile::State::kUnreadable) {
 				SKSE::log::warn("{} is there but {}: it is not read this session", name, file.why);
 				a_notes.push_back(std::format("{} is there but {}: not read - fix or delete it, then Reload the files", name, file.why));
 				return false;
 			}
-			if (file.state != SettingsFile::State::kRead) {
+			if (file.state == SettingsFile::State::kAbsent) {
 				return true;
+			}
+			// a damaged file's values are still the player's: read them, as Crossfire.ini's are
+			if (file.Damaged()) {
+				SKSE::log::warn("{} is there but {}: its values are read, and it is not written over this session", name, file.why);
+				a_notes.push_back(std::format("{} is there but {}: read, not written over - fix it, then Reload the files", name, file.why));
 			}
 			std::vector<std::string> warnings;
 			Core::ParseIni(file.text, a_config, warnings);
@@ -79,7 +84,7 @@ namespace Crossfire
 				SKSE::log::warn("{}: {}", name, w);
 				a_notes.push_back(std::format("  {}, {}", name, w));
 			}
-			return true;
+			return !file.Damaged();
 		}
 
 		// the patches folder, in a stable, case-blind order. Each entry is looked at with an error code of its own: one the walk

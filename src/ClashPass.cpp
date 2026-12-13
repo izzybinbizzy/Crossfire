@@ -487,8 +487,6 @@ namespace Crossfire
 			return a_cfg.pairsLead && PairArtOf(a, b, a_cfg) ? kStepBack : 1.0f;
 		}
 
-		// a special pair's own design on top of both bursts (fire and frost: steam; the same spell: resonance) - only where
-		// a burst was allowed, so it obeys the same limits
 		// each noted hit plays the spell's own design small (any Heat), bigger in Surge, and the surface's answer beside it
 		void PlayGround(const Core::Config& a_cfg)
 		{
@@ -539,6 +537,8 @@ namespace Crossfire
 			gGroundNow.clear();
 		}
 
+		// the pair's own design on top of both bursts (fire and frost: steam; the same spell: resonance) - only where a burst
+		// was allowed, so it obeys the same limits
 		// a_pFromA: a_p is a's projectile. A design is made with its first look's caster behind it, so it turns half round
 		// when the projectile it rides is the second look's (a pull reaches the absorbing caster, a push leaves the pusher)
 		// a_dirA: a's flight direction this frame - the heading when no projectile is left (two kept lines meeting)
