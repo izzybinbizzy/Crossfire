@@ -469,11 +469,13 @@ namespace Plugin
 			const float heat = on ? gBenchHeat.load() : -1.0f;
 			const float charge = on ? gBenchCharge.load() : -1.0f;
 			const int   stage = on ? gBenchStage.load() : -1;
+			const bool  hold = on && gBenchHold.load();
 			ReleaseAll();
 			if (on) {
 				gBenchHeat = heat;
 				gBenchCharge = charge;
 				gBenchStage = stage;
+				gBenchHold = hold;
 			}
 		}
 		if (!on) {

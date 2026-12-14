@@ -111,7 +111,8 @@ namespace Plugin
 				// a light with no cutoff of its own gets exactly 1 back, while the word is still ours; any other base as it was
 				if (a_seen.noCutoff && now == a_seen.cutoff.written) {
 					LightWords::ClearCutoff(a_seen.light.get());
-				} else {
+				} else if (now == a_seen.cutoff.written) {
+					// another writer's cutoff since ours is theirs: left exactly as they wrote it (SetCutoff would clamp a 1 to 0.99)
 					LightWords::SetCutoff(a_seen.light.get(), a_seen.cutoff.Restore(now));
 				}
 			}
@@ -408,17 +409,23 @@ namespace Plugin
 
 	void FindHandLightOwners()
 	{
-		static constexpr std::pair<const wchar_t*, const char*> kMods[]{ { L"Illuminated.dll", "Illuminated" },
-			{ L"RELightSpellLightingNG.dll", "RELight" } };
+		struct HandLightMod
+		{
+			const wchar_t* dll;
+			const char*    file;
+			const char*    name;
+		};
+		static constexpr HandLightMod kMods[]{ { L"Illuminated.dll", "Illuminated.dll", "Illuminated" },
+			{ L"RELightSpellLightingNG.dll", "RELightSpellLightingNG.dll", "RELight" } };
 		gOwnerCount = 0;
-		for (const auto& [dll, name] : kMods) {
+		for (const auto& [dll, file, name] : kMods) {
 			const auto module = ::GetModuleHandleW(dll);
 			if (!module) {
 				continue;
 			}
 			// the Illuminated Core Framework keeps the file name Illuminated.dll: a module with the Core's export is the Core, never the mod
 			if (::GetProcAddress(module, "IlluminatedCore_RequestPluginAPI")) {
-				SKSE::log::info("{} is the Illuminated Core Framework, not the {} mod: its hand lights are none of the mod's", "Illuminated.dll", name);
+				SKSE::log::info("{} is the Illuminated Core Framework, not the {} mod: its hand lights are none of the mod's", file, name);
 				continue;
 			}
 			const auto setFactor = reinterpret_cast<SetFactorFn>(::GetProcAddress(module, "SetHandLightFactor"));

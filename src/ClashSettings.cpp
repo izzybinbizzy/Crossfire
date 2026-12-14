@@ -44,6 +44,8 @@ namespace Crossfire
 		std::vector<std::string> gNotes;
 		std::uint64_t            gMenuGen{ 0 };    // counts the changes to gMenu, so a copy can tell it went stale
 		std::uint64_t            gMenuEdits{ 0 };  // counts only the menu's own edits (gMenuLock): a reload is dropped for these alone
+		std::uint64_t            gReadSeq{ 0 };    // numbers each read of the files (gMenuLock), so an older read never replaces a newer one
+		std::uint64_t            gTakenSeq{ 0 };   // the newest read taken (gMenuLock)
 		// main thread: the menu change gLive last took - a change handed over later but made earlier never goes over a newer one
 		std::uint64_t gLiveGen{ 0 };
 
@@ -213,6 +215,8 @@ namespace Crossfire
 			static std::mutex saving;
 			std::scoped_lock  lock(saving);
 			if (gSettingsUnread.load(std::memory_order_relaxed)) {
+				// a refused save is a failed one for the menus' warning too
+				gSaveFailed.store(true, std::memory_order_relaxed);
 				static std::atomic<bool> told{ false };
 				if (!told.exchange(true)) {
 					SKSE::log::warn("clash settings not saved: {} could not be read whole at the last load, so it is left as it is", kSettings);
@@ -273,7 +277,7 @@ namespace Crossfire
 
 		// main thread: the exclusions resolved, the menu's copy and the live copy taken. a_expect: the menu edits counted when the files
 		// were read - a menu edit made since wins, and nothing is taken (false); an earlier reload's take does not count
-		bool Take(Loaded a_loaded, std::optional<std::uint64_t> a_expect)
+		bool Take(Loaded a_loaded, std::optional<std::uint64_t> a_expect, std::uint64_t a_seq)
 		{
 			auto& config = a_loaded.config;
 			auto& notes = a_loaded.notes;
@@ -283,6 +287,11 @@ namespace Crossfire
 				if (a_expect && gMenuEdits != *a_expect) {
 					return false;
 				}
+				// two reloads' tasks may run out of the order their files were read in: the older read is dropped
+				if (a_seq < gTakenSeq) {
+					return false;
+				}
+				gTakenSeq = a_seq;
 				gMenu = config;
 				gNotes = std::move(notes);
 				gLiveGen = ++gMenuGen;
@@ -306,7 +315,15 @@ namespace Crossfire
 		}
 	}
 
-	void LoadSettings() { (void)Take(ReadAll(), std::nullopt); }
+	void LoadSettings()
+	{
+		std::uint64_t seq = 0;
+		{
+			std::scoped_lock lock(gMenuLock);
+			seq = ++gReadSeq;
+		}
+		(void)Take(ReadAll(), std::nullopt, seq);
+	}
 
 	const Core::Config& Live() { return gLive; }
 
@@ -464,22 +481,24 @@ namespace Crossfire
 		// the disk work here, on the menu's or DevBench's thread; the main thread only takes what was read - unless a menu change was
 		// made after the read, which the reload would otherwise throw away
 		std::uint64_t         at = 0;
+		std::uint64_t         seq = 0;
 		std::optional<Loaded> loaded;
 		{
 			std::scoped_lock save(gSaving);
 			{
 				std::scoped_lock lock(gMenuLock);
 				at = gMenuEdits;
+				seq = ++gReadSeq;
 			}
 			loaded = Safe::Guarded("the clash settings read again", std::optional<Loaded>{}, [] { return std::optional<Loaded>(ReadAll()); });
 		}
 		if (!loaded) {
 			return;
 		}
-		tasks->AddTask([loaded = std::move(*loaded), at]() mutable {
+		tasks->AddTask([loaded = std::move(*loaded), at, seq]() mutable {
 			Safe::Guarded("the clash settings reloaded", [&] {
-				if (!Take(std::move(loaded), at)) {
-					SKSE::log::info("settings reload skipped: a menu change came after it was read");
+				if (!Take(std::move(loaded), at, seq)) {
+					SKSE::log::info("settings reload skipped: a menu change or a newer read came after it was read");
 					return;
 				}
 				Wake();

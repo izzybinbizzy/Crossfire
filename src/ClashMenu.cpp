@@ -269,8 +269,23 @@ namespace Crossfire
 			ImGuiMCP::EndDisabled();
 			// the light and the particle lights serve the ground bursts too: usable while any burst that wears them is on
 			ImGuiMCP::BeginDisabled(!(c.explosions || c.groundBursts || c.groundSurfaces || c.groundSurge));
-			Percent(e, "Clash light", c.clashLight,
-				"The light a clash casts in the spell's color; 0% turns it off.");
+			{
+				// the percent the light had when the slider was taken: dragged to 0, that is the one the Visual preset gives back
+				static float grabbed = 0.0f;
+				const float  before = c.clashLight;
+				Percent(e, "Clash light", c.clashLight,
+					"The light a clash casts in the spell's color; 0% turns it off.");
+				if (ImGuiMCP::IsItemActivated()) {
+					grabbed = before;
+				}
+				if (ImGuiMCP::IsItemDeactivatedAfterEdit()) {
+					if (c.clashLight > 0.0f) {
+						c.clashLightPreferred = c.clashLight;
+					} else if (grabbed > 0.0f) {
+						c.clashLightPreferred = grabbed;
+					}
+				}
+			}
 			Check(e, "Particle lights", c.particleLights,
 				"The burst's scattering pieces light the ground (ENB or Community Shaders particle lights).");
 			ImGuiMCP::EndDisabled();

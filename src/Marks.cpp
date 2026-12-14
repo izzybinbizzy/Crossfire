@@ -381,7 +381,10 @@ namespace Plugin
 				ForgetImpacts();
 			}
 			if (gPool.All().empty() && ended.empty()) {
-				return;  // nothing to place, age, end or hurt
+				// nothing to place, age, end or hurt; a mark dropped elsewhere since still leaves the count at none
+				gAlive = 0;
+				gSize = 1.0f;
+				return;
 			}
 		}
 		for (const auto id : ended) {
