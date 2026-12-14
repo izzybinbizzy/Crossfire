@@ -127,8 +127,11 @@ namespace Translation
 			// the whole file in one read: the log's scan and the import walk the same units, so the log describes what is imported
 			std::u16string all(static_cast<std::size_t>(found.bytes / sizeof(char16_t)), u'\0');
 			std::uint64_t  got = 0;
-			if (!all.empty()) {
-				file.stream->DoRead(all.data(), all.size() * sizeof(char16_t), got);
+			// read until whole or a read gives nothing: an archive's stream may hand the file over in parts
+			for (std::uint64_t step = 1; got < all.size() * sizeof(char16_t) && step > 0;) {
+				step = 0;
+				file.stream->DoRead(reinterpret_cast<std::byte*>(all.data()) + got, all.size() * sizeof(char16_t) - got, step);
+				got += step;
 			}
 			if (got != all.size() * sizeof(char16_t)) {
 				found.shortRead = true;

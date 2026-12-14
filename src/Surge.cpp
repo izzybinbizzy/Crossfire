@@ -488,6 +488,14 @@ namespace Plugin
 				a_node->local.scale != g.written) {
 				return false;
 			}
+			// sped: a controller under it another writer changed since (its frequency no longer ours) takes that as its new base -
+			// the model is walked again (Speed reads it), as its size is when its scale moved
+			if (a_speed != 1.0f && std::ranges::any_of(gControllers, [a_node](const auto& a_kv) {
+					const auto& s = a_kv.second;
+					return s.root == a_node && s.ctrl && s.ctrl->frequency != s.written;
+				})) {
+				return false;
+			}
 			g.frame = gFrame;
 			return true;
 		}
@@ -642,15 +650,12 @@ namespace Plugin
 		};
 		constexpr std::size_t kMostCopies = 8;
 		// a copy is attached to a hand within a frame or two of being made; one never attached is put back after this many pass frames
-		constexpr std::uint32_t kCopyWait = 30;
-		std::atomic<bool>       gSizeArt{ false };
-		std::atomic<float>      gCopySize{ 1.0f };
-		// each hand's casting art still awaiting its copy, as the pass last read it (null: none) - the art copy hook compares
-		// against these and reads nothing of the player's on its own thread
-		std::array<std::atomic<const RE::BGSArtObject*>, 2> gAwaitingArt{};
-		std::atomic<bool>                                   gCopiesWaiting{ false };
-		std::atomic<std::uint32_t>                          gCopiesSized{ 0 };
-		std::mutex                                          gCopyLock;
+		constexpr std::uint32_t    kCopyWait = 30;
+		std::atomic<bool>          gSizeArt{ false };
+		std::atomic<float>         gCopySize{ 1.0f };
+		std::atomic<bool>          gCopiesWaiting{ false };
+		std::atomic<std::uint32_t> gCopiesSized{ 0 };
+		std::mutex                 gCopyLock;
 		// under gCopyLock
 		std::vector<Copied> gCopies;
 		// main thread: taken from gCopies, not yet seen in a hand
@@ -716,9 +721,6 @@ namespace Plugin
 		{
 			gSizeArt = false;
 			gCopySize = 1.0f;
-			for (auto& art : gAwaitingArt) {
-				art.store(nullptr, std::memory_order_relaxed);
-			}
 			{
 				std::scoped_lock lock(gCopyLock);
 				std::ranges::move(gCopies, std::back_inserter(gUnattached));
@@ -925,10 +927,9 @@ namespace Plugin
 			return;
 		}
 		// the game passes NO reference with a hand's casting art (A6 2026-12-01, read in game): a copy is hers when its art is the
-		// one a hand of hers holds now AND that hand still awaits its copy. On the main thread (the caster's own update) her casters
-		// are read as they are - the copy can come in the same frame the art is set; on any other thread only what the pass
-		// published is compared. Another caster's copy of the same art at that moment is put back by the pass (TakeCopies: never
-		// seen in her hand within 30 pass frames)
+		// one a hand of hers holds now AND that hand still awaits its copy, read off her casters on the main thread (the caster's own
+		// update) - the copy can come in the same frame the art is set. Another caster's copy of the same art at that moment is put back
+		// by the pass (TakeCopies: never seen in her hand within 30 pass frames)
 		bool hers = false;
 		if (Crossfire::OnMainThread()) {
 			auto* player = RE::PlayerCharacter::GetSingleton();
@@ -937,7 +938,9 @@ namespace Plugin
 				hers = caster && caster->castingArt == a_art && !caster->castingArtData.attachedArt;
 			}
 		} else {
-			hers = std::ranges::any_of(gAwaitingArt, [a_art](const auto& a_hand) { return a_hand.load(std::memory_order_relaxed) == a_art; });
+			// off the main thread only the art is known, and an NPC casting the same art makes a copy that matches it too: it is left as
+			// the game made it, and the pass grows it once it is seen in her hand (GrowModel), a frame later at most
+			return;
 		}
 		if (!hers) {
 			return;
@@ -1190,12 +1193,7 @@ namespace Plugin
 		// while spell growth is on: her spells in flight are known when the bar starts growing them (a projectile launched just
 		// before would keep its size otherwise); a switched-off mod or growth notes nothing
 		gNoteSpells = player && growing;
-		// a new copy of a hand's art is made at the size the art has now (the red zone's beat is the pass's own, frame by frame);
-		// the hands whose art awaits its copy, for the copy hook's thread
-		for (std::size_t hand = 0; hand < 2; ++hand) {
-			const auto* caster = player && a_s.enabled && growing ? player->GetActorRuntimeData().magicCasters[hand] : nullptr;
-			gAwaitingArt[hand].store(caster && !caster->castingArtData.attachedArt ? caster->castingArt : nullptr, std::memory_order_relaxed);
-		}
+		// a new copy of a hand's art is made at the size the art has now (the red zone's beat is the pass's own, frame by frame)
 		gCopySize.store(player && a_s.enabled && growing ? Surge::HandSize(gPower * pull, firstPerson, a_s.firstPersonGrowth) : 1.0f, std::memory_order_relaxed);
 		gSizeArt.store(player && a_s.enabled && growing && gPower * pull != 1.0f, std::memory_order_relaxed);
 		if (!impactsOn) {

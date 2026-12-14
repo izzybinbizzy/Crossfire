@@ -24,6 +24,8 @@
 
 #include <Psapi.h>
 
+#include <nlohmann/json.hpp>
+
 #include <cstddef>
 #include <cctype>
 #include <cstdint>
@@ -82,6 +84,26 @@ namespace GameLighting
 
 	namespace Detail
 	{
+		// Community Shaders' own switch: a feature named true under "Disable at Boot" in its SettingsUser.json is never loaded, and its
+		// shader file then draws nothing. A file that is not there, or cannot be read or parsed, switches nothing off
+		[[nodiscard]] inline bool DisabledAtBoot(const std::filesystem::path& a_root, std::string_view a_feature)
+		{
+			std::ifstream in(a_root / "Data/SKSE/Plugins/CommunityShaders/SettingsUser.json", std::ios::binary);
+			if (!in) {
+				return false;
+			}
+			const auto settings = nlohmann::json::parse(in, nullptr, false);
+			if (settings.is_discarded() || !settings.is_object()) {
+				return false;
+			}
+			const auto boot = settings.find("Disable at Boot");
+			if (boot == settings.end() || !boot->is_object()) {
+				return false;
+			}
+			const auto feature = boot->find(std::string(a_feature));
+			return feature != boot->end() && feature->is_boolean() && feature->get<bool>();
+		}
+
 		// whether a shader's CODE names a_word: text in // and /* */ comments is left out, so a note such as "InverseSquare is not
 		// supported" in a linear shader never turns inverse square on. Game-free
 		[[nodiscard]] inline bool CodeHolds(std::string_view a_text, std::string_view a_word)
@@ -204,7 +226,8 @@ namespace GameLighting
 				const auto  read = Detail::ReadWhole(addOn, text);
 				// a file with no code draws nothing: no add-on (empty, a UTF-8 mark alone, only comments, include guards or a branch the
 				// compiler leaves out); one that only includes its implementation has code
-				out.shaderAddOn = read == Detail::Read::kWhole && ShaderText::HasCode(text);
+				// ... and switched on in Community Shaders' own settings: one it skips at boot leaves Light Limit Fix on its linear path
+				out.shaderAddOn = read == Detail::Read::kWhole && ShaderText::HasCode(text) && !Detail::DisabledAtBoot(root, "InverseSquareLighting");
 				shaderUnread = shaderUnread || read == Detail::Read::kUnread;
 			}
 			const auto inLlf = Detail::FileNames(root / "Data/Shaders/LightLimitFix/Attenuation.hlsli", "InverseSquare");

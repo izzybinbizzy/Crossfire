@@ -75,13 +75,18 @@ namespace Crossfire
 			void Play(RE::NiInterpController* a_dimmer, const LightCurve::Keys& a_keys)
 			{
 				auto* interpolator = a_dimmer ? netimmerse_cast<RE::NiFloatInterpolator*>(a_dimmer->GetInterpolator(0)) : nullptr;
-				auto* keys = interpolator && interpolator->floatData ? interpolator->floatData->keys : nullptr;
-				if (!keys) {
+				auto* data = interpolator ? interpolator->floatData.get() : nullptr;
+				auto* keys = data ? data->keys : nullptr;
+				if (!keys || data->numKeys < LightCurve::kKeys) {
 					return;
 				}
+				// each key by the engine's own stride (the data's key size): its linear keys are walked as the game walks them
+				// a key size the data does not name (0) is a plain key's (time and value), the size of the linear keys ReplaceAnim was given
+				const auto stride = data->keySize ? data->keySize : static_cast<std::uint8_t>(sizeof(RE::NiFloatKey));
 				for (std::uint32_t i = 0; i < LightCurve::kKeys; ++i) {
-					keys[i].SetTime(a_keys[i].time);
-					keys[i].SetValue(a_keys[i].value);
+					auto* key = keys->GetKeyAt(i, stride);
+					key->SetTime(a_keys[i].time);
+					key->SetValue(a_keys[i].value);
 				}
 				a_dimmer->hiKeyTime = a_keys.back().time;
 				a_dimmer->Start(0.0f);
@@ -155,7 +160,8 @@ namespace Crossfire
 				const auto* tree = TopOf(a_root);
 				const auto  same = std::ranges::find_if(gLit, [a_root, tree](const Lit& a_lit) { return a_lit.glow && a_lit.root.get() == a_root && a_lit.top == tree; });
 				if (same != gLit.end() && same->light) {
-					same->peak = std::max(a_peak, same->light->GetLightRuntimeData().fade);
+					// a renewal not shown yet (age still 0: no fade update since) keeps its peak, so two in one frame keep the brighter
+					same->peak = std::max({ a_peak, same->light->GetLightRuntimeData().fade, same->age == 0.0f ? same->peak : 0.0f });
 					same->age = 0.0f;
 					same->life = a_life;
 					auto&       was = same->light->GetLightRuntimeData();

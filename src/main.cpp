@@ -580,7 +580,8 @@ namespace
 		Po3Tweaks::Judge(Plugin::SettingsText::kAdvancedTitle);
 		Plugin::ReadLighting();
 		Plugin::FindHandLightOwners();
-		Plugin::FindEffectModels();
+		// optional models: a scan that fails leaves them missing (asked for again later) and never stops the rest of data load
+		Guarded("the effect models looked for", [] { Plugin::FindEffectModels(); });
 		Plugin::LoadSettings();
 		PlayerUpdate::Install();
 		// the value modifiers, then the rest of "All harmful spell effects": fear, frenzy, calm, paralysis, stagger, disarm, turn

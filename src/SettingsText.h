@@ -132,7 +132,8 @@ namespace Plugin
 			"A difficulty preset picked in the menu (Milk Drinker, Dragonborn, Aedra)\n"
 			"sets some of these values: deleting such a line gives back that preset's\n"
 			"value, not the default shown here. To keep the default, put its line in\n"
-			"the Custom file.";
+			"the Custom file. The menu's Read the advanced files again button takes\n"
+			"an edit while the game runs, with no restart.";
 		inline constexpr int kPresetCount = 3;
 
 		// the menu's own file: what is switched on, and the choices
@@ -141,7 +142,9 @@ namespace Plugin
 			{ "Preset", [](const Settings& s) { return s.preset; }, [](Settings& s, int v) { s.preset = std::clamp(v, 0, kPresetCount - 1); } },
 			{ "Surge", [](const Settings& s) { return static_cast<int>(s.tuning.mode); },
 				[](Settings& s, int v) { s.tuning.mode = static_cast<Heat::SurgeMode>(std::clamp(v, 0, 2)); } },
-			{ "SurgeKey", [](const Settings& s) { return s.surgeKey; }, [](Settings& s, int v) { s.surgeKey = std::clamp(v, kNoKey, kLastKey); } },
+			// the mouse wheel (256 + 8 up, 256 + 9 down) turns in steps and is never a key (main.cpp CodeOf): a file naming it holds no key
+			{ "SurgeKey", [](const Settings& s) { return s.surgeKey; },
+				[](Settings& s, int v) { s.surgeKey = v == 264 || v == 265 ? kNoKey : std::clamp(v, kNoKey, kLastKey); } },
 			{ "HeatGate", [](const Settings& s) { return On(s.tuning.heatGate); }, [](Settings& s, int v) { s.tuning.heatGate = v != 0; } },
 			{ "Misfire", [](const Settings& s) { return On(s.tuning.misfire); }, [](Settings& s, int v) { s.tuning.misfire = v != 0; } },
 			{ "Backlash", [](const Settings& s) { return On(s.tuning.backlash); }, [](Settings& s, int v) { s.tuning.backlash = v != 0; } },

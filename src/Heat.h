@@ -445,7 +445,8 @@ namespace Heat
 				wait = std::min(wait, red);
 			}
 			// the red-zone mark the meter shows (redZone) ends when the cooling crosses the red line, whether or not Surge waits on it
-			if (const float red = BandOf(a_t).red; red > 0.0f && _heat > red && k > 0.0f) {
+			// exactly on the line the mark is shown (RedZone is >=): the next frame's cooling ends it, so the wait is that short
+			if (const float red = BandOf(a_t).red; red > 0.0f && _heat >= red && k > 0.0f) {
 				wait = std::min(wait, std::log(_heat / red) / k + 1e-4f);
 			}
 			return std::max(wait, 0.0f);

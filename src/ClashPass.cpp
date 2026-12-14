@@ -240,7 +240,9 @@ namespace Crossfire
 			if (own && (!a_cfg.safeExplosionsOnly || SafeExplosion(own))) {
 				return own;
 			}
-			return a_cfg.standInBursts ? StandInBurst(a_element) : nullptr;
+			// a stand-in is judged as the projectile's own is: a mod's override that makes it harmful leaves only the stand-in model
+			auto* standIn = a_cfg.standInBursts ? StandInBurst(a_element) : nullptr;
+			return standIn && (!a_cfg.safeExplosionsOnly || SafeExplosion(standIn)) ? standIn : nullptr;
 		}
 
 		// the burst, placed where the two met - before the projectile is killed, while its cell is sure - at BurstScale.
@@ -509,8 +511,13 @@ namespace Crossfire
 				return;
 			}
 			std::erase_if(gGroundSeen, [](const auto& a_kv) { return gClock - a_kv.second > 2.0; });
-			const bool  surge = Plugin::PlayerView().state == Heat::Meter::State::kSurge;
-			const bool  spellBurst = surge ? (a_cfg.groundSurge || a_cfg.groundBursts) : a_cfg.groundBursts;
+			const bool surge = Plugin::PlayerView().state == Heat::Meter::State::kSurge;
+			const bool spellBurst = surge ? (a_cfg.groundSurge || a_cfg.groundBursts) : a_cfg.groundBursts;
+			// nothing of the ground can play now (only the Surge burst switched on, outside Surge): the drained hits are let go unread
+			if (!spellBurst && !a_cfg.groundSurfaces) {
+				gGroundNow.clear();
+				return;
+			}
 			const float scale = a_cfg.burstScale * Core::GroundSize(surge && a_cfg.groundSurge);
 			// the frame's burst budget holds for ground art too (MaxExplosionsPerFrame)
 			int left = a_cfg.maxExplosionsPerFrame;
@@ -848,9 +855,12 @@ namespace Crossfire
 			const Vec3 now = V(p->GetPosition());
 			const Vec3 off = now - me;
 			if (!Core::Finite(now) || Core::Dot(off, off) > maxDistance2) {
-				// only one still flying: an arrow lodged in a wall far off must never keep the pass running
+				// only one still flying, or a held stream or beam its caster can carry into reach without a new projectile: an arrow
+				// lodged in a wall far off must never keep the pass running
 				const auto& v = rd.linearVelocity;
-				farAway = farAway || (Core::Finite(now) && v.x * v.x + v.y * v.y + v.z * v.z > 1.0f);
+				const auto  type = p->GetFormType();
+				const bool  held = type == RE::FormType::ProjectileFlame || type == RE::FormType::ProjectileBeam;
+				farAway = farAway || (Core::Finite(now) && (held || v.x * v.x + v.y * v.y + v.z * v.z > 1.0f));
 				continue;
 			}
 			const auto* base = p->GetProjectileBase();

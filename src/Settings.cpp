@@ -57,6 +57,8 @@ namespace Plugin
 		std::atomic<bool> gMenuUnread{ false };
 		// the last save of the menu's file failed (the log says why): the menu says so until one succeeds
 		std::atomic<bool> gSaveFailed{ false };
+		// under gLock: the preset picks made, so a reload tells a pick made while it read (the same preset again included) from none
+		std::uint64_t gPicks{ 0 };
 
 		// written beside the file, then moved over it: a crash or a full disk mid-write leaves the old settings, never half a file
 		bool WriteFile(const char* a_path, const std::string& a_text) { return WriteWhole(a_path, a_text, std::ios::out); }
@@ -155,6 +157,7 @@ namespace Plugin
 		if (IniText::SameText(a_key, "Preset")) {
 			if (a_value >= 0 && a_value < SettingsText::kPresetCount) {
 				SettingsText::ApplyPreset(gSettings, static_cast<std::size_t>(a_value), gFiles.values, gFiles.custom);
+				++gPicks;
 				taken = true;
 			}
 		} else {
@@ -170,6 +173,7 @@ namespace Plugin
 	{
 		std::lock_guard lock(gLock);
 		SettingsText::ApplyPreset(gSettings, a_preset, gFiles.values, gFiles.custom);
+		++gPicks;
 		gGen.fetch_add(1, std::memory_order_release);
 		WakeMeters();
 	}
@@ -224,10 +228,10 @@ namespace Plugin
 		static std::mutex reloading;
 		std::scoped_lock  one(reloading);
 		// the numbers as the read begins: one changed meanwhile (DevBench, a menu edit) is kept over the file's
-		std::size_t beforePreset = 0;
-		const auto  before = [&] {
+		std::uint64_t beforePicks = 0;
+		const auto    before = [&] {
 			std::lock_guard lock(gLock);
-			beforePreset = static_cast<std::size_t>(gSettings.preset);
+			beforePicks = gPicks;
 			return SettingsText::KnobValues(gSettings);
 		}();
 		const auto      files = ReadAdvancedFiles(true);
@@ -244,7 +248,7 @@ namespace Plugin
 		const auto now = SettingsText::KnobValues(gSettings);
 		// a preset picked during the read changed knobs too: those are the preset's (worked out again above on the new files), and
 		// only a knob the pick alone does not explain is a direct edit kept over the file's
-		const bool picked = static_cast<std::size_t>(gSettings.preset) != beforePreset;
+		const bool picked = gPicks != beforePicks;
 		const auto byPick =
 			picked ? SettingsText::WithPreset(gFiles.values, gFiles.custom, static_cast<std::size_t>(gSettings.preset)) : decltype(values){};
 		// only a knob a preset sets is the pick's (every preset names the same keys); SoundVolume and the other knobs no preset names

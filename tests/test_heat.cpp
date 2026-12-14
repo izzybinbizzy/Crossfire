@@ -285,6 +285,21 @@ namespace
 				m.Advance(h, 1.0f / 60.0f);
 			}
 			CHECK(m.Charge(h) > started + 5.0f);
+			// the frame the second school joins costs exactly the switch loss: the same frames against a meter with none
+			{
+				Tuning noLoss = h;
+				noLoss.switchLoss = 0.0f;
+				Meter withLoss, without;
+				for (const auto& [each, tt] : { std::pair{ &withLoss, h }, std::pair{ &without, noLoss } }) {
+					each->Hold(tt, School::kDestruction, 20.0f, 1.0f / 60.0f);
+					each->Advance(tt, 1.0f / 60.0f);
+					each->SetCharge(tt, 50.0f);
+					each->Hold(tt, School::kDestruction, 20.0f, 1.0f / 60.0f);
+					each->Hold(tt, School::kRestoration, 20.0f, 1.0f / 60.0f);
+					each->Advance(tt, 1.0f / 60.0f);
+				}
+				CHECK(Near(without.Charge(noLoss) - withLoss.Charge(h), h.switchLoss, 0.01f));
+			}
 			const float before = m.Charge(h);
 			m.Cast(h, School::kIllusion, 40.0f);  // a cast of a third school: the switch, once
 			CHECK(m.Charge(h) < before);

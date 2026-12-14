@@ -17,7 +17,9 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <process.h>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace FloorLightFix
@@ -111,8 +113,12 @@ namespace FloorLightFix
 	{
 		// nothing may leave into the plugin's load: a log line can throw (a locked log file, low memory)
 		try {
-			std::array<wchar_t, 8> mark{};
-			if (REX::W32::GetEnvironmentVariableW(kMark, mark.data(), static_cast<std::uint32_t>(mark.size())) != 0) {
+			// the marker names the process that installed it (its id): a value a parent process passed down names another game; an
+			// older copy's "1" was set in this process (older copies never start a child), so it is honoured as before
+			const auto              self = std::to_wstring(_getpid());
+			std::array<wchar_t, 16> mark{};
+			const auto              length = REX::W32::GetEnvironmentVariableW(kMark, mark.data(), static_cast<std::uint32_t>(mark.size()));
+			if (length != 0 && length < mark.size() && (std::wstring_view(mark.data(), length) == self || std::wstring_view(mark.data(), length) == L"1")) {
 				SKSE::log::info("Floor Light Fix not installed here: another mod of ours already installed it in this game");
 				return;
 			}
@@ -148,7 +154,12 @@ namespace FloorLightFix
 
 			const auto text = REL::Module::get().segment(REL::Segment::textx);
 			for (std::size_t i = 0; i < count; ++i) {
-				auto&      site = sites[i];
+				auto& site = sites[i];
+				// its five bytes in the game's code before any is read: a site outside it is left, never read
+				if (site.at < text.address() || site.at + 5 > text.address() + text.size()) {
+					SKSE::log::warn("Floor Light Fix not installed on {}: {} lies outside the game's code", game.string("."), site.name);
+					return;
+				}
 				const auto target = FloorLightMath::CallTarget(ReadCall(site.at), site.at);
 				site.state = FloorLightMath::Judge(target, erase, text.address(), text.address() + text.size(), LiveCodeAt(target));
 				site.target = target.value_or(0);
@@ -162,18 +173,20 @@ namespace FloorLightFix
 
 			gClearGeometries = REL::Relocation<void(RE::BSLight*)>{ RELOCATION_ID(101298, 108285) };
 			Write<0>(trampoline, sites[0]);
+			// marked as soon as one site is in: a second write that throws leaves no hook another copy would not know of
+			static_cast<void>(REX::W32::SetEnvironmentVariableW(kMark, self.c_str()));
+			gInstalled.store(true);
 			if (count == 2) {
 				Write<1>(trampoline, sites[1]);
 			}
-			static_cast<void>(REX::W32::SetEnvironmentVariableW(kMark, L"1"));
-			gInstalled.store(true);
 			const auto said = [](const SitePlan& a_site) {
 				return std::string(a_site.name) + (a_site.state == FloorLightMath::Site::kChain ? " (after another plugin's hook there)" : "");
 			};
 			SKSE::log::info("Floor Light Fix installed on {} at {}{}", game.string("."), said(sites[0]), count == 2 ? " and " + said(sites[1]) : "");
 		} catch (...) {
 			try {
-				SKSE::log::error("Floor Light Fix: the install stopped on an exception (low memory?) - the fix may be in at every site, some or none");
+				SKSE::log::error("Floor Light Fix: the install stopped on an exception (low memory?) - {}",
+					gInstalled.load() ? "the first site is in, the second not" : "no site is in");
 			} catch (...) {
 			}
 		}

@@ -168,7 +168,13 @@ namespace Plugin
 				if (std::isfinite(n.feet)) {
 					at.z = n.feet;
 				} else if (const auto hit = n.hit.get(); hit && hit->As<RE::Actor>()) {
-					at.z = hit->GetPositionZ();
+					// read now, a frame after the impact: only while the actor still stands where it was struck (64 units across), so a
+					// step up a ledge since never lifts the mark off the ground it hit
+					const auto  feet = hit->GetPosition();
+					const float dx = feet.x - n.at.x, dy = feet.y - n.at.y;
+					if (dx * dx + dy * dy <= 64.0f * 64.0f) {
+						at.z = feet.z;
+					}
 				}
 				const auto added = gPool.Add(PointOf(at), element, a_r, n.cell ? PlaceOfCell(cell) : 0, size);
 				if (added.id) {
@@ -279,8 +285,18 @@ namespace Plugin
 		if (!a_projectile || !a_impact || !gOpen.load(std::memory_order_relaxed)) {
 			return;
 		}
-		// the capture window this impact is heard in: checked again under the lock before it is queued
-		const auto  window = gCaptureGen.load(std::memory_order_relaxed);
+		// the capture window this impact is heard in and the size marks take in it, read together under the lock the window opens and
+		// closes under: the size is the one at the impact, and the window is checked again under the lock before it is queued
+		std::uint32_t window = 0;
+		float         size = 1.0f;
+		{
+			std::scoped_lock lock(gNotedLock);
+			if (!gOpen.load(std::memory_order_relaxed)) {
+				return;
+			}
+			window = gCaptureGen.load(std::memory_order_relaxed);
+			size = gMarkSize.load(std::memory_order_relaxed);
+		}
 		const auto& rd = a_projectile->GetProjectileRuntimeData();
 		if (!rd.spell || rd.shooter.native_handle() != gPlayerNative.load(std::memory_order_relaxed)) {
 			return;
@@ -288,7 +304,7 @@ namespace Plugin
 		// values only, off the main thread too: what this AddImpact handed over and the projectile's own fields (its parent cell's
 		// id); the struck reference is resolved, and the place worked out, by the main thread (Capture)
 		const auto* cell = a_projectile->GetParentCell();
-		NotedImpact n{ a_impact->desiredTargetLoc, rd.spell->GetFormID(), cell ? cell->GetFormID() : 0, 1.0f, a_impact->collidee };
+		NotedImpact n{ a_impact->desiredTargetLoc, rd.spell->GetFormID(), cell ? cell->GetFormID() : 0, size, a_impact->collidee };
 		// on the main thread (the usual AddImpact) the struck actor's feet are read now, at the impact itself
 		if (Crossfire::OnMainThread()) {
 			if (const auto hit = a_impact->collidee.get(); hit && hit->As<RE::Actor>()) {
@@ -300,8 +316,6 @@ namespace Plugin
 		if (window != gCaptureGen.load(std::memory_order_relaxed) || !gOpen.load(std::memory_order_relaxed)) {
 			return;
 		}
-		// the window's size as the pass published it under this lock: a read before the lock could still hold the last window's
-		n.size = gMarkSize.load(std::memory_order_relaxed);
 		// a spray still on the same ground is handed back the impact it already holds: that is no new impact. A new projectile
 		// whose impact reuses a freed one's address is new
 		const auto from = a_projectile->GetFormID();

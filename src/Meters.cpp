@@ -80,7 +80,6 @@ namespace Plugin
 
 		std::mutex        gInLock;  // what other threads hand the pass; no game call is made under it
 		std::vector<Cast> gCasts;
-		std::uint32_t     gBenchHoldCalls{ 0 };  // gInLock: DevBench's hold calls, so a reset puts back no hold over a newer one
 
 		std::atomic<bool>          gKey{ false };
 		std::atomic<bool>          gKeyHeld{ false };
@@ -412,11 +411,7 @@ namespace Plugin
 	}
 	void BenchHoldSurgeKey(bool a_down)
 	{
-		{
-			std::lock_guard lock(gInLock);
-			gBenchHold = a_down;
-			++gBenchHoldCalls;
-		}
+		gBenchHold = a_down;
 		WakeMeters();
 	}
 	void BenchSetCharge(float a_charge)
@@ -450,6 +445,33 @@ namespace Plugin
 		return { MetersAwake() || Crossfire::Awake() ? s.usAvg.load(std::memory_order_relaxed) : 0.0f, s.usMax.load(std::memory_order_relaxed) };
 	}
 
+	namespace
+	{
+		// the meters' own state back to rest (main thread); the inputs other threads hand in are left as they are (ResetAll drops them)
+		void ResetState()
+		{
+			gPlayer = {};
+			gEnemies.clear();
+			gEnemyGrowth.clear();
+			gWardTaken = -1.0f;
+			gEnemiesAny = false;
+			gPlayerBonus = 1.0f;
+			gPlayerCharge = 0.0f;
+			{
+				std::lock_guard lock(gChargeLock);
+				gEnemyNow.clear();
+			}
+			{
+				std::lock_guard lock(gViewLock);
+				gView = {};
+			}
+			gMisfire = 0.0f;
+			gWardWindow = 0.0f;
+			gCueState = Heat::Meter::State::kBuilding;
+			gCueReady = false;
+		}
+	}
+
 	void Frame(float a_delta)
 	{
 		// a timed sleep ends here: the whole time slept is caught up below (the meter's Advance is exact over any span)
@@ -475,45 +497,17 @@ namespace Plugin
 		const bool  on = s.enabled && player;
 		// a ward hit wakes the pass only while there is one to run: Crossfire on, with a player
 		gWardsFeedOn = on && s.tuning.wardsFeed;
-		// switched off or on: everything let go once, so nothing queued while off (casts, hits) is acted on later
+		// switched off: everything let go, its inputs too. Switched on: only the state is let go - the inputs taken since (casts, the
+		// key, DevBench's values; OnCast and PressSurgeKey take nothing while Crossfire is off) are the new session's and stay where they
+		// are, so none taken during the reset is lost
 		if (on != std::exchange(gWasOn, on)) {
-			// switched on: DevBench's queued heat, charge and stage were sent for the game now on and stay
-			const float heat = on ? gBenchHeat.load() : -1.0f;
-			const float charge = on ? gBenchCharge.load() : -1.0f;
-			const int   stage = on ? gBenchStage.load() : -1;
-			// switched on: the casts and the key taken since are the new session's (OnCast and PressSurgeKey take nothing while
-			// Crossfire is off), so they reach this first pass
-			std::vector<Cast> taken;
-			const bool        key = on && gKey.load();
-			bool              hold = false;
-			std::uint32_t     holdCalls = 0;
 			if (on) {
-				std::lock_guard lock(gInLock);
-				taken.swap(gCasts);
-				hold = gBenchHold.load();
-				holdCalls = gBenchHoldCalls;
-			}
-			ReleaseAll();
-			if (on) {
-				// put back only what nothing newer replaced during the reset: a value DevBench sent since stands, and a cast or a press
-				// made since is kept after the ones taken before it
-				float noHeat = -1.0f, noCharge = -1.0f;
-				int   noStage = -1;
-				gBenchHeat.compare_exchange_strong(noHeat, heat);
-				gBenchCharge.compare_exchange_strong(noCharge, charge);
-				gBenchStage.compare_exchange_strong(noStage, stage);
-				if (key) {
-					gKey = true;
-				}
-				std::lock_guard lock(gInLock);
-				if (gBenchHoldCalls == holdCalls) {
-					gBenchHold = hold;
-				}
-				taken.insert(taken.end(), gCasts.begin(), gCasts.end());
-				if (taken.size() > 256) {
-					taken.resize(256);
-				}
-				gCasts.swap(taken);
+				ResetState();
+				ReleaseHands();
+				ReleaseSurge();
+				ReleaseMarks();
+			} else {
+				ReleaseAll();
 			}
 		}
 		if (!on) {
@@ -801,36 +795,19 @@ namespace Plugin
 
 	void ResetAll()
 	{
-		gPlayer = {};
-		gEnemies.clear();
-		gEnemyGrowth.clear();
-		gWardTaken = -1.0f;
-		gEnemiesAny = false;
+		ResetState();
+		// the inputs handed in from other threads: a load or a switch-off drops what was meant for the game before
 		{
 			std::lock_guard lock(gInLock);
 			gCasts.clear();
 		}
-		gPlayerBonus = 1.0f;
-		gPlayerCharge = 0.0f;
-		{
-			std::lock_guard lock(gChargeLock);
-			gEnemyNow.clear();
-		}
-		{
-			std::lock_guard lock(gViewLock);
-			gView = {};
-		}
-		gMisfire = 0.0f;
 		gKey = false;
 		gKeyHeld = false;
 		gBenchHold = false;
 		gWardHit = false;
-		gWardWindow = 0.0f;
 		gBenchStage = -1;
 		gBenchHeat = -1.0f;
 		gBenchCharge = -1.0f;
-		gCueState = Heat::Meter::State::kBuilding;
-		gCueReady = false;
 	}
 
 	MeterView PlayerView()

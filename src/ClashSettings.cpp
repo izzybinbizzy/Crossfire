@@ -97,6 +97,11 @@ namespace Crossfire
 			std::vector<std::filesystem::path> out;
 			std::error_code                    ec;
 			if (!std::filesystem::is_directory(kPatches, ec)) {
+				// no folder is no patches; one that is there but cannot be looked at is said, never taken for none
+				if (ec && ec != std::errc::no_such_file_or_directory) {
+					SKSE::log::warn("the Crossfire Clash folder could not be looked at ({}): its patches are not read this session", ec.message());
+					a_notes.push_back("the Crossfire Clash folder could not be looked at: its patches are not read - check it, then Reload the files");
+				}
 				return out;
 			}
 			for (std::filesystem::directory_iterator it(kPatches, ec), end; !ec && it != end; it.increment(ec)) {
@@ -207,6 +212,7 @@ namespace Crossfire
 		}
 
 		std::atomic<bool> gSaveFailed{ false };  // the last save failed and none has worked since (ClashSaveFailed)
+		std::uint64_t     gSavedRev{ 0 };        // gMenuLock: counts the saves that worked, so a reload read before one is not taken
 
 		// true when the file was written
 		bool Save(const Core::Config& a_config)
@@ -247,6 +253,14 @@ namespace Crossfire
 				return false;
 			}
 			gSaveFailed = false;
+			// a save that worked takes the note of an earlier failed one off the clash pages (the last load's notes stay)
+			{
+				constexpr std::string_view kNote = "Crossfire Clashes.ini could not be saved; Crossfire.log says why";
+				std::scoped_lock           notes(gMenuLock);
+				std::erase(gNotes, kNote);
+				// under gMenuLock: a reload read before this save is refused by Take, which reads it under the same lock
+				++gSavedRev;
+			}
 			return true;
 		}
 
@@ -277,7 +291,7 @@ namespace Crossfire
 
 		// main thread: the exclusions resolved, the menu's copy and the live copy taken. a_expect: the menu edits counted when the files
 		// were read - a menu edit made since wins, and nothing is taken (false); an earlier reload's take does not count
-		bool Take(Loaded a_loaded, std::optional<std::uint64_t> a_expect, std::uint64_t a_seq)
+		bool Take(Loaded a_loaded, std::optional<std::uint64_t> a_expect, std::uint64_t a_seq, std::optional<std::uint64_t> a_savedAt = std::nullopt)
 		{
 			auto& config = a_loaded.config;
 			auto& notes = a_loaded.notes;
@@ -285,6 +299,10 @@ namespace Crossfire
 			{
 				std::scoped_lock lock(gMenuLock);
 				if (a_expect && gMenuEdits != *a_expect) {
+					return false;
+				}
+				// a save made after the files were read wrote what the menu holds now: the older read would put it back
+				if (a_savedAt && gSavedRev != *a_savedAt) {
 					return false;
 				}
 				// two reloads' tasks may run out of the order their files were read in: the older read is dropped
@@ -482,6 +500,7 @@ namespace Crossfire
 		// made after the read, which the reload would otherwise throw away
 		std::uint64_t         at = 0;
 		std::uint64_t         seq = 0;
+		std::uint64_t         savedAt = 0;
 		std::optional<Loaded> loaded;
 		{
 			std::scoped_lock save(gSaving);
@@ -489,16 +508,17 @@ namespace Crossfire
 				std::scoped_lock lock(gMenuLock);
 				at = gMenuEdits;
 				seq = ++gReadSeq;
+				savedAt = gSavedRev;
 			}
 			loaded = Safe::Guarded("the clash settings read again", std::optional<Loaded>{}, [] { return std::optional<Loaded>(ReadAll()); });
 		}
 		if (!loaded) {
 			return;
 		}
-		tasks->AddTask([loaded = std::move(*loaded), at, seq]() mutable {
+		tasks->AddTask([loaded = std::move(*loaded), at, seq, savedAt]() mutable {
 			Safe::Guarded("the clash settings reloaded", [&] {
-				if (!Take(std::move(loaded), at, seq)) {
-					SKSE::log::info("settings reload skipped: a menu change or a newer read came after it was read");
+				if (!Take(std::move(loaded), at, seq, savedAt)) {
+					SKSE::log::info("settings reload skipped: a menu change, a save or a newer read came after it was read");
 					return;
 				}
 				Wake();

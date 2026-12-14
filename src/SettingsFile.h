@@ -302,6 +302,11 @@ namespace SettingsFile
 		std::error_code ec;
 		const bool      there = std::filesystem::exists(a_path, ec);
 		if (!there && !ec) {
+			// a link whose target is gone is still there: unreadable, so no save replaces the link with a file of its own
+			std::error_code linkLook;
+			if (std::filesystem::is_symlink(std::filesystem::symlink_status(a_path, linkLook)) && !linkLook) {
+				return { State::kUnreadable, {}, "it is a link to a file that is not there" };
+			}
 			return {};
 		}
 		// a file that cannot even be looked at counts as there: an error must never let a save write over it

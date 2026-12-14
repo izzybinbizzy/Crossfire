@@ -249,7 +249,8 @@ namespace Plugin
 			}
 			Off(t.mode != Heat::SurgeMode::kKey);
 			{
-				const std::string name = CapturingKey() ? T("press a key... (Esc cancels)") : SettingsText::KeyName(s.surgeKey);
+				// the key's name in the reader's language where the translation file carries it, as the list of choices shows it
+				const std::string name = CapturingKey() ? T("press a key... (Esc cancels)") : TS(SettingsText::KeyName(s.surgeKey));
 				ImGuiMCP::Text(T("Surge key: %s"), name.c_str());
 				ImGuiMCP::SameLine();
 				if (const KeyId id("Set the key"); ImGuiMCP::Button(Fixed("Set the key").c_str())) {
@@ -538,7 +539,8 @@ namespace Plugin
 				if (st > 0) {
 					ImGuiMCP::SameLine();
 				}
-				if (const KeyId id(st); ImGuiMCP::Button(TS(Heat::StageName(static_cast<Heat::Stage>(st))))) {
+				// the label may change the frame its translation arrives: "###k" keeps the button's id, KeyId(st) the stages apart
+				if (const KeyId id(st); ImGuiMCP::Button((std::string(TS(Heat::StageName(static_cast<Heat::Stage>(st)))) + "###k").c_str())) {
 					BenchForceStage(static_cast<Heat::Stage>(st));
 				}
 			}
@@ -565,8 +567,14 @@ namespace Plugin
 		}
 		MenuStyle::gTheme = MenuStyle::MakeTheme(0xFF8C3A);  // forge orange
 		SKSEMenuFramework::SetSection(Translation::MenuName("Crossfire"));
-		SKSEMenuFramework::AddSectionItem(Translation::MenuName("Settings"), RenderSettings);
-		SKSEMenuFramework::AddSectionItem(Translation::MenuName("Debug"), RenderDebug);
+		// two pages a translation names alike would be one row: the Debug page then keeps its English name
+		const auto settingsName = Translation::MenuName("Settings");
+		auto       debugName = Translation::MenuName("Debug");
+		if (debugName == settingsName) {
+			debugName = "Debug";
+		}
+		SKSEMenuFramework::AddSectionItem(settingsName, RenderSettings);
+		SKSEMenuFramework::AddSectionItem(debugName, RenderDebug);
 		SKSE::log::info("settings pages added to SKSE Menu Framework {}", SKSEMenuFramework::GetMenuFrameworkVersion());
 	}
 }

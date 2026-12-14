@@ -45,9 +45,10 @@ namespace Crossfire
 		struct BeamHold
 		{
 			RE::ProjectileHandle handle;
-			RE::FormID           form{ 0 };  // a spray's key in gFlameCut
-			float                range0{ 0.0f };
-			bool                 held{ false };  // this frame
+			RE::FormID           form{ 0 };       // a spray's key in gFlameCut
+			float                range0{ 0.0f };  // how far it reaches, for the cut: its own range, else its record's
+			float                kept{ 0.0f };    // its own range field as found, given back exactly (0 stays 0)
+			bool                 held{ false };   // this frame
 		};
 
 		Core::StruggleBook                          gBook;
@@ -590,6 +591,7 @@ namespace Crossfire
 						h->second.handle = s.handle;
 						h->second.form = s.projectile->GetFormID();
 						h->second.range0 = std::isfinite(rd.range) && rd.range > 0.0f ? rd.range : s.base->data.range;
+						h->second.kept = rd.range;
 					}
 					const float cut = Core::BeamCut(a_front, s.now, s.dir, h->second.range0);
 					if (std::isfinite(cut) && cut > 0.0f) {
@@ -617,7 +619,7 @@ namespace Crossfire
 					continue;
 				}
 				if (auto ref = it->second.handle.get()) {
-					ref->GetProjectileRuntimeData().range = it->second.range0;
+					ref->GetProjectileRuntimeData().range = it->second.kept;
 				}
 				{
 					std::scoped_lock lock(gFlameCutLock);
@@ -679,8 +681,19 @@ namespace Crossfire
 				v.theirSkill = skillOf(actorThem.get(), theirs);
 				std::snprintf(v.school, sizeof(v.school), "%s", mine.breath ? "Thu'um" : SchoolName(SchoolIndex(mine.leading.skill)));
 				std::snprintf(v.theirSchool, sizeof(v.theirSchool), "%s", theirs.breath ? "Thu'um" : SchoolName(SchoolIndex(theirs.leading.skill)));
-				std::snprintf(v.foe, sizeof(v.foe), "%s", theirs.name.c_str());
-				std::snprintf(v.me, sizeof(v.me), "%s", mine.name.c_str());
+				// a name cut to its buffer ends before a letter it cannot hold whole (UTF-8), so the bar never draws half a letter
+				const auto copyName = [](char* a_to, std::size_t a_size, std::string_view a_name) {
+					std::size_t n = (std::min)(a_name.size(), a_size - 1);
+					if (n < a_name.size()) {
+						while (n > 0 && (static_cast<unsigned char>(a_name[n]) & 0xC0) == 0x80) {
+							--n;
+						}
+					}
+					std::memcpy(a_to, a_name.data(), n);
+					a_to[n] = '\0';
+				};
+				copyName(v.foe, sizeof(v.foe), theirs.name);
+				copyName(v.me, sizeof(v.me), mine.name);
 				break;
 			}
 			gViewLive.store(v.active, std::memory_order_relaxed);

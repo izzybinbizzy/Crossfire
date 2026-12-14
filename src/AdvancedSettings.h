@@ -355,10 +355,13 @@ namespace AdvancedSettings
 				}
 				continue;
 			}
+			// the range is judged on the value as written: one a whole knob would round back inside it (-0.25 for 0 to 2) is still clamped,
+			// and still the player's own line
+			const bool outside = v < k.lo || v > k.hi;
 			if (k.whole) {
 				v = std::round(v);
 			}
-			if (v < k.lo || v > k.hi) {
+			if (outside || v < k.lo || v > k.hi) {
 				if (room()) {
 					warn(std::format("[{}] {}={} is outside {} to {}; clamped", k.section, k.key, Detail::Quoted(value), Detail::Shown(k.lo, k.whole),
 						Detail::Shown(k.hi, k.whole)));
@@ -435,7 +438,8 @@ namespace AdvancedSettings
 			// a stream set to throw on a read error: the read broke off, so none of it is used
 			return fail("could not be read to its end");
 		}
-		if (!a_in.eof()) {
+		// a stream gone bad is a failed read even where it also reached its end
+		if (!a_in.eof() || a_in.bad()) {
 			return fail("could not be read to its end");
 		}
 		return ReadBytes(std::move(bytes), a_knobs, a_base);
@@ -517,7 +521,9 @@ namespace AdvancedSettings
 			// read whole through SettingsFile, where a read error is told from the file's end: a failed read is never parsed as a prefix
 			const auto whole = file && !look ? SettingsFile::Whole(a_path) : SettingsFile::Read{};
 			if (!file || look || whole.state == SettingsFile::State::kAbsent || whole.state == SettingsFile::State::kUnreadable) {
-				a_into.warnings.push_back(std::format("{} could not be read; it is left as it is", a_path.filename().string()));
+				// Whole's own reason where it gave one (too big, could not be opened, no memory); a folder in its place has none
+				a_into.warnings.push_back(whole.why.empty() ? std::format("{} could not be read; it is left as it is", a_path.filename().string()) :
+															  std::format("{} could not be read ({}); it is left as it is", a_path.filename().string(), whole.why));
 				a_into.complete = false;
 				a_into.failed = true;
 				a_into.unread.push_back(a_path.filename().string());
