@@ -235,12 +235,16 @@ namespace Plugin
 
 		RE::MagicCaster* HandCaster(RE::Actor* a_actor, std::size_t a_hand) { return a_actor->GetActorRuntimeData().magicCasters[a_hand]; }
 
-		// a hand still casting (a held spell goes on through a cooldown's end, and the game sends no second cast event for it)
-		bool CastingNow(RE::Actor* a_actor)
+		// a hand still holding a spell that builds heat (Held's own test): it goes on through a cooldown's end, and the game sends no
+		// second cast event for it
+		bool HoldingNow(RE::Actor* a_actor, const Settings& a_s)
 		{
 			for (std::size_t i = 0; a_actor && i < 2; ++i) {
 				const auto* caster = HandCaster(a_actor, i);
-				if (caster && caster->currentSpell && caster->state.get() == RE::MagicCaster::State::kCasting) {
+				if (!caster || !caster->currentSpell || caster->state.get() != RE::MagicCaster::State::kCasting) {
+					continue;
+				}
+				if (const auto info = Read(caster->currentSpell); info.held && Counts(info, a_s)) {
 					return true;
 				}
 			}
@@ -704,9 +708,9 @@ namespace Plugin
 				if (const float back = Regen(actor, track, enemyTuning, dt); back > 0.0f) {
 					takeBack.emplace_back(actorPtr, back);
 				}
-				// an idle meter holds nothing: its next cast makes it anew - unless a hand still casts: a held spell that went on past the
+				// an idle meter holds nothing: its next cast makes it anew - unless a hand still holds one that counts: a spell that went on past the
 				// cooldown's end (Held ran before Advance ended it) builds again next frame, with no new cast to make the meter again
-				if (track.meter.Idle() && !CastingNow(actor)) {
+				if (track.meter.Idle() && !HoldingNow(actor, s)) {
 					it = gEnemies.erase(it);
 				} else {
 					NoteEnemyGrowth(actorPtr, track, enemyTuning, s);
