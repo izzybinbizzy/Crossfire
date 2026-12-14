@@ -7,6 +7,7 @@
 
 #include "ShaderText.h"
 
+#include <array>
 #include <optional>
 #include <string>
 
@@ -15,7 +16,7 @@ namespace ShaderTextChecks
 	using Check = void (*)(bool a_ok, const char* a_what, int a_line);
 
 	// the checks one Run makes (raise it when checks are added)
-	inline constexpr int kCount = 47;
+	inline constexpr int kCount = 49;
 
 #define SHADERTEXT_CHECK(...) a_check((__VA_ARGS__), #__VA_ARGS__, __LINE__)
 
@@ -86,12 +87,16 @@ namespace ShaderTextChecks
 		SHADERTEXT_CHECK(!ShaderText::Holds("#define InverseSquare 0\nfloat a = 1;\n", "InverseSquare"));
 		SHADERTEXT_CHECK(ShaderText::Holds("#define ISL(f) (f & LightFlags::InverseSquare)\n", "InverseSquare"));
 		SHADERTEXT_CHECK(!Holds("float a = d * d;\n#undef InverseSquare\n", kWord));
-		// the add-on's feature file: [Info] Version with a value, any case, a UTF-8 mark and CR line ends taken; none, an empty value,
-		// another section's Version or a note is no version
-		SHADERTEXT_CHECK(ShaderText::FeatureIniNamesVersion("[Info]\nVersion = 1-0-0\n") && ShaderText::FeatureIniNamesVersion("\xEF\xBB\xBF[ info ]\r\nversion=2\r\n"));
-		SHADERTEXT_CHECK(!ShaderText::FeatureIniNamesVersion("") && !ShaderText::FeatureIniNamesVersion("[Info]\nVersion =\n") &&
-						 !ShaderText::FeatureIniNamesVersion("[Other]\nVersion = 1\n") && !ShaderText::FeatureIniNamesVersion("[Info]\n; Version = 1\n"));
-		SHADERTEXT_CHECK(ShaderText::FeatureIniNamesVersion("[Other]\nVersion = 1\n[Info]\nName = x\nVersion = 3-1\n"));
+		// the add-on's feature file: [Info] Version, one Community Shaders reads and no older than 1-1-0, any case, a UTF-8 mark and CR
+		// line ends taken; none, an empty or unreadable value, an older one, another section's Version or a note does not load
+		SHADERTEXT_CHECK(ShaderText::FeatureIniLoads("[Info]\nVersion = 1-1-0\n") && ShaderText::FeatureIniLoads("\xEF\xBB\xBF[ info ]\r\nversion=2\r\n"));
+		SHADERTEXT_CHECK(!ShaderText::FeatureIniLoads("") && !ShaderText::FeatureIniLoads("[Info]\nVersion =\n") &&
+						 !ShaderText::FeatureIniLoads("[Other]\nVersion = 1-1\n") && !ShaderText::FeatureIniLoads("[Info]\n; Version = 1-1\n"));
+		SHADERTEXT_CHECK(ShaderText::FeatureIniLoads("[Other]\nVersion = 1\n[Info]\nName = x\nVersion = 3-1\n"));
+		SHADERTEXT_CHECK(!ShaderText::FeatureIniLoads("[Info]\nVersion = 1-0-9\n") && !ShaderText::FeatureIniLoads("[Info]\nVersion = 1-1-x\n") &&
+						 !ShaderText::FeatureIniLoads("[Info]\nVersion = -1\n") && ShaderText::FeatureIniLoads("[Info]\nVersion = 1.2\n"));
+		SHADERTEXT_CHECK(ShaderText::FeatureVersion("1-1-0") == std::optional(std::array<unsigned, 4>{ 1, 1, 0, 0 }) && !ShaderText::FeatureVersion("1--1") &&
+						 !ShaderText::FeatureVersion("1-2-3-4-5") && !ShaderText::FeatureVersion("") && !ShaderText::FeatureVersion("99999999999"));
 		// Community Shaders' log: its success line; a failure naming the feature; its feature lines with none for it; nothing either way
 		SHADERTEXT_CHECK(ShaderText::AddOnLoadedPerLog("[info] Loading Feature: 'LightLimitFix'\n[info] InverseSquareLighting.ini 1-0-0 successfully loaded\n") ==
 						 std::optional<bool>(true));
