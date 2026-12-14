@@ -383,19 +383,25 @@ namespace Heat
 				// sweet spot first (a full step and a short one land alike)
 				StartIfLet(a_t);
 				float step = std::min(left, 0.25f);
+				bool  graceEnds = false;
 				if (_state != State::kBuilding && _timer > 0.0f) {
 					step = std::min(step, _timer);
 				} else {
 					if (const float t = SecondsToRedLine(a_t); t > 0.0f) {
 						step = std::min(step, t);
 					}
-					// the grace's end is a boundary too: the cooling before it never shares a step with the drain after it (a remainder
-					// under 0.1 ms is no step: at 3 s a float cannot add it, and the walk would stall on it)
-					if (const float grace = std::max(a_t.grace, 0.0f) - _sinceCast; _state == State::kBuilding && grace > 1e-4f) {
-						step = std::min(step, grace);
+					// the grace's end is a boundary too: the cooling before it never shares a step with the drain after it, however small the
+					// remainder (a gate the cooling opens first lets Surge go before any drain)
+					if (const float grace = std::max(a_t.grace, 0.0f) - _sinceCast; _state == State::kBuilding && grace > 0.0f && grace <= step) {
+						step = grace;
+						graceEnds = true;
 					}
 				}
 				Tick(a_t, step);
+				if (graceEnds && _state == State::kBuilding) {
+					// at 3 s a float cannot add a remainder of a few microseconds: the grace's end is set exactly, so the walk moves on
+					_sinceCast = std::max(_sinceCast, std::max(a_t.grace, 0.0f));
+				}
 				left -= step;
 			}
 		}

@@ -20,6 +20,9 @@
 #include "Surge.h"
 #include "Plugin.h"
 
+#include <algorithm>
+#include <array>
+#include <cstddef>
 #include <limits>
 
 namespace Plugin
@@ -41,12 +44,19 @@ namespace Plugin
 			RE::ObjectRefHandle hit;                                              // whom it struck, a handle only: resolved on the main thread (Capture)
 			float               feet{ std::numeric_limits<float>::quiet_NaN() };  // the struck actor's feet at the impact, when read then
 		};
-		std::mutex                 gNotedLock;
-		std::vector<NotedImpact>   gNoted;                 // gNotedLock
-		const void*                gLastNoted{ nullptr };  // gNotedLock: compared only, never followed
-		RE::FormID                 gLastNotedFrom{ 0 };    // gNotedLock: the projectile that impact was added for
-		std::atomic<bool>          gOpen{ false };         // Overheating or in Surge, marks on: the hook hears only then
-		std::atomic<std::uint32_t> gPlayerNative{ 0 };     // her handle, for the hook's thread
+		std::mutex               gNotedLock;
+		std::vector<NotedImpact> gNoted;  // gNotedLock
+		// gNotedLock: each projectile's last impact (compared only, never followed) - two sprays handing back the impacts they hold in
+		// turn are each still on their own one; the oldest entry goes when a ninth projectile is heard
+		struct LastImpact
+		{
+			RE::FormID  from{ 0 };
+			const void* impact{ nullptr };
+		};
+		std::array<LastImpact, 8>  gLastNoted{};
+		std::size_t                gLastNext{ 0 };
+		std::atomic<bool>          gOpen{ false };      // Overheating or in Surge, marks on: the hook hears only then
+		std::atomic<std::uint32_t> gPlayerNative{ 0 };  // her handle, for the hook's thread
 		std::atomic<std::uint32_t> gMade{ 0 }, gHurt{ 0 }, gAlive{ 0 };
 		std::atomic<float>         gSize{ 1.0f };      // the largest alive mark's size, for DevBench
 		std::atomic<float>         gMarkSize{ 1.0f };  // the size a mark left now takes, published by the pass for the hook
@@ -62,6 +72,8 @@ namespace Plugin
 		std::unordered_map<std::uint32_t, MarkSparks> gCrackles;      // a shock mark's id -> its crackle
 		float                                         gClock = 0.0f;  // the marks' own seconds, for the crackles
 		constexpr int                                 kShock = 3;
+		// how far above its feet a struck actor's impact can be (a giant's chest); further below than this the actor has dropped since
+		constexpr float kBodyHeight = 400.0f;
 
 		Marks::Rules RulesOf(const Settings& a_s)
 		{
@@ -170,9 +182,11 @@ namespace Plugin
 				} else if (const auto hit = n.hit.get(); hit && hit->As<RE::Actor>()) {
 					// read now, a frame after the impact: only while the actor still stands where it was struck (64 units across), so a
 					// step up a ledge since never lifts the mark off the ground it hit
+					// and only while its feet are still below the impact by no more than a body's height: one that dropped off a ledge
+					// since is not standing where it was hit, and the mark stays at the impact
 					const auto  feet = hit->GetPosition();
-					const float dx = feet.x - n.at.x, dy = feet.y - n.at.y;
-					if (dx * dx + dy * dy <= 64.0f * 64.0f) {
+					const float dx = feet.x - n.at.x, dy = feet.y - n.at.y, below = n.at.z - feet.z;
+					if (dx * dx + dy * dy <= 64.0f * 64.0f && below >= 0.0f && below <= kBodyHeight) {
 						at.z = feet.z;
 					}
 				}
@@ -191,8 +205,8 @@ namespace Plugin
 			gOpen = false;
 			gCaptureGen.fetch_add(1, std::memory_order_relaxed);
 			gNoted.clear();
-			gLastNoted = nullptr;
-			gLastNotedFrom = 0;
+			gLastNoted.fill({});
+			gLastNext = 0;
 		}
 
 		// an actor a mark may hurt: an enemy of the player's (the page's word), alive - never a guard, a bystander or her horse
@@ -319,11 +333,16 @@ namespace Plugin
 		// a spray still on the same ground is handed back the impact it already holds: that is no new impact. A new projectile
 		// whose impact reuses a freed one's address is new
 		const auto from = a_projectile->GetFormID();
-		if ((a_impact != gLastNoted || from != gLastNotedFrom) && gNoted.size() < 64) {
+		auto       last = std::ranges::find(gLastNoted, from, &LastImpact::from);
+		if (last == gLastNoted.end()) {
+			last = gLastNoted.begin() + static_cast<std::ptrdiff_t>(gLastNext);
+			gLastNext = (gLastNext + 1) % gLastNoted.size();
+			*last = { from, nullptr };
+		}
+		if (last->impact != a_impact && gNoted.size() < 64) {
 			gNoted.push_back(n);
 		}
-		gLastNoted = a_impact;
-		gLastNotedFrom = from;
+		last->impact = a_impact;
 	}
 
 	bool MarksOpen() noexcept { return gOpen.load(std::memory_order_relaxed); }

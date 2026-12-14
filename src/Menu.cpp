@@ -29,6 +29,9 @@
 #pragma warning(pop)
 #include "MenuStyle.h"
 
+#include <string>
+#include <utility>
+
 namespace Plugin
 {
 	namespace
@@ -39,7 +42,8 @@ namespace Plugin
 
 		// a widget's label in the reader's language with a fixed ImGui ID: the label may change the frame its translation arrives,
 		// the widget under its KeyId scope keeps its identity (a slider being dragged, an open list)
-		[[nodiscard]] std::string Fixed(const char* a_english) { return std::string(T(a_english)) + "###k"; }
+		// a label is text, never a format: "% del original" in a translation is shown as it is (the slider passes its own "%d%%")
+		[[nodiscard]] std::string Fixed(const char* a_english) { return std::string(T(a_english, Translation::Shown::kText)) + "###k"; }
 		// a control's ImGui id from its English key: two lines a language translates alike stay two controls
 		struct KeyId
 		{
@@ -55,7 +59,7 @@ namespace Plugin
 		const char* TS(std::string_view a_english)
 		{
 			static std::unordered_set<std::string> kept;
-			return T(kept.emplace(a_english).first->c_str());
+			return T(kept.emplace(a_english).first->c_str(), Translation::Shown::kText);
 		}
 
 // a line the translation file carries, though T() is called on it later (a list's names, a tip picked at run time)
@@ -114,7 +118,7 @@ namespace Plugin
 			Dummy(ImVec2{ 0.0f, 4.0f });
 		}
 
-		void Tip(const char* a_text) { ImGuiMCP::SetItemTooltip("%s", T(a_text, Translation::Shown::kText)); }
+		void Tip(const char* a_text) { MenuStyle::ItemTip(T(a_text, Translation::Shown::kText)); }
 
 		void Toggle(const char* a_label, bool& a_value, const char* a_tip, bool& a_save)
 		{
@@ -141,7 +145,7 @@ namespace Plugin
 			std::array<const char*, 16> shown{};
 			const int                   n = std::min(a_count, static_cast<int>(shown.size()));
 			for (int i = 0; i < n; ++i) {
-				shown[i] = T(a_items[i]);
+				shown[i] = T(a_items[i], Translation::Shown::kText);
 			}
 			const KeyId id(a_label);
 			return ImGuiMCP::Combo(Fixed(a_label).c_str(), a_value, shown.data(), n);
@@ -573,8 +577,11 @@ namespace Plugin
 		if (debugName == settingsName) {
 			debugName = "Debug";
 		}
-		SKSEMenuFramework::AddSectionItem(settingsName, RenderSettings);
-		SKSEMenuFramework::AddSectionItem(debugName, RenderDebug);
+		// "Settings" itself translated to "Debug": both keep their English names, so they stay two rows
+		const auto pages = debugName == settingsName ? std::pair<std::string, std::string>{ "Settings", "Debug" } :
+		                                               std::pair<std::string, std::string>{ std::string(settingsName), std::string(debugName) };
+		SKSEMenuFramework::AddSectionItem(pages.first, RenderSettings);
+		SKSEMenuFramework::AddSectionItem(pages.second, RenderDebug);
 		SKSE::log::info("settings pages added to SKSE Menu Framework {}", SKSEMenuFramework::GetMenuFrameworkVersion());
 	}
 }

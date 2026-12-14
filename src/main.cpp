@@ -103,6 +103,30 @@ namespace
 		}
 	};
 
+	// ------------------------------------------------------------------ her hands coming out (a spell's draw sends no SKSE draw)
+	// every draw of hers passes PlayerCharacter::DrawWeaponMagicHands (slot 0xA6; the plugin framework's 7a row, proven in Dynamic
+	// Wards): it wakes a sleeping meters' pass, so a hand glow of ours comes with the hands, never up to a second later. Not on VR,
+	// whose slot is not read here: there the pass's own timer (at most a second) brings it
+	struct HerDraw
+	{
+		static void thunk(RE::PlayerCharacter* a_self, bool a_draw)
+		{
+			func(a_self, a_draw);
+			if (a_draw) {
+				Plugin::WakeMeters();
+			}
+		}
+		static inline REL::Relocation<decltype(thunk)> func;
+		static void                                    Install()
+		{
+			if (REL::Module::IsVR()) {
+				return;
+			}
+			REL::Relocation<std::uintptr_t> vtbl{ RE::PlayerCharacter::VTABLE[0] };
+			func = vtbl.write_vfunc(0xA6, thunk);
+		}
+	};
+
 	// ------------------------------------------------------------------ each new effect, as it takes its perks
 	// The damage bonus: ActiveEffect::AdjustForPerks (slot 0x00 of each effect class's table) is where the game sets a new
 	// effect's final magnitude from the caster's perks, before the effect starts; the caster's bonus multiplies it right
@@ -584,6 +608,7 @@ namespace
 		Guarded("the effect models looked for", [] { Plugin::FindEffectModels(); });
 		Plugin::LoadSettings();
 		PlayerUpdate::Install();
+		HerDraw::Install();
 		// the value modifiers, then the rest of "All harmful spell effects": fear, frenzy, calm, paralysis, stagger, disarm, turn
 		// undead, banish. A fear spell's level cap is checked before this, so the bonus never raises it (measured in game)
 		InstallPerksAdjusted<RE::ValueModifierEffect, RE::DualValueModifierEffect, RE::AbsorbEffect, RE::AccumulatingValueModifierEffect,

@@ -54,12 +54,13 @@ namespace GameLighting
 		bool     communityShaders{ false };       // CommunityShaders.dll loaded: Light Limit Fix reads every light's first words
 		bool     inverseSquare{ false };          // ... and one of its shaders draws inverse square
 		bool     shaderAddOn{ false };            // the 1.4.6 add-on's shader file is in Data (logged; it counts only with the DLL)
+		bool     shaderAddOnOff{ false };         // ... it is there with code, but Community Shaders skips it at boot (logged)
 		bool     shaderInLightLimitFix{ false };  // Light Limit Fix's attenuation names InverseSquare (the same)
 		bool     enb{ false };                    // a loaded module exports ENBGetSDKVersion
 		bool     enbFilesLeft{ false };           // enbseries.ini / enblocal.ini in the game folder (logged only)
 		bool     modulesListed{ true };           // false: the module list could not be read, so no ENB was assumed
 		bool     shadersRead{ true };             // false: the game folder or a shader file above could not be read (not "missing")
-		bool     enbFilesRead{ true };            // false: an ENB settings file could not be read (logged only)
+		bool     enbFilesChecked{ true };         // false: whether an ENB settings file is there could not be checked (logged only)
 	};
 
 	[[nodiscard]] constexpr Lighting Decide(bool a_communityShaders, bool a_enb) noexcept
@@ -227,7 +228,9 @@ namespace GameLighting
 				// a file with no code draws nothing: no add-on (empty, a UTF-8 mark alone, only comments, include guards or a branch the
 				// compiler leaves out); one that only includes its implementation has code
 				// ... and switched on in Community Shaders' own settings: one it skips at boot leaves Light Limit Fix on its linear path
-				out.shaderAddOn = read == Detail::Read::kWhole && ShaderText::HasCode(text) && !Detail::DisabledAtBoot(root, "InverseSquareLighting");
+				const bool code = read == Detail::Read::kWhole && ShaderText::HasCode(text);
+				out.shaderAddOnOff = code && Detail::DisabledAtBoot(root, "InverseSquareLighting");
+				out.shaderAddOn = code && !out.shaderAddOnOff;
 				shaderUnread = shaderUnread || read == Detail::Read::kUnread;
 			}
 			const auto inLlf = Detail::FileNames(root / "Data/Shaders/LightLimitFix/Attenuation.hlsli", "InverseSquare");
@@ -238,7 +241,7 @@ namespace GameLighting
 			out.enbFilesLeft = series || local;
 		}
 		out.shadersRead = !shaderUnread;
-		out.enbFilesRead = !enbUnread;
+		out.enbFilesChecked = !enbUnread;
 		out.inverseSquare = out.communityShaders && (out.shaderAddOn || out.shaderInLightLimitFix);
 		const auto enb = Detail::EnbLoaded();
 		out.modulesListed = enb.has_value();
@@ -264,15 +267,16 @@ namespace GameLighting
 		out.info = std::format(
 			"lighting: {} (found by itself - CommunityShaders.dll {}, inverse square shader {}{}, in Light Limit Fix {}{}, ENB running {}, "
 			"ENB settings in the game folder {}{}); lights drawn {}",
-			Name(a_found.lighting), a_found.communityShaders ? "loaded" : "not loaded", a_found.shaderAddOn ? "installed" : "not installed",
+			Name(a_found.lighting), a_found.communityShaders ? "loaded" : "not loaded",
+			a_found.shaderAddOn ? "installed" : (a_found.shaderAddOnOff ? "installed but switched off at boot" : "not installed"),
 			addOnLeft ? " - left over, not used" : "", a_found.shaderInLightLimitFix ? "yes" : "no", llfLeft ? " - left over, not used" : "",
 			a_found.enb ? "yes" : "no",
 			a_found.enbFilesLeft ? "yes" : "no", enbLeft ? " - left over, not used" : "", a_found.inverseSquare ? "inverse square" : "plain");
 		if (!a_found.shadersRead) {
 			out.warnings.emplace_back("lighting: the game folder or a shader file in it could not be read - a file that could not be read counts as not there");
 		}
-		if (!a_found.enbFilesRead) {
-			out.warnings.emplace_back("lighting: an ENB settings file in the game folder could not be read - it is only logged, nothing depends on it");
+		if (!a_found.enbFilesChecked) {
+			out.warnings.emplace_back("lighting: whether ENB settings files are in the game folder could not be checked - it is only logged, nothing depends on it");
 		}
 		if (!a_found.modulesListed) {
 			out.warnings.emplace_back("lighting: the loaded modules could not be listed - no ENB assumed");

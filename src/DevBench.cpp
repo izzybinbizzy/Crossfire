@@ -16,6 +16,7 @@
 #include "Plugin.h"
 
 #include "DevBenchAPI.h"
+#include "DevBenchGlue.h"
 
 #include <nlohmann/json.hpp>
 
@@ -79,11 +80,13 @@ namespace Plugin
 			const auto cues = CuesNow();
 			out["cues"] = { { "played", cues.played }, { "missing", cues.missing } };
 			// both passes asleep and these two standing still: nothing of the mod runs on a cold game
-			out["awake"] = { { "meters", MetersAwake() }, { "clashes", Crossfire::Awake() }, { "meterFrames", MeterFrames() }, { "clashFrames", Crossfire::PassFrames() } };
+			// each flag read once: the reply's awake and the timing gate below say the same thing, even if a cast wakes a pass meanwhile
+			const bool metersAwake = MetersAwake(), clashesAwake = Crossfire::Awake();
+			out["awake"] = { { "meters", metersAwake }, { "clashes", clashesAwake }, { "meterFrames", MeterFrames() }, { "clashFrames", Crossfire::PassFrames() } };
 			const auto fc = FrameCostNow();
 			// each pass's time too (FrameCost.h): those that ran since the load, about the last 20 runs as the average
 			json       passes = json::array();
-			const bool running = MetersAwake() || Crossfire::Awake();
+			const bool running = metersAwake || clashesAwake;
 			for (const auto& p : ::FrameCost::Slots()) {
 				if (const char* name = p.name.load(std::memory_order_relaxed)) {
 					passes.push_back({ { "pass", name }, { "usAvg", running ? p.usAvg.load(std::memory_order_relaxed) : 0.0f }, { "usMax", p.usMax.load(std::memory_order_relaxed) } });
@@ -121,6 +124,26 @@ namespace Plugin
 			                                                              std::string();
 		}
 
+		// the visual preset's pick off the JSON value itself: a whole number or the text "0" / "1"; anything else (a decimal, which the
+		// parser may have rounded) is -1
+		int VisualPick(const json& a_args)
+		{
+			if (!a_args.is_object() || !a_args.contains("value")) {
+				return -1;
+			}
+			const auto& v = a_args["value"];
+			if (v.is_number_integer()) {
+				const auto i = v.get<long long>();
+				return i == 0 || i == 1 ? static_cast<int>(i) : -1;
+			}
+			if (v.is_string()) {
+				const auto& s = v.get_ref<const std::string&>();
+				return s == "0" ? 0 : s == "1" ? 1 :
+				                                 -1;
+			}
+			return -1;
+		}
+
 		void MenuNow(void*, const char* a_args, void* a_sink, DevBenchAPI::WriteFn a_write)
 		{
 			const auto args = json::parse(a_args ? a_args : "", nullptr, false);
@@ -145,9 +168,9 @@ namespace Plugin
 				BenchHoldSurgeKey(number != 0.0f);
 			} else if (set == "preset" && haveNumber && number >= 0.0f && number < static_cast<float>(std::size(SettingsText::kPresets))) {
 				ApplyPreset(static_cast<std::size_t>(number));
-			} else if (set == "visuals" && (text == "0" || text == "1")) {
-				// exactly 0 or 1: a float read would round 0.99999999 up to 1
-				ApplyVisualPreset(text == "1");
+			} else if (set == "visuals" && (VisualPick(args) == 0 || VisualPick(args) == 1)) {
+				// exactly 0 or 1 as JSON gave it: a whole number or the text "0" / "1" - never a decimal the parser rounded (0.99999999999999999)
+				ApplyVisualPreset(VisualPick(args) == 1);
 			} else if (set == "reload") {
 				ok = ReloadAdvanced();
 			} else if (set == "setting") {
@@ -188,7 +211,7 @@ namespace Plugin
 
 	void OfferToDevBench()
 	{
-		auto* devbench = DevBenchAPI::GetDevBenchInterface001();
+		auto* devbench = DevBenchGlue::Interface();
 		if (!devbench || devbench->GetBuildNumber() < kNeedsBuild) {
 			return;  // DevBench is not in this load order, or too old; nothing depends on it
 		}

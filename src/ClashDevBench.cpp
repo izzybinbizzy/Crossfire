@@ -139,7 +139,7 @@ namespace Crossfire
 
 	void ClashEvent(std::string_view a_elementA, std::string_view a_elementB, bool a_destroyedA, bool a_destroyedB, bool a_yours)
 	{
-		if (!DevBenchAPI::GetDevBenchInterface001()) {
+		if (!DevBenchGlue::Interface()) {
 			return;  // no DevBench: no event text built every clash
 		}
 		DevBenchGlue::Emit("crossfireclash.clash", json{ { "a", a_elementA }, { "b", a_elementB }, { "destroyedA", a_destroyedA },
@@ -148,7 +148,7 @@ namespace Crossfire
 
 	void StruggleEvent(std::string_view a_state, std::string_view a_nameA, std::string_view a_nameB, float a_balance, float a_seconds)
 	{
-		if (!DevBenchAPI::GetDevBenchInterface001()) {
+		if (!DevBenchGlue::Interface()) {
 			return;
 		}
 		DevBenchGlue::Emit("crossfireclash.struggle",
@@ -157,7 +157,7 @@ namespace Crossfire
 
 	void OfferToDevBench()
 	{
-		auto* devbench = DevBenchAPI::GetDevBenchInterface001();
+		auto* devbench = DevBenchGlue::Interface();
 		if (!devbench || devbench->GetBuildNumber() < DevBenchGlue::kNeedsBuild) {
 			return;  // DevBench is not in this load order, or too old; nothing depends on it
 		}

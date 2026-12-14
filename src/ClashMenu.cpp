@@ -129,7 +129,7 @@ namespace Crossfire
 		{
 			const KeyId id(a_label);
 			a_e.After(ImGuiMCP::Checkbox(Fixed(a_label).c_str(), &a_value));
-			ImGuiMCP::SetItemTooltip("%s", T(a_tip, Translation::Shown::kText));
+			MenuStyle::ItemTip(T(a_tip, Translation::Shown::kText));
 		}
 
 		// a percent setting 0 - 300, saved when the slider is let go
@@ -143,7 +143,7 @@ namespace Crossfire
 				a_value = static_cast<float>(pct);
 			}
 			a_e.Dragged(moved);
-			ImGuiMCP::SetItemTooltip("%s", T(a_tip, Translation::Shown::kText));
+			MenuStyle::ItemTip(T(a_tip, Translation::Shown::kText));
 		}
 
 		// an element's color in the table
@@ -234,7 +234,7 @@ namespace Crossfire
 					const KeyId id("Projectiles");
 					e.After(ImGuiMCP::Combo(Fixed("Projectiles").c_str(), &c.who, who, 2));
 				}
-				ImGuiMCP::SetItemTooltip("%s", T("Everyone's, or only clashes that involve the player's projectiles.", Translation::Shown::kText));
+				MenuStyle::ItemTip(T("Everyone's, or only clashes that involve the player's projectiles.", Translation::Shown::kText));
 			}
 			Check(e, "Allies pass through", c.ignoreAllies, "Projectiles of casters on the same side never clash.");
 
@@ -302,7 +302,7 @@ namespace Crossfire
 			if (const KeyId id("Reload the files"); ImGuiMCP::Button(Fixed("Reload the files").c_str())) {
 				ReloadSoon();
 			}
-			ImGuiMCP::SetItemTooltip("%s", T("Read Crossfire Clash Rules.ini, the Crossfire Clash folder and Crossfire Clashes.ini again.", Translation::Shown::kText));
+			MenuStyle::ItemTip(T("Read Crossfire Clash Rules.ini, the Crossfire Clash folder and Crossfire Clashes.ini again.", Translation::Shown::kText));
 
 			Heading(Icon::kGauge, "This session");
 			Check(e, "Log every clash", c.debugLog, "Write each clash to Crossfire.log (in the SKSE folder under Documents\\My Games).");
@@ -325,7 +325,7 @@ namespace Crossfire
 			auto&                 s = e.cfg.struggle;
 
 			Check(e, "Spell struggles", s.enabled,
-				"Sprays, held beams and breath that meet head on lock together and push; the higher magic skill wins.");
+				"Sprays, held beams and breath that meet head on lock together and push; the stronger caster gains ground.");
 			ImGuiMCP::BeginDisabled(!s.enabled);
 
 			Heading(Icon::kHand, "What locks");
@@ -352,7 +352,7 @@ namespace Crossfire
 			if (const KeyId id("Preview the bar"); ImGuiMCP::Button(Fixed("Preview the bar").c_str())) {
 				(void)RequestBarPreview();  // the menu's own button: the menu draws, so the HUD element is there
 			}
-			ImGuiMCP::SetItemTooltip("%s", T("Plays a few seconds of the bar: a lock, the Surge filling, then released on the pulse.", Translation::Shown::kText));
+			MenuStyle::ItemTip(T("Plays a few seconds of the bar: a lock, the Surge filling, then released on the pulse.", Translation::Shown::kText));
 			Check(e, "Names over the bar", s.barNames, "Both casters' names over the bar.");
 			layout.Beside();
 			Check(e, "Skills under the bar", s.barSkills, "Both magic skills under the bar.");
@@ -667,7 +667,23 @@ namespace Crossfire
 				for (auto& ch : a_text) {
 					ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
 				}
-				const float tw = CalcTextSize(a_text.c_str()).x * a_size / fs;
+				// each name keeps to its own half of the bar: a longer one loses whole letters from its end (never half a UTF-8 letter)
+				// and ends in "...", so two long names never run into each other
+				const float room = (x1 - x0) * 0.5f - 6.0f * k;
+				const auto  width = [&](const std::string& a_t) { return CalcTextSize(a_t.c_str()).x * a_size / fs; };
+				if (width(a_text) > room) {
+					while (!a_text.empty() && width(a_text + "...") > room) {
+						// one letter off the end: its continuation bytes, then the byte it starts with
+						while (!a_text.empty() && (static_cast<unsigned char>(a_text.back()) & 0xC0) == 0x80) {
+							a_text.pop_back();
+						}
+						if (!a_text.empty()) {
+							a_text.pop_back();
+						}
+					}
+					a_text += "...";
+				}
+				const float tw = width(a_text);
 				const float x = a_right ? x1 - tw : x0;
 				M::AddText(dl, font, a_size, ImVec2{ x + 1.0f, a_y + 1.0f }, Col(black, 0.8f * a), a_text.c_str());
 				M::AddText(dl, font, a_size, ImVec2{ x, a_y }, Col(a_s, a), a_text.c_str());

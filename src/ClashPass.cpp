@@ -116,6 +116,7 @@ namespace Crossfire
 			RE::ObjectRefHandle collidee{};
 			std::uint32_t       material{ 0 };
 			std::uintptr_t      projectile{ 0 };
+			bool                surge{ false };  // in Surge when it landed: a hit drained after Surge ended still bursts as it would have
 		};
 		std::mutex                                 gGroundLock;
 		std::vector<GroundHit>                     gGroundNoted, gGroundNow;
@@ -511,20 +512,21 @@ namespace Crossfire
 				return;
 			}
 			std::erase_if(gGroundSeen, [](const auto& a_kv) { return gClock - a_kv.second > 2.0; });
-			const bool surge = Plugin::PlayerView().state == Heat::Meter::State::kSurge;
-			const bool spellBurst = surge ? (a_cfg.groundSurge || a_cfg.groundBursts) : a_cfg.groundBursts;
-			// nothing of the ground can play now (only the Surge burst switched on, outside Surge): the drained hits are let go unread
-			if (!spellBurst && !a_cfg.groundSurfaces) {
+			// each hit by the Surge state it landed in (GroundHit::surge): one made in Surge and drained after it ended bursts as it would have
+			const auto burstOf = [&a_cfg](bool a_surge) { return a_surge ? (a_cfg.groundSurge || a_cfg.groundBursts) : a_cfg.groundBursts; };
+			// nothing of the ground can play (only the Surge burst switched on, no hit made in Surge): the drained hits are let go unread
+			if (!a_cfg.groundSurfaces && std::ranges::none_of(gGroundNow, [&](const GroundHit& a_h) { return burstOf(a_h.surge); })) {
 				gGroundNow.clear();
 				return;
 			}
-			const float scale = a_cfg.burstScale * Core::GroundSize(surge && a_cfg.groundSurge);
 			// the frame's burst budget holds for ground art too (MaxExplosionsPerFrame)
 			int left = a_cfg.maxExplosionsPerFrame;
 			for (const auto& h : gGroundNow) {
 				if (left <= 0) {
 					break;
 				}
+				const bool  spellBurst = burstOf(h.surge);
+				const float scale = a_cfg.burstScale * Core::GroundSize(h.surge && a_cfg.groundSurge);
 				// a hit on someone is the spell's own hit, not the ground's
 				if (const auto target = h.collidee.get(); target && target->As<RE::Actor>()) {
 					continue;
@@ -723,7 +725,8 @@ namespace Crossfire
 			return;
 		}
 		GroundHit hit{ rd.spell->GetFormID(), a_impact->desiredTargetLoc, a_impact->negativeVelocity, a_impact->collidee,
-			a_impact->material ? static_cast<std::uint32_t>(a_impact->material->materialID) : 0u, reinterpret_cast<std::uintptr_t>(a_projectile) };
+			a_impact->material ? static_cast<std::uint32_t>(a_impact->material->materialID) : 0u, reinterpret_cast<std::uintptr_t>(a_projectile),
+			Plugin::PlayerView().state == Heat::Meter::State::kSurge };
 		{
 			std::scoped_lock lock(gGroundLock);
 			if (gGroundNoted.size() >= 32) {

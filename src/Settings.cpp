@@ -19,8 +19,10 @@
 #include "SettingsFile.h"
 
 #include <cerrno>
+#include <filesystem>
 #include <sstream>
 #include <system_error>
+#include <vector>
 
 namespace Plugin
 {
@@ -55,10 +57,17 @@ namespace Plugin
 		std::atomic<std::uint64_t> gGen{ 1 };
 		// the menu's file was there and could not be read whole: the defaults run this session and no save writes over it
 		std::atomic<bool> gMenuUnread{ false };
+		// under gSaveLock: no menu file at the start and none written since - a save then makes the file only if it is still not there,
+		// so a file the player puts in while the game runs is never written over (it is read at the next start)
+		bool gMenuNew{ false };
+		// under gSaveLock: the player put a menu file in while the game ran - it is left as it is, and nothing more is saved this session
+		bool gMenuForeign{ false };
 		// the last save of the menu's file failed (the log says why): the menu says so until one succeeds
 		std::atomic<bool> gSaveFailed{ false };
 		// under gLock: the preset picks made, so a reload tells a pick made while it read (the same preset again included) from none
 		std::uint64_t gPicks{ 0 };
+		// under gLock: each knob's direct edits (ApplySetting), so a reload tells an edit made while it read from none by the count
+		std::vector<std::uint64_t> gKnobEdits = std::vector<std::uint64_t>(SettingsText::kKnobCount, 0);
 
 		// written beside the file, then moved over it: a crash or a full disk mid-write leaves the old settings, never half a file
 		bool WriteFile(const char* a_path, const std::string& a_text) { return WriteWhole(a_path, a_text, std::ios::out); }
@@ -75,6 +84,10 @@ namespace Plugin
 			// damaged (a few bytes that are not UTF-8): its values are read and hold, and no save writes over it this session
 			if (file.Damaged()) {
 				SKSE::log::warn("settings: {} is read but {}: its values are used and the file is left as it is this session", SettingsText::kMenuFile, file.why);
+			}
+			{
+				std::scoped_lock save(gSaveLock);
+				gMenuNew = file.state == SettingsFile::State::kAbsent;
 			}
 			if (file.state == SettingsFile::State::kAbsent) {
 				return -1;
@@ -94,7 +107,7 @@ namespace Plugin
 		{
 			bool       wrote = false;
 			const auto r = AdvancedSettings::Load(SettingsText::kAdvancedFolder, SettingsText::kAdvancedTitle, SettingsText::kAdvancedKnobs, wrote,
-				SettingsText::kResetNote, a_reload);
+				SettingsText::kResetNote, a_reload, true);
 			for (const auto& w : r.warnings) {
 				SKSE::log::warn("advanced settings: {}", w);
 			}
@@ -127,6 +140,8 @@ namespace Plugin
 		std::lock_guard lock(gLock);
 		return gSettings;
 	}
+
+	std::uint64_t SettingsGen() noexcept { return gGen.load(std::memory_order_acquire); }
 
 	const Settings& ConfigNow()
 	{
@@ -162,6 +177,11 @@ namespace Plugin
 			}
 		} else {
 			taken = SettingsText::Apply(gSettings, a_key, a_value);
+			// a knob set straight (the menu, DevBench) is counted, so a reload reading meanwhile keeps it even when it lands back on the
+			// value the read began with
+			if (const auto i = SettingsText::KnobIndex(a_key); taken && i < gKnobEdits.size()) {
+				++gKnobEdits[i];
+			}
 		}
 		gGen.fetch_add(1, std::memory_order_release);
 		// woken only once the new settings are published: a pass woken earlier could read the old ones and go back to sleep
@@ -228,10 +248,12 @@ namespace Plugin
 		static std::mutex reloading;
 		std::scoped_lock  one(reloading);
 		// the numbers as the read begins: one changed meanwhile (DevBench, a menu edit) is kept over the file's
-		std::uint64_t beforePicks = 0;
-		const auto    before = [&] {
+		std::uint64_t              beforePicks = 0;
+		std::vector<std::uint64_t> editsBefore;
+		const auto                 before = [&] {
 			std::lock_guard lock(gLock);
 			beforePicks = gPicks;
+			editsBefore = gKnobEdits;
 			return SettingsText::KnobValues(gSettings);
 		}();
 		const auto      files = ReadAdvancedFiles(true);
@@ -258,7 +280,9 @@ namespace Plugin
 		};
 		for (std::size_t i = 0; i < values.size() && i < now.size() && i < before.size(); ++i) {
 			const bool fromPick = picked && i < byPick.size() && presetSets(i) && now[i] == byPick[i];
-			if (now[i] != before[i] && !fromPick) {
+			// edited straight during the read: kept even when the edit came back to the value the read began with
+			const bool edited = i < gKnobEdits.size() && i < editsBefore.size() && gKnobEdits[i] != editsBefore[i];
+			if (edited || (now[i] != before[i] && !fromPick)) {
 				values[i] = now[i];
 			}
 		}
@@ -295,11 +319,32 @@ namespace Plugin
 			}
 			return;
 		}
-		std::scoped_lock   save(gSaveLock);
+		std::scoped_lock save(gSaveLock);
+		// a file the player put in while the game ran is theirs: no save this session, and the menu says the change was not saved
+		if (gMenuForeign) {
+			gSaveFailed.store(true, std::memory_order_relaxed);
+			return;
+		}
 		const auto         s = Config();
 		std::ostringstream menu;
 		SettingsText::WriteMenu(menu, s);
-		gSaveFailed.store(!WriteFile(SettingsText::kMenuFile, menu.str()), std::memory_order_relaxed);
+		if (!gMenuNew) {
+			gSaveFailed.store(!WriteFile(SettingsText::kMenuFile, menu.str()), std::memory_order_relaxed);
+			return;
+		}
+		// the first save of a session that started with no menu file: made only if it is still not there
+		const int cause = SettingsFile::WriteText(SettingsText::kMenuFile, menu.str(), true, false);
+		if (cause == 0) {
+			gMenuNew = false;
+		} else if (std::error_code there; std::filesystem::exists(SettingsText::kMenuFile, there)) {
+			// (the C runtime says EACCES, not EEXIST, for a name already there: the file itself is asked)
+			// the player put one in while the game ran: it is theirs, read at the next start, and this session saves no more
+			gMenuForeign = true;
+			SKSE::log::warn("settings: not saved - {} was put in while the game ran, so it is left as it is for the next start", SettingsText::kMenuFile);
+		} else {
+			SKSE::log::warn("settings: {} could not be written ({})", SettingsText::kMenuFile, SettingsFile::Cause(cause));
+		}
+		gSaveFailed.store(cause != 0, std::memory_order_relaxed);
 	}
 
 	bool SaveFailed() noexcept { return gSaveFailed.load(std::memory_order_relaxed); }

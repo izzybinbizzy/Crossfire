@@ -22,9 +22,11 @@ namespace Plugin
 	// any thread: this thread's own copy, made again only after a setting changed - for a hook or a draw that reads the settings
 	// many times a second; good until this thread's next call
 	[[nodiscard]] const Settings& ConfigNow();
-	void                          SetConfig(const Settings& a_settings);
-	bool                          ApplySetting(std::string_view a_key, int a_value);
-	void                          ApplyPreset(std::size_t a_preset);  // SettingsText::kPresets
+	// any thread: how many times the settings have changed - an input taken under later settings than a pass read is not the pass's
+	[[nodiscard]] std::uint64_t SettingsGen() noexcept;
+	void                        SetConfig(const Settings& a_settings);
+	bool                        ApplySetting(std::string_view a_key, int a_value);
+	void                        ApplyPreset(std::size_t a_preset);  // SettingsText::kPresets
 	// Full or Performance (kVisuals) and the clashes' six, as one operation (a pick on the menu and one on DevBench never interleave);
 	// a_save: the clashes' file saved too (the menu's pick; DevBench's is not)
 	void ApplyVisualPreset(bool a_performance, bool a_save = false);
@@ -100,11 +102,12 @@ namespace Plugin
 	[[nodiscard]] float     Multiplier(RE::Actor* a_caster, const RE::MagicItem* a_item, const RE::EffectSetting* a_effect);  // any thread
 	// a_text staged in a file of its own, then moved in whole (a crash mid-write cannot leave half a file); false and logged on failure
 	bool WriteWhole(const std::filesystem::path& a_path, std::string_view a_text, std::ios::openmode a_mode);
-	void ReleaseAll();                    // the meters reset and every light, art and mark of ours let go
-	void ResetAll();                      // a game is loading
-	void PressSurgeKey();                 // any thread: the key went down (acted on next frame, if the game is not in a menu)
-	void HoldSurgeKey(bool a_down);       // any thread: the key held or let go (the focus gate)
-	void BenchHoldSurgeKey(bool a_down);  // any thread: DevBench holds the key or lets it go (kept apart from the real key)
+	// the meters reset and every light, art and mark of ours let go; a_keepAfter: casts taken under settings newer than that stay
+	void ReleaseAll(std::uint64_t a_keepAfter = UINT64_MAX);
+	void ResetAll(std::uint64_t a_keepAfter = UINT64_MAX);  // a game is loading (every cast dropped)
+	void PressSurgeKey();                                   // any thread: the key went down (acted on next frame, if the game is not in a menu)
+	void HoldSurgeKey(bool a_down);                         // any thread: the key held or let go (the focus gate)
+	void BenchHoldSurgeKey(bool a_down);                    // any thread: DevBench holds the key or lets it go (kept apart from the real key)
 	// the bench (DevBench, the Debug page): the player's bars, on the next frame
 	void BenchSetCharge(float a_charge);
 	void BenchSetHeat(float a_heat);

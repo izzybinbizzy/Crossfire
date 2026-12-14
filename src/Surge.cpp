@@ -80,6 +80,8 @@ namespace Plugin
 			int                           sizeStep{ -1 }, speedStep{ -1 };  // the 1 % steps last written (Surge::SizeStep)
 			float                         speed{ 1.0f };                    // the ferocity last written, exactly
 			bool                          shown{ true };
+			// the controllers sped under it (gControllers' keys, looked up there, never followed): a steady model asks only its own
+			std::vector<const RE::NiTimeController*> ctrls;
 		};
 
 		struct Sped
@@ -242,6 +244,7 @@ namespace Plugin
 		{
 			RE::FormID target{ 0 };
 			RE::FormID source{ 0 };
+			float      heat{ 0.0f };  // the Heat when it landed: a hit taken after a sleep is judged as it was
 		};
 		struct RecentHit
 		{
@@ -289,7 +292,7 @@ namespace Plugin
 		}
 
 		// the hits noted since the last frame: from Warm up, a light that fades out on the target and a smoulder on them
-		void TakeHits(float a_heat, const Settings& a_s)
+		void TakeHits(const Settings& a_s)
 		{
 			static std::vector<NotedHit> hits;  // main thread: kept, so the swap below hands the shared list its room back
 			hits.clear();
@@ -301,12 +304,17 @@ namespace Plugin
 			static const auto start = std::chrono::steady_clock::now();
 			const float       now = std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count();
 			std::erase_if(gRecentHits, [now](const RecentHit& r) { return now - r.at > kHitAgain; });
-			const float k = HeatShare(a_heat, Heat::ThresholdsOf(a_s.tuning)[0]);  // from Warm
-			if (k <= 0.0f || !(a_s.hitAfterglow || a_s.smoulder)) {
+			if (!(a_s.hitAfterglow || a_s.smoulder)) {
 				return;
 			}
 			static const RE::BSFixedString chest{ "NPC Spine2 [Spn2]" };
+			const float                    warm = Heat::ThresholdsOf(a_s.tuning)[0];
 			for (const auto& h : hits) {
+				// each hit by the Heat it landed at (from Warm): a hit taken after a sleep is judged as it was
+				const float k = HeatShare(h.heat, warm);
+				if (k <= 0.0f) {
+					continue;
+				}
 				if (std::ranges::any_of(gRecentHits, [&h](const RecentHit& r) { return r.target == h.target; })) {
 					continue;
 				}
@@ -417,6 +425,9 @@ namespace Plugin
 			if (added) {
 				s.ctrl.reset(a_ctrl);
 				s.base = a_ctrl->frequency;
+				if (const auto held = gNodes.find(const_cast<RE::NiAVObject*>(a_root)); held != gNodes.end()) {
+					held->second.ctrls.push_back(a_ctrl);
+				}
 			} else if (a_ctrl->frequency != s.written) {
 				s.base = a_ctrl->frequency;
 			}
@@ -490,8 +501,12 @@ namespace Plugin
 			}
 			// sped: a controller under it another writer changed since (its frequency no longer ours) takes that as its new base -
 			// the model is walked again (Speed reads it), as its size is when its scale moved
-			if (a_speed != 1.0f && std::ranges::any_of(gControllers, [a_node](const auto& a_kv) {
-					const auto& s = a_kv.second;
+			if (a_speed != 1.0f && std::ranges::any_of(g.ctrls, [a_node](const RE::NiTimeController* a_ctrl) {
+					const auto found = gControllers.find(const_cast<RE::NiTimeController*>(a_ctrl));
+					if (found == gControllers.end()) {
+						return false;
+					}
+					const auto& s = found->second;
 					return s.root == a_node && s.ctrl && s.ctrl->frequency != s.written;
 				})) {
 				return false;
@@ -919,7 +934,9 @@ namespace Plugin
 
 	void NoteArtCopy(const RE::BGSArtObject* a_art, RE::TESObjectREFR* a_ref, RE::NiAVObject* a_copy)
 	{
-		if (!a_art || !a_copy) {
+		// off the main thread only the art is known, and an NPC casting the same art makes a copy that matches it too: such a copy is
+		// left as the game made it, and the pass grows it once it is seen in her hand (GrowModel), a frame later at most
+		if (!a_art || !a_copy || !Crossfire::OnMainThread()) {
 			return;
 		}
 		// someone else's copy, when the game names whose it is
@@ -930,17 +947,11 @@ namespace Plugin
 		// one a hand of hers holds now AND that hand still awaits its copy, read off her casters on the main thread (the caster's own
 		// update) - the copy can come in the same frame the art is set. Another caster's copy of the same art at that moment is put back
 		// by the pass (TakeCopies: never seen in her hand within 30 pass frames)
-		bool hers = false;
-		if (Crossfire::OnMainThread()) {
-			auto* player = RE::PlayerCharacter::GetSingleton();
-			for (std::size_t hand = 0; player && hand < 2 && !hers; ++hand) {
-				const auto* caster = player->GetActorRuntimeData().magicCasters[hand];
-				hers = caster && caster->castingArt == a_art && !caster->castingArtData.attachedArt;
-			}
-		} else {
-			// off the main thread only the art is known, and an NPC casting the same art makes a copy that matches it too: it is left as
-			// the game made it, and the pass grows it once it is seen in her hand (GrowModel), a frame later at most
-			return;
+		bool  hers = false;
+		auto* player = RE::PlayerCharacter::GetSingleton();
+		for (std::size_t hand = 0; player && hand < 2 && !hers; ++hand) {
+			const auto* caster = player->GetActorRuntimeData().magicCasters[hand];
+			hers = caster && caster->castingArt == a_art && !caster->castingArtData.attachedArt;
 		}
 		if (!hers) {
 			return;
@@ -1031,7 +1042,7 @@ namespace Plugin
 		}
 		std::scoped_lock lock(gHitLock);
 		if (gNotedHits.size() < 64) {
-			gNotedHits.push_back({ a_target->GetFormID(), a_source });
+			gNotedHits.push_back({ a_target->GetFormID(), a_source, PlayerView().heat });
 		}
 	}
 
@@ -1149,7 +1160,7 @@ namespace Plugin
 				}
 				gCasting[hand] = casting ? casting->GetFormID() : 0;
 			}
-			TakeHits(a_v.heat, a_s);
+			TakeHits(a_s);
 			Linger(player);
 			if (active || !gNodes.empty()) {
 				for (const auto& proj : PlayerSpellsNow(player)) {
@@ -1190,9 +1201,10 @@ namespace Plugin
 		const bool impactsOn = player && growing && a_s.impactsGrow;
 		gNoteHitArt = impactsOn;
 		gMyNative = player ? player->GetHandle().native_handle() : 0;
-		// while spell growth is on: her spells in flight are known when the bar starts growing them (a projectile launched just
-		// before would keep its size otherwise); a switched-off mod or growth notes nothing
-		gNoteSpells = player && growing;
+		// while anything can act on her spells in flight - growth, the red zone's wildness, the burnout's flicker or a misfire's sputter -
+		// they are known from their launch (a projectile launched just before would keep its size or never pulse otherwise); a
+		// switched-off mod, or none of those on, notes nothing
+		gNoteSpells = player && a_s.enabled && (growing || a_s.redZoneWild || a_s.burnoutFlicker || a_s.tuning.misfire);
 		// a new copy of a hand's art is made at the size the art has now (the red zone's beat is the pass's own, frame by frame)
 		gCopySize.store(player && a_s.enabled && growing ? Surge::HandSize(gPower * pull, firstPerson, a_s.firstPersonGrowth) : 1.0f, std::memory_order_relaxed);
 		gSizeArt.store(player && a_s.enabled && growing && gPower * pull != 1.0f, std::memory_order_relaxed);
@@ -1281,6 +1293,17 @@ namespace Plugin
 
 	bool SurgeQuiet()
 	{
+		// a grown model this pass no longer saw (its projectile gone, its enemy no longer growing) waits for PutBack a few passes on:
+		// no sleep until it is given back - a model still seen each pass does not keep the pass awake
+		const auto nodeWaiting = [](const auto& a_kv) { return a_kv.second.frame != gFrame; };
+		// a steady model's controllers are not walked each pass (PutBack): only one whose model is not held this pass is waiting
+		const auto ctrlWaiting = [](const auto& a_kv) {
+			const auto held = gNodes.find(const_cast<RE::NiAVObject*>(a_kv.second.root));
+			return a_kv.second.frame != gFrame && (held == gNodes.end() || held->second.frame != gFrame);
+		};
+		if (std::ranges::any_of(gNodes, nodeWaiting) || std::ranges::any_of(gControllers, ctrlWaiting)) {
+			return false;
+		}
 		return std::abs(gPower - gTarget) < 0.002f && gWild == 0.0f && gPullNow.load() == 1.0f && gPhase == Surge::Phase::kBuilding &&
 		       gSpawned.empty() && gRiding.empty() && gLingering.empty() && !gHitArtAlive && gUnattached.empty() &&
 		       !gCopiesWaiting.load(std::memory_order_relaxed) && !gCasting[0] && !gCasting[1] && gLight[0].load() == 1.0f &&

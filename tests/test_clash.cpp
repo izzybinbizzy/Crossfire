@@ -1151,7 +1151,13 @@ namespace
 		for (std::size_t n; (n = std::fread(buf, 1, sizeof(buf), f)) > 0;) {
 			text.append(buf, n);
 		}
+		// a read that failed is no end of the file: the defaults parsed from nothing would pass the checks below
+		const bool readFailed = std::ferror(f) != 0;
 		std::fclose(f);
+		CHECK(!readFailed && !text.empty());
+		if (readFailed) {
+			return;
+		}
 		Config                   c;
 		std::vector<std::string> w;
 		ParseIni(text, c, w);

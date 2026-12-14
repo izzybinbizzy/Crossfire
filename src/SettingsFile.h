@@ -95,6 +95,22 @@ namespace SettingsFile
 			if (evenZero >= half && oddZero * 4 <= evenZero) {
 				return Order::kBig;
 			}
+			// a short file whose long note is in letters past ASCII (a Chinese comment) has fewer zeros than half its units: every zero
+			// on one side and an = sign as a whole unit on that side still say UTF-16 - a byte stream's stray zeros never pair so
+			const auto unitAt = [a_bytes](char a_first, char a_second) {
+				for (std::size_t i = 0; i + 1 < a_bytes.size(); i += 2) {
+					if (a_bytes[i] == a_first && a_bytes[i + 1] == a_second) {
+						return true;
+					}
+				}
+				return false;
+			};
+			if (evenZero == 0 && oddZero >= 4 && unitAt('=', '\0')) {
+				return Order::kLittle;
+			}
+			if (oddZero == 0 && evenZero >= 4 && unitAt('\0', '=')) {
+				return Order::kBig;
+			}
 			return Order::kNone;
 		}
 

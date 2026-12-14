@@ -1058,7 +1058,7 @@ namespace
 		SettingsText::WriteMenu(defaultMenu, Settings{});
 		CHECK(menuOk && shippedMenu == defaultMenu.str());
 		AdvancedSettingsChecks::Shipped(Check, here + "../package/SKSE/Plugins", SettingsText::kAdvancedTitle, SettingsText::kAdvancedKnobs,
-			SettingsText::kResetNote);
+			SettingsText::kResetNote, true);
 		std::stringstream shippedMenuIn(shippedMenu);
 		Settings          fromFile;
 		fromFile.enabled = false;
@@ -1266,7 +1266,7 @@ namespace
 			std::vector<std::uint32_t> en, ti;
 			twice.Add({ 0, 0, 0 }, 1, r);
 			twice.AdvanceSpan(1.1f, r, en, ti);
-			CHECK(ti.size() == 2 && en.empty() && Near(twice.All()[0].age, 1.1f));
+			CHECK(ti.size() == 2 && en.empty() && !twice.All().empty() && Near(twice.All()[0].age, 1.1f));
 		}
 
 		// a new mark, then an impact close by of the same element refreshes it; another element or far away is a new mark
@@ -1274,23 +1274,32 @@ namespace
 		CHECK(a.fresh && a.id != 0 && a.ended == 0);
 		pool.Advance(0.2f, r, ended, ticked);
 		const auto again = pool.Add({ 30, 30, 0 }, 1, r);  // 42 away: refreshed
-		CHECK(!again.fresh && again.id == a.id && Near(pool.Find(a.id)->age, 0.0f));
+		CHECK(!again.fresh && again.id == a.id && pool.Find(a.id) && Near(pool.Find(a.id)->age, 0.0f));
 		CHECK(pool.Add({ 30, 30, 0 }, 2, r).fresh);  // frost beside fire: its own mark
 		CHECK(pool.Add({ 500, 0, 0 }, 1, r).fresh);
 		CHECK(pool.All().size() == 3);
 
 		// a mark as big as the spell that left it: its size held to 1 - 2, a refresh keeps the larger, its reach grows with it
 		Marks::Pool sized;
-		const auto  big = sized.Add({ 0, 0, 0 }, 1, r, 0, 1.75f);
-		CHECK(Near(sized.Find(big.id)->size, 1.75f));
-		CHECK(Marks::Inside({ 0, 0, 0 }, { 130, 0, 0 }, Marks::Reach(*sized.Find(big.id), r)));
-		CHECK(!Marks::Inside({ 0, 0, 0 }, { 150, 0, 0 }, Marks::Reach(*sized.Find(big.id), r)));  // 80 x 1.75 = 140
-		sized.Add({ 10, 0, 0 }, 1, r, 0, 1.2f);                                                   // a smaller spell refreshes it: it keeps its size
-		CHECK(Near(sized.Find(big.id)->size, 1.75f));
-		CHECK(Near(sized.Find(sized.Add({ 900, 0, 0 }, 1, r, 0, 9.0f).id)->size, 2.0f));
-		CHECK(Near(sized.Find(sized.Add({ 1900, 0, 0 }, 1, r, 0, std::nanf("")).id)->size, 1.0f));
-		CHECK(Near(sized.Find(sized.Add({ 2900, 0, 0 }, 3, r).id)->size, 1.0f));                        // a shock mark, at the default size
-		CHECK(Near(Marks::Reach(*sized.Find(sized.Add({ 3900, 0, 0 }, 2, r, 0, 0.3f).id), r), 80.0f));  // never smaller than 1
+		// a mark the pool lost reads NaN: the check fails, and nothing is read through a missing mark
+		const auto sizeOf = [&sized](auto a_id) {
+			const auto* m = sized.Find(a_id);
+			return m ? m->size : std::nanf("");
+		};
+		const auto reachOf = [&sized, &r](auto a_id) {
+			const auto* m = sized.Find(a_id);
+			return m ? Marks::Reach(*m, r) : std::nanf("");
+		};
+		const auto big = sized.Add({ 0, 0, 0 }, 1, r, 0, 1.75f);
+		CHECK(Near(sizeOf(big.id), 1.75f));
+		CHECK(Marks::Inside({ 0, 0, 0 }, { 130, 0, 0 }, reachOf(big.id)));
+		CHECK(sized.Find(big.id) && !Marks::Inside({ 0, 0, 0 }, { 150, 0, 0 }, reachOf(big.id)));  // 80 x 1.75 = 140
+		sized.Add({ 10, 0, 0 }, 1, r, 0, 1.2f);                                                    // a smaller spell refreshes it: it keeps its size
+		CHECK(Near(sizeOf(big.id), 1.75f));
+		CHECK(Near(sizeOf(sized.Add({ 900, 0, 0 }, 1, r, 0, 9.0f).id), 2.0f));
+		CHECK(Near(sizeOf(sized.Add({ 1900, 0, 0 }, 1, r, 0, std::nanf("")).id), 1.0f));
+		CHECK(Near(sizeOf(sized.Add({ 2900, 0, 0 }, 3, r).id), 1.0f));             // a shock mark, at the default size
+		CHECK(Near(reachOf(sized.Add({ 3900, 0, 0 }, 2, r, 0, 0.3f).id), 80.0f));  // never smaller than 1
 
 		// the cap: full, the OLDEST ends first
 		Marks::Pool                capped;
@@ -1556,6 +1565,11 @@ int main(int argc, char** argv)
 		// closed before it is judged: the last buffered bytes are written (and can fail) only at the close
 		out.close();
 		return out ? 0 : 1;
+	}
+	// the old way to write the Advanced Settings file is gone: refused, never run as the tests with the file left unwritten
+	if (argc > 1 && std::string_view(argv[1]) == "--write-advanced") {
+		std::fprintf(stderr, "--write-advanced is gone: run the tests with ADVANCED_DEFAULTS_WRITE=1 to write the Advanced Settings file\n");
+		return 2;
 	}
 	Gains();
 	HeatBar();
