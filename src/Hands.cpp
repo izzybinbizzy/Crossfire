@@ -112,8 +112,9 @@ namespace Plugin
 				if (a_seen.noCutoff && now == a_seen.cutoff.written) {
 					LightWords::ClearCutoff(a_seen.light.get());
 				} else if (now == a_seen.cutoff.written) {
-					// another writer's cutoff since ours is theirs: left exactly as they wrote it (SetCutoff would clamp a 1 to 0.99)
-					LightWords::SetCutoff(a_seen.light.get(), a_seen.cutoff.Restore(now));
+					// the word still ours: the light's own cutoff back exactly (a 0.005 of another mod's is not clamped); another writer's
+					// cutoff since ours is theirs and is left as they wrote it
+					LightWords::RestoreCutoff(a_seen.light.get(), a_seen.cutoff.Restore(now));
 				}
 			}
 		}

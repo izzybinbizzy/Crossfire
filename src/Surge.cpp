@@ -616,8 +616,10 @@ namespace Plugin
 				}
 				const auto shooter = proj->GetProjectileRuntimeData().shooter.native_handle();
 				const auto it = std::ranges::find(a_growing, shooter, &EnemyGrowth::handle);
+				// its shooter not growing now: kept, but not grown (PutBack gives its model back), so it grows again with its shooter -
+				// its loaded 3D sends no second Load3D
 				if (it == a_growing.end()) {
-					return true;
+					return false;
 				}
 				if (auto* root = proj->Get3D()) {
 					const bool beam = proj->GetFormType() == RE::FormType::ProjectileBeam;

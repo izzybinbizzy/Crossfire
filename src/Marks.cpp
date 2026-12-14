@@ -50,6 +50,7 @@ namespace Plugin
 		std::atomic<std::uint32_t> gMade{ 0 }, gHurt{ 0 }, gAlive{ 0 };
 		std::atomic<float>         gSize{ 1.0f };      // the largest alive mark's size, for DevBench
 		std::atomic<float>         gMarkSize{ 1.0f };  // the size a mark left now takes, published by the pass for the hook
+		std::atomic<std::uint32_t> gCaptureGen{ 0 };   // the capture window's number: changed (under gNotedLock) at each open and close
 
 		// a shock mark's crackle: where it lies and when it crackles next (it has no hazard model to keep it alive)
 		struct MarkSparks
@@ -180,8 +181,9 @@ namespace Plugin
 
 		void ForgetImpacts()
 		{
-			gOpen = false;
 			std::scoped_lock lock(gNotedLock);
+			gOpen = false;
+			gCaptureGen.fetch_add(1, std::memory_order_relaxed);
 			gNoted.clear();
 			gLastNoted = nullptr;
 			gLastNotedFrom = 0;
@@ -202,7 +204,8 @@ namespace Plugin
 			return true;
 		}
 
-		void HurtAround(const std::vector<std::uint32_t>& a_ticked, const std::vector<Marks::Mark>& a_before, const Marks::Rules& a_r, const Settings& a_s,
+		void HurtAround(const std::vector<std::uint32_t>& a_ticked, const std::vector<Marks::Mark>& a_spanned, const std::vector<Marks::Mark>& a_before,
+			const Marks::Rules& a_r, const Settings& a_s,
 			bool a_surge, RE::PlayerCharacter* a_player)
 		{
 			auto* lists = RE::ProcessLists::GetSingleton();
@@ -228,10 +231,13 @@ namespace Plugin
 			}
 			hurtable.assign(actors.size(), -1);
 			for (const auto id : a_ticked) {
-				const auto* mark = gPool.Find(id);
-				if (!mark) {
-					const auto it = std::ranges::find(a_before, id, &Marks::Mark::id);
-					mark = it != a_before.end() ? &*it : nullptr;
+				// the mark as the tick found it: after the span's ageing, before this pass's impacts refreshed it (a bigger one must not
+				// widen a tick already due); a mark that ended in the span as it was before it
+				const Marks::Mark* mark = nullptr;
+				if (const auto it = std::ranges::find(a_spanned, id, &Marks::Mark::id); it != a_spanned.end()) {
+					mark = &*it;
+				} else if (const auto old = std::ranges::find(a_before, id, &Marks::Mark::id); old != a_before.end()) {
+					mark = &*old;
 				}
 				if (!mark) {
 					continue;
@@ -273,6 +279,8 @@ namespace Plugin
 		if (!a_projectile || !a_impact || !gOpen.load(std::memory_order_relaxed)) {
 			return;
 		}
+		// the capture window this impact is heard in: checked again under the lock before it is queued
+		const auto  window = gCaptureGen.load(std::memory_order_relaxed);
 		const auto& rd = a_projectile->GetProjectileRuntimeData();
 		if (!rd.spell || rd.shooter.native_handle() != gPlayerNative.load(std::memory_order_relaxed)) {
 			return;
@@ -289,6 +297,10 @@ namespace Plugin
 			}
 		}
 		std::scoped_lock lock(gNotedLock);
+		// a window closed (and drained) or opened again since: this impact belongs to none
+		if (window != gCaptureGen.load(std::memory_order_relaxed) || !gOpen.load(std::memory_order_relaxed)) {
+			return;
+		}
 		// a spray still on the same ground is handed back the impact it already holds: that is no new impact. A new projectile
 		// whose impact reuses a freed one's address is new
 		const auto from = a_projectile->GetFormID();
@@ -361,21 +373,34 @@ namespace Plugin
 		static std::vector<Marks::Mark> before;
 		before.assign(gPool.All().begin(), gPool.All().end());
 		gPool.AdvanceSpan(a_dt, r, ended, ticked);
+		static std::vector<Marks::Mark> spanned;
+		spanned.assign(gPool.All().begin(), gPool.All().end());
 		if (surge || (a_v.state == Heat::Meter::State::kBuilding && a_v.stage >= Heat::Stage::kOverheating)) {
 			gPlayerNative = player->GetHandle().native_handle();
-			// opening: a hook that raced the last closing may have left an impact behind
-			if (!gOpen.load(std::memory_order_relaxed)) {
-				ForgetImpacts();
-			}
-			gOpen = true;
 			// as big as the player's spells and their impacts are now (UpdateSurge ran earlier this frame: Meters.cpp's order)
 			const float size = a_s.spellGrowth && a_s.impactsGrow ? ImpactNow(a_s) : 1.0f;
+			// opening: a hook that raced the last closing may have left an impact behind; the new window's number and its first size
+			// are published before the hook may hear anything, so an impact is noted with this window's size or not at all
+			if (!gOpen.load(std::memory_order_relaxed)) {
+				ForgetImpacts();
+				{
+					std::scoped_lock lock(gNotedLock);
+					gCaptureGen.fetch_add(1, std::memory_order_relaxed);
+					gMarkSize = size;
+				}
+				gOpen = true;
+			}
 			Capture(player, r, size);
 			gMarkSize = size;  // the impacts landing before the next pass take this frame's size
 		} else {
 			// below Overheating nothing new is captured, and the hook hears nothing - but what it accepted while open still leaves its mark
 			if (gOpen.load(std::memory_order_relaxed)) {
-				gOpen = false;
+				{
+					// closed under the hook's lock: an impact the hook accepted after this enqueues no more (its window's number is gone)
+					std::scoped_lock lock(gNotedLock);
+					gOpen = false;
+					gCaptureGen.fetch_add(1, std::memory_order_relaxed);
+				}
 				const float size = a_s.spellGrowth && a_s.impactsGrow ? ImpactNow(a_s) : 1.0f;
 				Capture(player, r, size);
 				ForgetImpacts();
@@ -417,7 +442,7 @@ namespace Plugin
 			}
 		}
 		if (a_s.markHurt) {
-			HurtAround(ticked, before, r, a_s, surge, player);
+			HurtAround(ticked, spanned, before, r, a_s, surge, player);
 		}
 		gAlive = static_cast<std::uint32_t>(gPool.All().size());
 	}

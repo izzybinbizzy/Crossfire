@@ -60,6 +60,13 @@ namespace LightWords
 		std::memcpy(reinterpret_cast<std::byte*>(&a_light->GetLightRuntimeData()) + sizeof(std::uint32_t), &word, sizeof(word));
 	}
 
+	// a cutoff given back as the light had it before ours (another mod's 0.005 stays 0.005): the word exactly, never clamped
+	inline void RestoreCutoff(RE::NiLight* a_light, float a_cutoff) noexcept
+	{
+		const auto word = std::bit_cast<std::uint32_t>(a_cutoff);
+		std::memcpy(reinterpret_cast<std::byte*>(&a_light->GetLightRuntimeData()) + sizeof(std::uint32_t), &word, sizeof(word));
+	}
+
 	// a cutoff of exactly 1 is none of the light's own (Light Limit Fix draws it at 0.05): given back as it was, never clamped
 	inline constexpr float kNoCutoff = 1.0f, kNoCutoffDrawn = 0.05f;
 	inline void            ClearCutoff(RE::NiLight* a_light) noexcept

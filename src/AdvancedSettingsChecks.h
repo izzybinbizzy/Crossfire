@@ -322,13 +322,21 @@ namespace AdvancedSettingsChecks
 		if (Detail::EnvSet("ADVANCED_DEFAULTS_WRITE")) {
 			std::error_code ec;
 			std::filesystem::create_directories(a_folder, ec);
-			Detail::Put(path, want);
+			// written as the plugin writes it, and judged: a file that could not be written fails here, even one that already matched
+			ADVANCED_CHECK(SettingsFile::WriteText(path, want, false) == 0);
 		}
 		ADVANCED_CHECK(std::filesystem::exists(path));
-		// a Windows checkout writes the shipped file with CRLF: the line ends are taken out before the text is compared, as the menu
-		// file's check does; every other byte stays compared exactly
-		auto got = Detail::FileText(path);
-		std::erase(got, '\r');
+		// a Windows checkout writes the shipped file with CRLF: each CRLF pair becomes LF before the text is compared, as the game's
+		// reader takes line ends; a lone carriage return (inside a key) stays and fails the compare
+		const auto  raw = Detail::FileText(path);
+		std::string got;
+		got.reserve(raw.size());
+		for (std::size_t i = 0; i < raw.size(); ++i) {
+			if (raw[i] == '\r' && i + 1 < raw.size() && raw[i + 1] == '\n') {
+				continue;
+			}
+			got.push_back(raw[i]);
+		}
 		ADVANCED_CHECK(got == want);
 	}
 

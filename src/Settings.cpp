@@ -104,6 +104,12 @@ namespace Plugin
 			if (r.customRead) {
 				files.custom = SettingsText::CustomOver(r.customText, files.values);
 			}
+			// a line clamped back onto the shipped default is still the player's own: no preset goes over it
+			for (std::size_t i = 0; i < r.clamped.size() && i < files.custom.size(); ++i) {
+				if (r.clamped[i]) {
+					files.custom[i] = true;
+				}
+			}
 			// the shared reader counts both files' values together: the Custom file's are taken out, so each file's count reads alone
 			const auto fromCustom = static_cast<std::size_t>(std::ranges::count(files.custom, true));
 			SKSE::log::info("advanced settings: {} of {} value(s) read from {}{}; the Custom file sets {}", r.read - std::min(r.read, fromCustom),
@@ -213,9 +219,14 @@ namespace Plugin
 	{
 		// the disk read outside the lock (the main thread takes it every frame); set straight into the one copy under it, so
 		// a change made meanwhile on another thread is not lost
+		// one reload at a time (the menu's and DevBench's): an older read can never be published over a newer one
+		static std::mutex reloading;
+		std::scoped_lock  one(reloading);
 		// the numbers as the read begins: one changed meanwhile (DevBench, a menu edit) is kept over the file's
-		const auto before = [] {
+		std::size_t beforePreset = 0;
+		const auto  before = [&] {
 			std::lock_guard lock(gLock);
+			beforePreset = static_cast<std::size_t>(gSettings.preset);
 			return SettingsText::KnobValues(gSettings);
 		}();
 		const auto      files = ReadAdvancedFiles(true);
@@ -230,8 +241,14 @@ namespace Plugin
 		}
 		auto       values = SettingsText::WithPreset(files.values, files.custom, static_cast<std::size_t>(gSettings.preset));
 		const auto now = SettingsText::KnobValues(gSettings);
+		// a preset picked during the read changed knobs too: those are the preset's (worked out again above on the new files), and
+		// only a knob the pick alone does not explain is a direct edit kept over the file's
+		const bool picked = static_cast<std::size_t>(gSettings.preset) != beforePreset;
+		const auto byPick =
+			picked ? SettingsText::WithPreset(gFiles.values, gFiles.custom, static_cast<std::size_t>(gSettings.preset)) : decltype(values){};
 		for (std::size_t i = 0; i < values.size() && i < now.size() && i < before.size(); ++i) {
-			if (now[i] != before[i]) {
+			const bool fromPick = picked && i < byPick.size() && now[i] == byPick[i];
+			if (now[i] != before[i] && !fromPick) {
 				values[i] = now[i];
 			}
 		}

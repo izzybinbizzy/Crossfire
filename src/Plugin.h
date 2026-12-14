@@ -31,7 +31,8 @@ namespace Plugin
 	void LoadSettings();
 	bool ReloadAdvanced();  // the Advanced Settings file and the Custom file read again (a hand edit while the game runs)
 	void SaveSettings();
-	// Crossfire.ini was there at the start and could not be read whole: the defaults run and nothing is saved over it
+	// Crossfire.ini was there at the start and could not be read whole: nothing is saved over it. A damaged file's values that
+	// could still be read are used (the rest stay at their defaults) - the menu says saves are held, not that the file was ignored
 	[[nodiscard]] bool MenuFileUnread() noexcept;
 	// the Advanced Settings file or its Custom file could not be read at the last read (the start, or the menu's button)
 	[[nodiscard]] bool AdvancedFilesUnread();
@@ -89,7 +90,7 @@ namespace Plugin
 	void                        PlayerBeganCast() noexcept;         // any thread: her hand began or fired a spell
 	[[nodiscard]] std::uint32_t PlayerCastsNow() noexcept;          // any thread: how many so far (a retry waits for the next one, never for a clock)
 	[[nodiscard]] std::uint32_t MeterFrames() noexcept;             // any thread: the frames the pass has run (DevBench: none on a cold mod)
-	void                        NoteActorLeft(RE::FormID a_actor);  // any thread: an actor left combat or died (an enemy's meter is asked about it)
+	void                        NoteActorLeft(RE::FormID a_actor);  // any thread: an actor left combat or died (wakes the pass, which asks every enemy meter)
 	struct FrameCost
 	{
 		float usAvg{ 0.0f }, usMax{ 0.0f };  // the whole mod's time a frame on the main thread, microseconds (about the last 20 frames; the worst since the game was loaded)

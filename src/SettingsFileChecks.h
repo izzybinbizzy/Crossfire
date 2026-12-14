@@ -124,13 +124,18 @@ namespace SettingsFileChecks
 			// plain text one byte past the cap (no zero bytes, which would be refused as no text anyway): only the size can refuse it
 			std::ofstream     out(folder / "huge.ini", std::ios::binary);
 			const std::string block(std::size_t{ 1 } << 20, 'a');
-			for (std::uintmax_t written = 0; written <= kCap; written += block.size()) {
+			for (std::uintmax_t written = 0; out && written <= kCap; written += block.size()) {
 				out.write(block.data(), static_cast<std::streamsize>((std::min)(static_cast<std::uintmax_t>(block.size()), kCap + 1 - written)));
 			}
+			out.close();
+			// a fixture that could not be written is a failed check, never a throw past the cleanup below
+			SETTINGSFILE_CHECK(static_cast<bool>(out));
 		}
-		const auto huge = SettingsFile::Whole(folder / "huge.ini");
+		const auto      huge = SettingsFile::Whole(folder / "huge.ini");
+		std::error_code sizeError;
+		const auto      hugeSize = std::filesystem::file_size(folder / "huge.ini", sizeError);
 		// refused for its size and nothing else (the reader's own words for it)
-		SETTINGSFILE_CHECK(std::filesystem::file_size(folder / "huge.ini") == kCap + 1 && huge.state == State::kUnreadable &&
+		SETTINGSFILE_CHECK(!sizeError && hugeSize == kCap + 1 && huge.state == State::kUnreadable &&
 						   huge.why.find("larger than 16 MB") != std::string_view::npos);
 		// a text written whole: the bytes as they are, or each line end as two bytes in text mode; a folder that is not there gives the
 		// failed step's cause, never 0
@@ -151,13 +156,15 @@ namespace SettingsFileChecks
 						   !std::filesystem::exists(folder / "toolong.ini"));
 		// over a file already there: replaced whole, and no staging file of the write is left beside it
 		{
-			const bool first = SettingsFile::WriteText(folder / "again.ini", "A=1\n", false) == 0;
-			const bool second = SettingsFile::WriteText(folder / "again.ini", "B=2\n", false) == 0;
-			bool       leftover = false;
-			for (const auto& entry : std::filesystem::directory_iterator(folder, ec)) {
+			const bool      first = SettingsFile::WriteText(folder / "again.ini", "A=1\n", false) == 0;
+			const bool      second = SettingsFile::WriteText(folder / "again.ini", "B=2\n", false) == 0;
+			bool            leftover = false;
+			std::error_code scan;
+			for (const auto& entry : std::filesystem::directory_iterator(folder, scan)) {
 				leftover = leftover || entry.path().filename().wstring().starts_with(L"again.ini.writing.");
 			}
-			SETTINGSFILE_CHECK(first && second && bytesOf(folder / "again.ini") == "B=2\n" && !leftover);
+			// a folder that could not be listed proves nothing about staging files: the check fails
+			SETTINGSFILE_CHECK(first && second && bytesOf(folder / "again.ini") == "B=2\n" && !scan && !leftover);
 		}
 		// a write that must not replace (a_replace false) onto a file already there fails, and the file keeps its bytes
 		SETTINGSFILE_CHECK(SettingsFile::WriteText(folder / "again.ini", "C=3\n", false, false) != 0 && bytesOf(folder / "again.ini") == "B=2\n");

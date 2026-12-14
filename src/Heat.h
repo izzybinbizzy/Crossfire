@@ -359,6 +359,12 @@ namespace Heat
 				_heat = 0.0f;
 			}
 			_sinceCast += dt;
+			// the step's cooling may open the gate: Surge starts on the bar as it stood, before the step's drain takes it below full
+			// (a step that ends just past the grace would otherwise drain first)
+			StartIfLet(a_t);
+			if (_state != State::kBuilding) {
+				return;
+			}
 			if (_sinceCast > std::max(a_t.grace, 0.0f)) {
 				const float drop = std::max(a_t.drain, 0.0f) * std::min(dt, _sinceCast - std::max(a_t.grace, 0.0f));
 				for (auto& c : _charge) {
@@ -434,6 +440,10 @@ namespace Heat
 			}
 			if (const float red = SecondsToRedLine(a_t); red > 0.0f) {
 				wait = std::min(wait, red);
+			}
+			// the red-zone mark the meter shows (redZone) ends when the cooling crosses the red line, whether or not Surge waits on it
+			if (const float red = BandOf(a_t).red; red > 0.0f && _heat > red && k > 0.0f) {
+				wait = std::min(wait, std::log(_heat / red) / k + 1e-4f);
 			}
 			return std::max(wait, 0.0f);
 		}

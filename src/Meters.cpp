@@ -46,6 +46,7 @@ namespace Plugin
 			RE::FormID actor{ 0 };  // a form id: the event's thread makes no handle
 			RE::FormID item{ 0 };   // a form id too: a spell made at run time may be gone by the frame that reads it
 			bool       dual{ false };
+			bool       handsUnread{ false };  // the event came off the main thread: the pass reads the hands
 		};
 
 		// the main thread's: the pass asks the game about these actors, so no other thread may ever wait on them
@@ -77,9 +78,8 @@ namespace Plugin
 			}
 		}
 
-		std::mutex              gInLock;  // what other threads hand the pass; no game call is made under it
-		std::vector<Cast>       gCasts;
-		std::vector<RE::FormID> gLeft;  // actors who left combat or died since the last frame
+		std::mutex        gInLock;  // what other threads hand the pass; no game call is made under it
+		std::vector<Cast> gCasts;
 
 		std::atomic<bool>          gKey{ false };
 		std::atomic<bool>          gKeyHeld{ false };
@@ -109,10 +109,9 @@ namespace Plugin
 		std::unordered_map<RE::FormID, Published> gEnemyNow;        // by the actor's form id, as gEnemies
 		bool                                      gWasOn{ false };  // main thread: the mod ran last frame
 		// main thread: the bar's state and readiness the sounds last heard (Cues.cpp), so each plays once at its change
-		Heat::Meter::State      gCueState{ Heat::Meter::State::kBuilding };
-		bool                    gCueReady{ false };
-		std::vector<Cast>       gCastsNow;  // main thread: this frame's casts, swapped out of gCasts
-		std::vector<RE::FormID> gLeftNow;   // main thread: the same for gLeft
+		Heat::Meter::State gCueState{ Heat::Meter::State::kBuilding };
+		bool               gCueReady{ false };
+		std::vector<Cast>  gCastsNow;  // main thread: this frame's casts, swapped out of gCasts
 
 		// updated in place, so a frame with the same enemies as the last allocates nothing
 		void PublishCharges(float a_player, float a_bonus, const Heat::Tuning& a_enemyTuning)
@@ -320,22 +319,24 @@ namespace Plugin
 		}
 		// nobody else's cast wakes a cold mod unless their spells build heat - and nobody else's is looked up
 		const bool player = a_caster->IsPlayerRef();
-		if (!player && !gEnemiesOn.load(std::memory_order_relaxed)) {
+		// the switches as last published by the settings, not only as the pass last read them: Enemies turned on just before a
+		// cast counts it; nothing is queued while Crossfire is off (the pass that switches it on keeps what came after)
+		const auto& s = ConfigNow();
+		if (!s.enabled || (!player && !gEnemiesOn.load(std::memory_order_relaxed) && !s.enemies)) {
 			return;
 		}
-		const auto* item = RE::TESForm::LookupByID<RE::MagicItem>(a_spell);
-		if (!item) {
-			return;
-		}
-		bool dual = false;
-		for (std::size_t i = 0; i < 2; ++i) {
+		// the hands are read here only on the main thread (the cast's own moment, dual or not); an event from any other thread
+		// hands on ids alone and the pass reads the hands (src/Meters.cpp, the casts' loop) - game objects stay on the main thread
+		const bool main = Crossfire::OnMainThread();
+		bool       dual = false;
+		for (std::size_t i = 0; main && i < 2; ++i) {
 			const auto* caster = HandCaster(a_caster, i);
 			dual = dual || (caster && caster->GetIsDualCasting());
 		}
 		{
 			std::lock_guard lock(gInLock);
 			if (gCasts.size() < 256) {
-				gCasts.push_back({ a_caster->GetFormID(), a_spell, dual });
+				gCasts.push_back({ a_caster->GetFormID(), a_spell, dual, !main });
 			}
 		}
 		if (player) {
@@ -345,14 +346,11 @@ namespace Plugin
 		}
 	}
 
-	void NoteActorLeft(RE::FormID a_actor)
+	void NoteActorLeft(RE::FormID)
 	{
-		if (!gEnemiesAny.load(std::memory_order_relaxed)) {
-			return;
-		}
-		std::lock_guard lock(gInLock);
-		if (gLeft.size() < 64) {
-			gLeft.push_back(a_actor);
+		// the next pass asks every tracked enemy whether it still heats (Heats), so the event only has to wake it
+		if (gEnemiesAny.load(std::memory_order_relaxed)) {
+			WakeMeters();
 		}
 	}
 
@@ -394,6 +392,10 @@ namespace Plugin
 
 	void PressSurgeKey()
 	{
+		// nothing is taken while Crossfire is off: a press then would fire Surge the moment it is switched on
+		if (!ConfigNow().enabled) {
+			return;
+		}
 		gKey = true;
 		WakeMeters();
 	}
@@ -470,12 +472,23 @@ namespace Plugin
 			const float charge = on ? gBenchCharge.load() : -1.0f;
 			const int   stage = on ? gBenchStage.load() : -1;
 			const bool  hold = on && gBenchHold.load();
+			// switched on: the casts and the key taken since are the new session's (OnCast and PressSurgeKey take nothing while
+			// Crossfire is off), so they reach this first pass
+			std::vector<Cast> taken;
+			const bool        key = on && gKey.load();
+			if (on) {
+				std::lock_guard lock(gInLock);
+				taken.swap(gCasts);
+			}
 			ReleaseAll();
 			if (on) {
 				gBenchHeat = heat;
 				gBenchCharge = charge;
 				gBenchStage = stage;
 				gBenchHold = hold;
+				gKey = key;
+				std::lock_guard lock(gInLock);
+				gCasts.swap(taken);
 			}
 		}
 		if (!on) {
@@ -504,11 +517,9 @@ namespace Plugin
 		bool focusing = false;
 		{
 			gCastsNow.clear();
-			gLeftNow.clear();
 			{
 				std::lock_guard lock(gInLock);
 				gCastsNow.swap(gCasts);
-				gLeftNow.swap(gLeft);
 			}
 			const ::FrameCost::Scope cost{ 0, "the bars: casts, held spells, the key, the clocks" };
 			// the time slept passes BEFORE this frame's casts, key and bench land: a cast made now is not cooled by the second
@@ -530,11 +541,16 @@ namespace Plugin
 				if (!Counts(info, s)) {
 					continue;
 				}
+				bool dual = c.dual;
+				for (std::size_t i = 0; c.handsUnread && actor && i < 2; ++i) {
+					const auto* caster = HandCaster(actor, i);
+					dual = dual || (caster && caster->GetIsDualCasting());
+				}
 				// every counted cast makes sure its caster has a meter; a held spell builds Heat while it is held (Held, below), not here
 				if (auto* track = TrackOf(actor, s); track && !info.held) {
-					track->meter.Cast(track == &gPlayer ? t : enemyTuning, info.school, CostOf(item, actor), info.element, c.dual);
+					track->meter.Cast(track == &gPlayer ? t : enemyTuning, info.school, CostOf(item, actor), info.element, dual);
 					if (s.debugLog && track == &gPlayer) {
-						SKSE::log::info("cast {} ({}{}): charge {:.0f}, heat {:.0f}, {}", item->GetName(), Heat::SchoolName(info.school), c.dual ? ", dual" : "",
+						SKSE::log::info("cast {} ({}{}): charge {:.0f}, heat {:.0f}, {}", item->GetName(), Heat::SchoolName(info.school), dual ? ", dual" : "",
 							gPlayer.meter.Charge(t), gPlayer.meter.HeatNow(), Heat::StageName(gPlayer.meter.StageNow(t)));
 					}
 				}
@@ -599,7 +615,7 @@ namespace Plugin
 				}
 				// one no longer hostile (calmed, yielded, made a follower) or dead loses its meter before anything of this frame is charged
 				// to it, so its spells stop taking the bonus (Multiplier). Asked of every tracked enemy each pass of the meters, not only
-				// after a combat or death event (those still wake the pass, gLeft): a change of side can come without one
+				// after a combat or death event (those still wake the pass): a change of side can come without one
 				if (!Heats(actor, s)) {
 					it = gEnemies.erase(it);
 					continue;
@@ -768,7 +784,6 @@ namespace Plugin
 		{
 			std::lock_guard lock(gInLock);
 			gCasts.clear();
-			gLeft.clear();
 		}
 		gPlayerBonus = 1.0f;
 		gPlayerCharge = 0.0f;

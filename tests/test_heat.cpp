@@ -1519,6 +1519,8 @@ int main(int argc, char** argv)
 	if (argc > 2 && std::string_view(argv[1]) == "--write-menu") {
 		std::ofstream out(argv[2], std::ios::binary | std::ios::trunc);
 		Plugin::SettingsText::WriteMenu(out, Plugin::Settings{});
+		// closed before it is judged: the last buffered bytes are written (and can fail) only at the close
+		out.close();
 		return out ? 0 : 1;
 	}
 	Gains();

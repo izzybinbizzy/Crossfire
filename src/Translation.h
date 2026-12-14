@@ -119,6 +119,11 @@ namespace Translation
 				found.tooBig = true;
 				return found;
 			}
+			// UTF-16 comes in two-byte units: a file with a stray last byte is no whole file of them, and is not imported
+			if (found.bytes % sizeof(char16_t) != 0) {
+				found.shortRead = true;
+				return found;
+			}
 			// the whole file in one read: the log's scan and the import walk the same units, so the log describes what is imported
 			std::u16string all(static_cast<std::size_t>(found.bytes / sizeof(char16_t)), u'\0');
 			std::uint64_t  got = 0;
@@ -492,7 +497,8 @@ namespace Translation
 
 	// a page or section name for SKSE Menu Framework: the line in the reader's language with a slash it brings marked
 	// (TranslationText::MenuName), so a translated name never splits into two menu levels
-	inline std::string MenuName(const char* a_english) { return TranslationText::MenuName(a_english, T(a_english)); }
+	// read as plain text: a name is a label, never a format, so a translation's literal percent sign is kept
+	inline std::string MenuName(const char* a_english) { return TranslationText::MenuName(a_english, T(a_english, Shown::kText)); }
 
 	inline const char* Detail::Resolve(State& a_state, std::string_view a_key)
 	{
