@@ -14,6 +14,7 @@
 #include "Surge.h"
 #include "Marks.h"
 #include "LightCurve.h"
+#include "TranslationText.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1479,17 +1480,25 @@ namespace
 		for (const float peak : { 0.5f, 2.2f, 4.0f }) {
 			const auto flash = LightCurve::FlashKeys(peak);
 			float      worst = 0.0f;
+			bool       finite = true;
 			for (float t = 0.0f; t <= LightCurve::kLife; t += 0.005f) {
-				worst = std::max(worst, std::fabs(LightCurve::At(flash, t) - peak * LightCurve::Flash(t)));
+				const float off = std::fabs(LightCurve::At(flash, t) - peak * LightCurve::Flash(t));
+				finite = finite && std::isfinite(off);
+				worst = std::max(worst, off);
 			}
+			CHECK(finite);
 			CHECK(worst <= 0.05f * peak);
 			CHECK(Near(flash.front().value, 0.0f) && Near(flash.back().value, 0.0f) && Near(LightCurve::At(flash, 0.1f), peak));
 			for (const float life : { 0.8f, 2.5f, 10.0f }) {
 				const auto glow = LightCurve::GlowKeys(peak, life);
 				float      w = 0.0f;
+				bool       glowFinite = true;
 				for (float t = 0.0f; t <= life; t += life / 400.0f) {
-					w = std::max(w, std::fabs(LightCurve::At(glow, t) - peak * LightCurve::Glow(t, life)));
+					const float off = std::fabs(LightCurve::At(glow, t) - peak * LightCurve::Glow(t, life));
+					glowFinite = glowFinite && std::isfinite(off);
+					w = std::max(w, off);
 				}
+				CHECK(glowFinite);
 				CHECK(w <= 0.05f * peak);
 				CHECK(Near(glow.front().value, peak) && Near(glow.back().value, 0.0f));
 			}
@@ -1523,6 +1532,12 @@ int main(int argc, char** argv)
 	Random();
 	Advancing();
 	LightKeys();
+	// a translation guessed to be plain text never brings a printf conversion, the space flag's included; a label shown as text
+	// keeps its literal percent
+	CHECK(!TranslationText::Usable("% d items", "% d und % d Dinge"));
+	CHECK(!TranslationText::Usable("Ready", "Bereit % d"));
+	CHECK(TranslationText::Usable("100% sure", "100 % sicher", TranslationText::Shown::kText));
+	CHECK(TranslationText::Usable("Ready", "Bereit"));
 	Counting();
 	SlowMagicka();
 	HandLights();

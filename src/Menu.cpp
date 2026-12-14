@@ -431,7 +431,9 @@ namespace Plugin
 				static_cast<void>(ReloadAdvanced());
 			}
 			Tip("After editing either file while the game runs.");
-			if (AdvancedFilesUnread()) {
+			if (AdvancedFilesKeptOld()) {
+				ImGuiMCP::TextWrapped("%s", T("An advanced settings file could not be read again, so the numbers in use before stay; Crossfire.log names it. Fix or delete that file, then read the files again.", Translation::Shown::kText));
+			} else if (AdvancedFilesUnread()) {
 				ImGuiMCP::TextWrapped("%s", T("An advanced settings file could not be read, so its numbers are not in use; Crossfire.log names it. Fix or delete that file, then read the files again.", Translation::Shown::kText));
 			}
 			if (Crossfire::ClashSaveFailed()) {

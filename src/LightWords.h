@@ -60,6 +60,14 @@ namespace LightWords
 		std::memcpy(reinterpret_cast<std::byte*>(&a_light->GetLightRuntimeData()) + sizeof(std::uint32_t), &word, sizeof(word));
 	}
 
+	// a cutoff of exactly 1 is none of the light's own (Light Limit Fix draws it at 0.05): given back as it was, never clamped
+	inline constexpr float kNoCutoff = 1.0f, kNoCutoffDrawn = 0.05f;
+	inline void            ClearCutoff(RE::NiLight* a_light) noexcept
+	{
+		const auto word = std::bit_cast<std::uint32_t>(kNoCutoff);
+		std::memcpy(reinterpret_cast<std::byte*>(&a_light->GetLightRuntimeData()) + sizeof(std::uint32_t), &word, sizeof(word));
+	}
+
 	[[nodiscard]] inline RE::ShadowSceneNode* Scene() { return RE::BSShaderManager::State::GetSingleton().shadowSceneNode[0]; }
 
 	// ReLight's master-and-clone (ReLight by Truman, github.com/TrumanGIT/ReLight, GPL-3.0-or-later, with his permission): a light

@@ -35,6 +35,7 @@ namespace Plugin
 	[[nodiscard]] bool MenuFileUnread() noexcept;
 	// the Advanced Settings file or its Custom file could not be read at the last read (the start, or the menu's button)
 	[[nodiscard]] bool AdvancedFilesUnread();
+	[[nodiscard]] bool AdvancedFilesKeptOld();  // ... and it was a reload while the game ran: the numbers in use before stay
 	// the last save of Crossfire.ini failed (Crossfire.log says why)
 	[[nodiscard]] bool SaveFailed() noexcept;
 
@@ -98,10 +99,11 @@ namespace Plugin
 	[[nodiscard]] float     Multiplier(RE::Actor* a_caster, const RE::MagicItem* a_item, const RE::EffectSetting* a_effect);  // any thread
 	// a_text staged in a file of its own, then moved in whole (a crash mid-write cannot leave half a file); false and logged on failure
 	bool WriteWhole(const std::filesystem::path& a_path, std::string_view a_text, std::ios::openmode a_mode);
-	void ReleaseAll();               // the meters reset and every light, art and mark of ours let go
-	void ResetAll();                 // a game is loading
-	void PressSurgeKey();            // any thread: the key went down (acted on next frame, if the game is not in a menu)
-	void HoldSurgeKey(bool a_down);  // any thread: the key held or let go (the focus gate)
+	void ReleaseAll();                    // the meters reset and every light, art and mark of ours let go
+	void ResetAll();                      // a game is loading
+	void PressSurgeKey();                 // any thread: the key went down (acted on next frame, if the game is not in a menu)
+	void HoldSurgeKey(bool a_down);       // any thread: the key held or let go (the focus gate)
+	void BenchHoldSurgeKey(bool a_down);  // any thread: DevBench holds the key or lets it go (kept apart from the real key)
 	// the bench (DevBench, the Debug page): the player's bars, on the next frame
 	void BenchSetCharge(float a_charge);
 	void BenchSetHeat(float a_heat);

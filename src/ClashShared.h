@@ -151,8 +151,8 @@ namespace Crossfire
 	void                      ClearLights();                // a load, or the clashes reset: every light let go
 	[[nodiscard]] std::size_t LightsLit();
 	// DevBench's look at a design: a look's (or a pair's) design played a_ahead in front of the player and a_up above her
-	// feet, turned to her heading and tinted as a clash would; queued for the main thread. False: no such look
-	bool ShowDesign(std::string_view a_look, std::string_view a_pair, std::optional<Core::Rgb> a_color, float a_ahead, float a_up,
+	// feet, turned to her heading and tinted as a clash would; queued for the main thread. The answer: empty when queued, else why not
+	[[nodiscard]] std::string ShowDesign(std::string_view a_look, std::string_view a_pair, std::optional<Core::Rgb> a_color, float a_ahead, float a_up,
 		float a_size = 1.0f);  // a_size: the design's size, as Core::DesignSize gives a clash one
 
 	// ------------------------------------------------------------------ ClashStruggle.cpp: streams that lock (main thread)

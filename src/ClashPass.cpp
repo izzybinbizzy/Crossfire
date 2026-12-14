@@ -447,7 +447,7 @@ namespace Crossfire
 
 		BurstResult ShowBurst(RE::Projectile* a_p, const RE::BGSProjectile* a_base, const Info& a_info, Vec3 a_at, std::uint64_t a_pair,
 			const Core::Config& a_cfg, const Info* a_also = nullptr, bool a_design = true, float a_size = 1.0f, float a_back = 1.0f,
-			bool a_pairArt = false)
+			bool a_pairArt = false, bool a_allowed = false)
 		{
 			auto*       explosion = BurstOf(a_p, a_base, a_info.element, a_cfg);
 			const char* model = !explosion && a_cfg.standInBursts ? StandInModel(a_info.element) : nullptr;
@@ -455,7 +455,8 @@ namespace Crossfire
 			const char* art = designs ? ClashArt(a_info.look) : nullptr;
 			const char* also = designs && a_also && a_also->look != a_info.look ? ClashArt(a_also->look) : nullptr;
 			// a_pairArt: the pair's own design will play (ShowPair), so this clash has something to show with no other art at all
-			if ((!explosion && !model && !art && !also && !a_pairArt) || !gBursts.Allow(a_pair)) {
+			// a_allowed: this clash's burst was let through already (the first projectile's, which placed nothing)
+			if ((!explosion && !model && !art && !also && !a_pairArt) || (!a_allowed && !gBursts.Allow(a_pair))) {
 				return {};
 			}
 			bool shown = false;
@@ -471,7 +472,7 @@ namespace Crossfire
 			Arrive(first, LightOf(&a_info), ground, scale, true, a_back);
 			// one light a clash: the second family's design is tinted but casts none
 			auto* second = ModelHere(also, a_at, scale, a_p, heading);
-			Arrive(second, LightOf(a_also), ground, scale, !art, a_back);
+			Arrive(second, LightOf(a_also), ground, scale, !first, a_back);
 			return { true, shown || first || second };
 		}
 
@@ -541,9 +542,9 @@ namespace Crossfire
 				if (a_cfg.groundSurfaces) {
 					const auto  surface = Core::SurfaceDesignOf(Core::SurfaceOf(h.material), look.look);
 					const char* art = !surface.any ? nullptr : (surface.steam ? PairArtFor(look.look, "Steam", false) : ClashArt(surface.look));
-					// one light a hit: the surface's answer casts one only when the spell's own burst is off
+					// one light a hit: the surface's answer casts one only when the spell's own burst placed nothing
 					auto* shown = ModelHere(art, at, scale, nullptr, heading);
-					ArriveSurface(shown, surface.color, ground, scale, !spellBurst);
+					ArriveSurface(shown, surface.color, ground, scale, !placed);
 					placed = placed || shown != nullptr;
 				}
 				// only a hit that placed something spends the budget and starts its projectile's throttle
@@ -591,7 +592,7 @@ namespace Crossfire
 		// true when it burst where it went
 		// a_also: the other projectile's look, when it dies in the same clash (one burst shows both designs)
 		BurstResult Settle(Entry& a_e, bool a_kill, float a_before, float a_after, Vec3 a_at, std::uint64_t a_pair, const Core::Config& a_cfg, float a_size,
-			const Info* a_also = nullptr, float a_back = 1.0f, bool a_pairArt = false, bool a_quiet = false)
+			const Info* a_also = nullptr, float a_back = 1.0f, bool a_pairArt = false, bool a_quiet = false, bool a_allowed = false)
 		{
 			auto* p = a_e.ref.get();
 			if (a_e.ghost || !p) {
@@ -601,7 +602,7 @@ namespace Crossfire
 				// a_quiet: the other projectile's burst already carried both designs and took this pair's burst for the cooldown
 				// (Limiter::Allow is keyed by the pair) - one burst a clash, so this one shows nothing of its own
 				const auto burst = !a_quiet && a_cfg.explosions ?
-				                       ShowBurst(p, a_e.base, a_e.info, a_at, a_pair, a_cfg, a_also, true, a_size, a_back, a_pairArt) :
+				                       ShowBurst(p, a_e.base, a_e.info, a_at, a_pair, a_cfg, a_also, true, a_size, a_back, a_pairArt, a_allowed) :
 				                       BurstResult{};
 				KillEntry(a_e, gStats.destroyed);
 				return burst;
@@ -1175,7 +1176,7 @@ namespace Crossfire
 			const bool  pairArt = PairArtOf(a.info, b.info, cfg) != nullptr;
 			const auto  burstA = Settle(a, o.killA, sa, o.strengthA, c.touch.point, pair, cfg, size, o.killB ? &b.info : nullptr, back, pairArt);
 			const auto  burstB = Settle(b, o.killB, sb, o.strengthB, c.touch.point, pair, cfg, size, o.killA ? &a.info : nullptr, back, pairArt,
-				o.killA && o.killB && burstA.placed);
+				o.killA && o.killB && burstA.placed, o.killA && o.killB && burstA.allowed && !burstA.placed);
 			if (burstA.allowed || burstB.allowed) {
 				ShowPair(a.info, b.info, c.touch.point, at, !a.ghost && a.ref, a.dir, cfg, size);
 			}
@@ -1232,7 +1233,7 @@ namespace Crossfire
 		Arrive(a_shown, a_color, -100.0f, 1.0f, false);
 	}
 
-	bool ShowDesign(std::string_view a_look, std::string_view a_pair, std::optional<Core::Rgb> a_color, float a_ahead, float a_up, float a_size)
+	std::string ShowDesign(std::string_view a_look, std::string_view a_pair, std::optional<Core::Rgb> a_color, float a_ahead, float a_up, float a_size)
 	{
 		std::optional<Core::Look> look;
 		for (std::size_t l = 0; l < Core::kLooks; ++l) {
@@ -1243,9 +1244,18 @@ namespace Crossfire
 		auto* tasks = SKSE::GetTaskInterface();
 		// the art is looked up at data load: until then (and for a look or pair with no mesh) there is nothing to show
 		const float size = std::isfinite(a_size) && a_size > 0.0f ? std::clamp(a_size, 0.25f, 4.0f) : 1.0f;
-		if (!look || !ClashArtReady() || !tasks || !std::isfinite(a_ahead) || !std::isfinite(a_up) ||
-			!(a_pair.empty() ? ClashArt(*look) : PairArtFor(*look, a_pair, a_pair == "Resonance"))) {
-			return false;
+		if (!look) {
+			return "no such look '" + std::string(a_look) + "'";
+		}
+		if (!ClashArtReady()) {
+			return "the designs are not looked up yet (they are at data load)";
+		}
+		if (!tasks || !std::isfinite(a_ahead) || !std::isfinite(a_up)) {
+			return "no task interface, or ahead / up is not a number";
+		}
+		if (!(a_pair.empty() ? ClashArt(*look) : PairArtFor(*look, a_pair, a_pair == "Resonance"))) {
+			return a_pair.empty() ? "no design mesh for the look '" + std::string(a_look) + "'" :
+			                        "no design mesh for the pair '" + std::string(a_pair) + "' of '" + std::string(a_look) + "'";
 		}
 		tasks->AddTask([look = *look, pair = std::string(a_pair), a_color, a_ahead, a_up, size]() {
 			Safe::Guarded("a design shown for DevBench", [&] {
@@ -1265,6 +1275,6 @@ namespace Crossfire
 				Arrive(ModelHere(art, at, size, nullptr, heading), color, (std::max)(-a_up, -400.0f) / Scale(size), size, pair.empty());
 			});
 		});
-		return true;
+		return {};
 	}
 }

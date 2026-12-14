@@ -142,7 +142,7 @@ namespace Plugin
 			} else if (set == "key") {
 				PressSurgeKey();
 			} else if (set == "hold" && haveNumber) {
-				HoldSurgeKey(number != 0.0f);
+				BenchHoldSurgeKey(number != 0.0f);
 			} else if (set == "preset" && haveNumber && number >= 0.0f && number < static_cast<float>(std::size(SettingsText::kPresets))) {
 				ApplyPreset(static_cast<std::size_t>(number));
 			} else if (set == "visuals" && (text == "0" || text == "1")) {

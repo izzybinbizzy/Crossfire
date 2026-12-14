@@ -52,6 +52,8 @@ namespace FrameCost
 			s.usAvg.store(0.0f, std::memory_order_relaxed);
 			s.usMax.store(0.0f, std::memory_order_relaxed);
 			s.calls.store(0, std::memory_order_relaxed);
+			// a pass is listed again only once it has run in this game (each plugin's inspect lists a named slot)
+			s.name.store(nullptr, std::memory_order_relaxed);
 		}
 	}
 

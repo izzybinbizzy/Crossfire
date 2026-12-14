@@ -162,8 +162,10 @@ namespace Marks
 		void AdvanceSpan(float a_span, const Rules& a_r, std::vector<std::uint32_t>& a_ended, std::vector<std::uint32_t>& a_ticked)
 		{
 			float left = std::isfinite(a_span) ? std::clamp(a_span, 0.0f, 60.0f) : 0.0f;
+			// a step is at most one tick long: Advance gives a mark one tick per call, so a short tick still ticks each time due
+			const float tick = a_r.tick > 0.05f ? a_r.tick : 0.05f;
 			do {
-				const float step = (std::min)(left, 0.25f);
+				const float step = (std::min)({ left, 0.25f, tick });
 				Advance(step, a_r, a_ended, a_ticked);
 				left -= step;
 			} while (left > 0.0f && !_marks.empty());

@@ -253,6 +253,10 @@ namespace
 			ParseIni("[Effects]\nPairsLead = 1\n", lead, warned);
 			CHECK(lead.pairsLead && warned.empty());
 			CHECK(WriteSettings(lead).find("PairsLead") != std::string::npos);
+			// what is written reads back on
+			Config back;
+			ParseIni(WriteSettings(lead), back, warned);
+			CHECK(back.pairsLead && warned.empty());
 		}
 		// the absorbing caster is the design's second look: a fire bolt's design keeps its turn, the absorb bolt's turns round
 		CHECK(PairFromFirst(Look::kFire, Look::kAbsorb));
@@ -536,7 +540,10 @@ namespace
 		CHECK(asked == 3);
 		FindContacts(bodies, [&](std::size_t, std::size_t) { return true; }, 1, out);
 		CHECK(out.size() == 1);
-		NEAR(out[0].touch.t, 0.0f, 0);  // 1 and 3 overlap from the start: the earliest is kept
+		// 1 and 3 overlap from the start: the earliest is kept
+		if (!out.empty()) {
+			NEAR(out[0].touch.t, 0.0f, 0);
+		}
 		FindContacts(bodies, [&](std::size_t, std::size_t) { return true; }, 0, out);
 		CHECK(out.empty());
 		FindContacts(std::span<const Body>{}, [&](std::size_t, std::size_t) { return true; }, 10, out);
@@ -2079,18 +2086,25 @@ namespace
 			CHECK(sparks >= 15 && sparks <= 17);
 			CHECK(beats >= 7 && beats <= 9 && onBeat && beatGaps);
 		}
-		// no spark while one side is unseen
+		// no spark while one side is unseen: two like locks run seen to just before the first spark, then across it - both seen in
+		// one (it sparks), one side hidden in the other (none; three frames stay inside kGrace, so the lock goes on)
 		{
 			StruggleConfig k;
 			k.maxTime = 0;
-			Struggle s = Locked(k);
+			Struggle seen = Locked(k);
+			Struggle hid = Locked(k);
 			Sight    one;
 			one.seenA = true;
-			bool none = true;
-			for (int i = 0; i < 20; ++i) {
-				none = none && !Advance(s, Mage(50), Mage(50), one, dt, k).spark;
+			for (int i = 0; i < 35; ++i) {
+				static_cast<void>(Advance(seen, Mage(50), Mage(50), kBoth, dt, k));
+				static_cast<void>(Advance(hid, Mage(50), Mage(50), kBoth, dt, k));
 			}
-			CHECK(none);
+			bool sparked = false, none = true;
+			for (int i = 0; i < 3; ++i) {
+				sparked = Advance(seen, Mage(50), Mage(50), kBoth, dt, k).spark || sparked;
+				none = !Advance(hid, Mage(50), Mage(50), one, dt, k).spark && none;
+			}
+			CHECK(sparked && none);
 		}
 	}
 
@@ -2580,6 +2594,9 @@ namespace
 		s.b = 7;
 		book.Put(s);
 		CHECK(book.Size() == 1 && book.Find(3, 7) && book.Find(7, 3) == book.Find(3, 7) && !book.Find(3, 8) && !book.Find(7, 7));
+		if (!book.Find(3, 7)) {
+			return;  // the rest of the fixture works on that struggle
+		}
 		for (const Phase phase : { Phase::kLocked, Phase::kBroken, Phase::kDeclined, Phase::kCooldown }) {
 			book.Find(3, 7)->phase = phase;
 			const bool live = phase == Phase::kLocked || phase == Phase::kBroken;

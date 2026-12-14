@@ -84,6 +84,7 @@ namespace Plugin
 		std::atomic<bool>          gKey{ false };
 		std::atomic<bool>          gKeyHeld{ false };
 		std::atomic<int>           gBenchStage{ -1 };
+		std::atomic<bool>          gBenchHold{ false };  // DevBench's set=hold: the focus gate's key held by the bench, not the hand
 		std::atomic<float>         gBenchHeat{ -1.0f };
 		std::atomic<float>         gBenchCharge{ -1.0f };
 		std::atomic<std::uint64_t> gBoosted{ 0 };
@@ -150,9 +151,15 @@ namespace Plugin
 		{
 			for (std::size_t hand = 0; a_player && hand < 2; ++hand) {
 				const auto* caster = a_player->GetActorRuntimeData().magicCasters[hand];
-				const auto* effect = caster && caster->currentSpell ? MainEffect(caster->currentSpell) : nullptr;
-				if (effect && effect->data.primaryAV == RE::ActorValue::kWardPower && !effect->IsDetrimental()) {
-					return true;
+				if (!caster || !caster->currentSpell) {
+					continue;
+				}
+				// any of its effects that raises Ward Power: a mod's ward need not make it the costliest one
+				for (const auto* e : caster->currentSpell->effects) {
+					const auto* base = e ? e->baseEffect : nullptr;
+					if (base && base->data.primaryAV == RE::ActorValue::kWardPower && !base->IsDetrimental()) {
+						return true;
+					}
 				}
 			}
 			return false;
@@ -395,6 +402,11 @@ namespace Plugin
 		gKeyHeld = a_down;
 		WakeMeters();
 	}
+	void BenchHoldSurgeKey(bool a_down)
+	{
+		gBenchHold = a_down;
+		WakeMeters();
+	}
 	void BenchSetCharge(float a_charge)
 	{
 		gBenchCharge = std::isfinite(a_charge) ? std::clamp(a_charge, 0.0f, Heat::kFull) : 0.0f;
@@ -443,16 +455,26 @@ namespace Plugin
 		NewReadFrame();
 		const auto s = Config();
 		gEnemiesOn = s.enemies;
-		gWardsFeedOn = s.tuning.wardsFeed;
 		gEnemyGrowth.clear();  // made again below from the enemies kept; a pass that stops early leaves it empty (grown art goes back)
 		// the frame's own time for the frame's work; a slept span only cools and drains the bars (Heat::SplitWake)
 		const auto  wake = Heat::SplitWake(slept ? span : a_delta, a_delta);
 		const float dt = wake.frame;
 		auto*       player = RE::PlayerCharacter::GetSingleton();
 		const bool  on = s.enabled && player;
+		// a ward hit wakes the pass only while there is one to run: Crossfire on, with a player
+		gWardsFeedOn = on && s.tuning.wardsFeed;
 		// switched off or on: everything let go once, so nothing queued while off (casts, hits) is acted on later
 		if (on != std::exchange(gWasOn, on)) {
+			// switched on: DevBench's queued heat, charge and stage were sent for the game now on and stay
+			const float heat = on ? gBenchHeat.load() : -1.0f;
+			const float charge = on ? gBenchCharge.load() : -1.0f;
+			const int   stage = on ? gBenchStage.load() : -1;
 			ReleaseAll();
+			if (on) {
+				gBenchHeat = heat;
+				gBenchCharge = charge;
+				gBenchStage = stage;
+			}
 		}
 		if (!on) {
 			UpdateTrueHud({}, s);                               // switched off: TrueHUD's special bar is given back
@@ -544,7 +566,7 @@ namespace Plugin
 			if (t.mode != Heat::SurgeMode::kKey || !KeyStillDown(s.surgeKey)) {
 				gKeyHeld = false;
 			}
-			focusing = (t.mode == Heat::SurgeMode::kKey && gKeyHeld.load()) || HandsCharged(player);
+			focusing = (t.mode == Heat::SurgeMode::kKey && (gKeyHeld.load() || gBenchHold.load())) || HandsCharged(player);
 			gPlayer.meter.Focus(t, focusing, dt);
 			gPlayer.meter.Advance(t, dt);
 			// his roadmap's ward interaction: a spell a held ward stops feeds the Surge bar. The game spends the ward's power on it (its
@@ -759,6 +781,7 @@ namespace Plugin
 		gMisfire = 0.0f;
 		gKey = false;
 		gKeyHeld = false;
+		gBenchHold = false;
 		gWardHit = false;
 		gWardWindow = 0.0f;
 		gBenchStage = -1;

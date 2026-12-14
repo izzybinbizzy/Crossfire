@@ -138,7 +138,10 @@ namespace Crossfire
 			int         pct = static_cast<int>(std::lround(std::clamp(a_value, 0.0f, 300.0f)));
 			const KeyId id(a_label);
 			const bool  moved = ImGuiMCP::SliderInt(Fixed(a_label).c_str(), &pct, 0, 300, "%d%%");
-			a_value = static_cast<float>(pct);
+			// a slider not moved keeps the value it had (a value from the file between two whole percents stays as it is)
+			if (moved) {
+				a_value = static_cast<float>(pct);
+			}
 			a_e.Dragged(moved);
 			ImGuiMCP::SetItemTooltip("%s", T(a_tip, Translation::Shown::kText));
 		}

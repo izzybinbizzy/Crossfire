@@ -594,6 +594,11 @@ namespace Plugin
 					}
 				}
 			}
+			// the spent ones go first: a list full of them must not shut a new projectile out of the cap
+			std::erase_if(gTheirSpells, [](RE::FormID a_id) {
+				auto* proj = RE::TESForm::LookupByID<RE::Projectile>(a_id);
+				return !proj || proj->IsDeleted() || proj->IsDisabled();
+			});
 			{
 				std::scoped_lock lock(gSpellLock);
 				for (const auto id : gNotedTheirs) {
@@ -870,6 +875,11 @@ namespace Plugin
 		}
 		gSpellsFrame = gFrame;
 		out.clear();
+		// the spent ones go first: a list full of them must not shut a new projectile out of the cap
+		std::erase_if(gMySpells, [](RE::FormID a_id) {
+			auto* proj = RE::TESForm::LookupByID<RE::Projectile>(a_id);
+			return !proj || proj->IsDeleted() || proj->IsDisabled();
+		});
 		{
 			std::scoped_lock lock(gSpellLock);
 			for (const auto id : gNotedSpells) {

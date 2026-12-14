@@ -44,6 +44,7 @@ namespace Plugin
 			std::vector<float> values{ AdvancedSettings::Defaults(SettingsText::kAdvancedKnobs) };
 			std::vector<bool>  custom = std::vector<bool>(SettingsText::kKnobCount, false);
 			bool               failed{ false };
+			bool               keptOld{ false };  // a reload could not read a file: the numbers in use before stay
 		};
 
 		std::mutex    gLock;
@@ -212,16 +213,29 @@ namespace Plugin
 	{
 		// the disk read outside the lock (the main thread takes it every frame); set straight into the one copy under it, so
 		// a change made meanwhile on another thread is not lost
+		// the numbers as the read begins: one changed meanwhile (DevBench, a menu edit) is kept over the file's
+		const auto before = [] {
+			std::lock_guard lock(gLock);
+			return SettingsText::KnobValues(gSettings);
+		}();
 		const auto      files = ReadAdvancedFiles(true);
 		std::lock_guard lock(gLock);
 		// a file that could not be read whole keeps the values the game runs on now and the snapshot presets build on; the
 		// menu's warning still says so
 		if (files.failed) {
 			gFiles.failed = true;
+			gFiles.keptOld = true;
 			SKSE::log::warn("advanced settings: read again, a file could not be read whole; the values in use are kept");
 			return false;
 		}
-		SettingsText::SetKnobs(gSettings, SettingsText::WithPreset(files.values, files.custom, static_cast<std::size_t>(gSettings.preset)));
+		auto       values = SettingsText::WithPreset(files.values, files.custom, static_cast<std::size_t>(gSettings.preset));
+		const auto now = SettingsText::KnobValues(gSettings);
+		for (std::size_t i = 0; i < values.size() && i < now.size() && i < before.size(); ++i) {
+			if (now[i] != before[i]) {
+				values[i] = now[i];
+			}
+		}
+		SettingsText::SetKnobs(gSettings, values);
 		gFiles = files;
 		gGen.fetch_add(1, std::memory_order_release);
 		WakeMeters();
@@ -235,6 +249,12 @@ namespace Plugin
 	{
 		std::lock_guard lock(gLock);
 		return gFiles.failed;
+	}
+
+	bool AdvancedFilesKeptOld()
+	{
+		std::lock_guard lock(gLock);
+		return gFiles.failed && gFiles.keptOld;
 	}
 
 	// the menu's file only: the numbers are the Advanced Settings file's and the player's Custom file's, never written here.

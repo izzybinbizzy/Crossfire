@@ -15,9 +15,12 @@
 //     not the player's teammate or summon and not dead - as the player's damage (the kill and the hit are the player's), its
 //     fire, frost or shock resistance taken off.
 
+#include "ClashShared.h"
 #include "Marks.h"
 #include "Surge.h"
 #include "Plugin.h"
+
+#include <limits>
 
 namespace Plugin
 {
@@ -34,8 +37,9 @@ namespace Plugin
 			RE::NiPoint3        at;
 			RE::FormID          spell{ 0 };
 			RE::FormID          cell{ 0 };
-			float               size{ 1.0f };  // as big as the player's impacts were when it landed (gMarkSize)
-			RE::ObjectRefHandle hit;           // whom it struck, a handle only: resolved on the main thread (Capture)
+			float               size{ 1.0f };                                     // as big as the player's impacts were when it landed (gMarkSize)
+			RE::ObjectRefHandle hit;                                              // whom it struck, a handle only: resolved on the main thread (Capture)
+			float               feet{ std::numeric_limits<float>::quiet_NaN() };  // the struck actor's feet at the impact, when read then
 		};
 		std::mutex                 gNotedLock;
 		std::vector<NotedImpact>   gNoted;                 // gNotedLock
@@ -160,7 +164,9 @@ namespace Plugin
 				// a spell that struck someone hit them at chest height: the mark goes on the ground at their feet, where it burns and
 				// where its reach finds them (resolved here, on the main thread)
 				RE::NiPoint3 at = n.at;
-				if (const auto hit = n.hit.get(); hit && hit->As<RE::Actor>()) {
+				if (std::isfinite(n.feet)) {
+					at.z = n.feet;
+				} else if (const auto hit = n.hit.get(); hit && hit->As<RE::Actor>()) {
 					at.z = hit->GetPositionZ();
 				}
 				const auto added = gPool.Add(PointOf(at), element, a_r, n.cell ? PlaceOfCell(cell) : 0, size);
@@ -253,6 +259,8 @@ namespace Plugin
 						// the player as the attacker: the kill and the hit are hers; the tuned numbers kept (no difficulty scaling)
 						a->DoDamage(hurt, a_player, true);
 						++gHurt;
+						// asked again before another mark hurts it: this hurt may have killed it
+						hurtable[i] = -1;
 					}
 				}
 			}
@@ -271,9 +279,15 @@ namespace Plugin
 		}
 		// values only, off the main thread too: what this AddImpact handed over and the projectile's own fields (its parent cell's
 		// id); the struck reference is resolved, and the place worked out, by the main thread (Capture)
-		const auto*      cell = a_projectile->GetParentCell();
-		NotedImpact      n{ a_impact->desiredTargetLoc, rd.spell->GetFormID(), cell ? cell->GetFormID() : 0, gMarkSize.load(std::memory_order_relaxed),
+		const auto* cell = a_projectile->GetParentCell();
+		NotedImpact n{ a_impact->desiredTargetLoc, rd.spell->GetFormID(), cell ? cell->GetFormID() : 0, gMarkSize.load(std::memory_order_relaxed),
 			a_impact->collidee };
+		// on the main thread (the usual AddImpact) the struck actor's feet are read now, at the impact itself
+		if (Crossfire::OnMainThread()) {
+			if (const auto hit = a_impact->collidee.get(); hit && hit->As<RE::Actor>()) {
+				n.feet = hit->GetPositionZ();
+			}
+		}
 		std::scoped_lock lock(gNotedLock);
 		// a spray still on the same ground is handed back the impact it already holds: that is no new impact. A new projectile
 		// whose impact reuses a freed one's address is new
@@ -327,6 +341,26 @@ namespace Plugin
 		}
 		const auto r = RulesOf(a_s);
 		const bool surge = a_v.state == Heat::Meter::State::kSurge;
+		// the marks already there age through this span first: an impact captured below lands now, at age 0 with its full
+		// tick timer
+		// kept from frame to frame so a frame allocates nothing (main thread only)
+		static std::vector<std::uint32_t> ended, ticked;
+		ended.clear();
+		ticked.clear();
+		// a load door or fast travel is no game load: the marks left in another place end here, before any of them can hurt
+		// an actor of this place standing at the same coordinates
+		if (const auto here = PlaceOf(player)) {
+			static std::vector<std::uint32_t> elsewhere;
+			elsewhere.clear();
+			gPool.DropElsewhere(here, elsewhere);
+			for (const auto id : elsewhere) {
+				EndLook(id);
+			}
+		}
+		// a mark that ticks and then ends within one span still hurts with that tick: its place, element and size from before
+		static std::vector<Marks::Mark> before;
+		before.assign(gPool.All().begin(), gPool.All().end());
+		gPool.AdvanceSpan(a_dt, r, ended, ticked);
 		if (surge || (a_v.state == Heat::Meter::State::kBuilding && a_v.stage >= Heat::Stage::kOverheating)) {
 			gPlayerNative = player->GetHandle().native_handle();
 			// opening: a hook that raced the last closing may have left an impact behind
@@ -346,28 +380,10 @@ namespace Plugin
 				Capture(player, r, size);
 				ForgetImpacts();
 			}
-			if (gPool.All().empty()) {
-				return;  // nothing to place, age or hurt
+			if (gPool.All().empty() && ended.empty()) {
+				return;  // nothing to place, age, end or hurt
 			}
 		}
-		// kept from frame to frame so a frame allocates nothing (main thread only)
-		static std::vector<std::uint32_t> ended, ticked;
-		ended.clear();
-		ticked.clear();
-		// a load door or fast travel is no game load: the marks left in another place end here, before any of them can hurt
-		// an actor of this place standing at the same coordinates
-		if (const auto here = PlaceOf(player)) {
-			static std::vector<std::uint32_t> elsewhere;
-			elsewhere.clear();
-			gPool.DropElsewhere(here, elsewhere);
-			for (const auto id : elsewhere) {
-				EndLook(id);
-			}
-		}
-		// a mark that ticks and then ends within one span still hurts with that tick: its place, element and size from before
-		static std::vector<Marks::Mark> before;
-		before.assign(gPool.All().begin(), gPool.All().end());
-		gPool.AdvanceSpan(a_dt, r, ended, ticked);
 		for (const auto id : ended) {
 			EndLook(id);
 		}

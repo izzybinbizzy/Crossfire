@@ -423,6 +423,10 @@ namespace Heat
 				}
 				// a stage line between whole points (Warm at 25.5): woken when the cooling crosses it
 				for (const float line : ThresholdsOf(a_t)) {
+					// exactly on such a line: the next frame's cooling crosses it, as at a whole point
+					if (line > 0.0f && _heat == line) {
+						return 0.01f;
+					}
 					if (line > 0.0f && _heat > line && line > next) {
 						wait = std::min(wait, std::log(_heat / line) / k);
 					}

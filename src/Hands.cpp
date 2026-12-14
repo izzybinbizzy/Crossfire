@@ -54,7 +54,8 @@ namespace Plugin
 			RE::NiPointer<RE::NiPointLight> light;
 			Glow::Scaled                    fade, radius, cutoff;  // cutoff: inverse-square lights only
 			std::uint32_t                   frame{ 0 };
-			bool                            owned{ false };  // Illuminated or RELight writes it and takes the factor itself
+			bool                            owned{ false };     // Illuminated or RELight writes it and takes the factor itself
+			bool                            noCutoff{ false };  // its cutoff word was 1, none of its own: scaled from 0.05, given 1 back
 		};
 
 		// Illuminated's and RELight's exports, looked up once at data load (FindHandLightOwners)
@@ -106,7 +107,13 @@ namespace Plugin
 				SetReach(data, a_seen.radius.Restore(data.radius.x));
 			}
 			if (a_seen.cutoff.Written() && LightWords::InverseSquare(a_seen.light.get())) {
-				LightWords::SetCutoff(a_seen.light.get(), a_seen.cutoff.Restore(LightWords::Cutoff(a_seen.light.get())));
+				const float now = LightWords::Cutoff(a_seen.light.get());
+				// a light with no cutoff of its own gets exactly 1 back, while the word is still ours; any other base as it was
+				if (a_seen.noCutoff && now == a_seen.cutoff.written) {
+					LightWords::ClearCutoff(a_seen.light.get());
+				} else {
+					LightWords::SetCutoff(a_seen.light.get(), a_seen.cutoff.Restore(now));
+				}
 			}
 		}
 
@@ -161,6 +168,7 @@ namespace Plugin
 				seen.fade = {};
 				seen.radius = {};
 				seen.cutoff = {};
+				seen.noCutoff = false;
 				seen.owned = true;
 			}
 			seen.frame = gFrame;
@@ -171,7 +179,12 @@ namespace Plugin
 			data.fade = seen.fade.Apply(data.fade, a_factor);
 			SetReach(data, seen.radius.Apply(data.radius.x, a_factor));
 			// inverse square: the cutoff moved from its own base so the light reaches a_factor times as far at a_factor times the fade
-			if (const float before = LightWords::InverseSquare(a_light) ? LightWords::Cutoff(a_light) : 0.0f; before > 0.0f && std::isfinite(before)) {
+			if (const float raw = LightWords::InverseSquare(a_light) ? LightWords::Cutoff(a_light) : 0.0f; raw > 0.0f && std::isfinite(raw)) {
+				// a word that is not our own write is a new base: 1 there means none of its own, drawn at 0.05
+				if (!seen.cutoff.Written() || raw != seen.cutoff.written) {
+					seen.noCutoff = raw == LightWords::kNoCutoff;
+				}
+				const float before = seen.noCutoff && raw == LightWords::kNoCutoff ? LightWords::kNoCutoffDrawn : raw;
 				const float factor = HandFactor::ReachCutoffFactor(a_factor, (std::max)(a_factor, 0.05f), seen.fade.base, seen.cutoff.BaseFor(before), data.radius.z);
 				LightWords::SetCutoff(a_light, seen.cutoff.Apply(before, factor));
 				seen.cutoff.written = LightWords::Cutoff(a_light);  // as clamped: our own write, never read back as another's
@@ -401,6 +414,11 @@ namespace Plugin
 		for (const auto& [dll, name] : kMods) {
 			const auto module = ::GetModuleHandleW(dll);
 			if (!module) {
+				continue;
+			}
+			// the Illuminated Core Framework keeps the file name Illuminated.dll: a module with the Core's export is the Core, never the mod
+			if (::GetProcAddress(module, "IlluminatedCore_RequestPluginAPI")) {
+				SKSE::log::info("{} is the Illuminated Core Framework, not the {} mod: its hand lights are none of the mod's", "Illuminated.dll", name);
 				continue;
 			}
 			const auto setFactor = reinterpret_cast<SetFactorFn>(::GetProcAddress(module, "SetHandLightFactor"));

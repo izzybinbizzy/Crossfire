@@ -42,7 +42,8 @@ namespace Crossfire
 		std::mutex               gMenuLock;  // guards the three below
 		Core::Config             gMenu;
 		std::vector<std::string> gNotes;
-		std::uint64_t            gMenuGen{ 0 };  // counts the changes to gMenu, so a copy can tell it went stale
+		std::uint64_t            gMenuGen{ 0 };    // counts the changes to gMenu, so a copy can tell it went stale
+		std::uint64_t            gMenuEdits{ 0 };  // counts only the menu's own edits (gMenuLock): a reload is dropped for these alone
 		// main thread: the menu change gLive last took - a change handed over later but made earlier never goes over a newer one
 		std::uint64_t gLiveGen{ 0 };
 
@@ -270,8 +271,8 @@ namespace Crossfire
 			return out;
 		}
 
-		// main thread: the exclusions resolved, the menu's copy and the live copy taken. a_expect: the menu generation the files were
-		// read at - a menu change made since wins, and nothing is taken (false)
+		// main thread: the exclusions resolved, the menu's copy and the live copy taken. a_expect: the menu edits counted when the files
+		// were read - a menu edit made since wins, and nothing is taken (false); an earlier reload's take does not count
 		bool Take(Loaded a_loaded, std::optional<std::uint64_t> a_expect)
 		{
 			auto& config = a_loaded.config;
@@ -279,7 +280,7 @@ namespace Crossfire
 			auto  excluded = ResolveExclusions(config, notes);
 			{
 				std::scoped_lock lock(gMenuLock);
-				if (a_expect && gMenuGen != *a_expect) {
+				if (a_expect && gMenuEdits != *a_expect) {
 					return false;
 				}
 				gMenu = config;
@@ -398,6 +399,7 @@ namespace Crossfire
 			gMenu.groundSurfaces = a_on[4];
 			gMenu.groundSurge = a_on[5];
 			gen = ++gMenuGen;
+			++gMenuEdits;
 			return gMenu;
 		}();
 		Hand(std::move(now), a_save, gen);
@@ -422,6 +424,7 @@ namespace Crossfire
 			std::scoped_lock lock(gMenuLock);
 			TakeSettings(gMenu, a_config);
 			gen = ++gMenuGen;
+			++gMenuEdits;
 			return gMenu;
 		}();
 		Hand(std::move(now), a_save, gen);
@@ -441,6 +444,7 @@ namespace Crossfire
 			if (taken) {
 				TakeSettings(gMenu, a_config);
 				++gMenuGen;
+				++gMenuEdits;
 			}
 			gen = gMenuGen;
 			return gMenu;
@@ -465,7 +469,7 @@ namespace Crossfire
 			std::scoped_lock save(gSaving);
 			{
 				std::scoped_lock lock(gMenuLock);
-				at = gMenuGen;
+				at = gMenuEdits;
 			}
 			loaded = Safe::Guarded("the clash settings read again", std::optional<Loaded>{}, [] { return std::optional<Loaded>(ReadAll()); });
 		}

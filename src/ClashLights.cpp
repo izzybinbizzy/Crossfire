@@ -151,7 +151,9 @@ namespace Crossfire
 			const float       top = static_cast<float>((std::max)({ a_color.r, a_color.g, a_color.b }));
 			const RE::NiColor color = top > 0.0f ? RE::NiColor{ a_color.r / top, a_color.g / top, a_color.b / top } : RE::NiColor{ 1.0f, 1.0f, 1.0f };
 			if (a_glow) {
-				const auto same = std::ranges::find_if(gLit, [a_root](const Lit& a_lit) { return a_lit.glow && a_lit.root.get() == a_root; });
+				// renewed in place only while the node still hangs in the tree it was hung in (UpdateLights ends a light whose tree changed)
+				const auto* tree = TopOf(a_root);
+				const auto  same = std::ranges::find_if(gLit, [a_root, tree](const Lit& a_lit) { return a_lit.glow && a_lit.root.get() == a_root && a_lit.top == tree; });
 				if (same != gLit.end() && same->light) {
 					same->peak = std::max(a_peak, same->light->GetLightRuntimeData().fade);
 					same->age = 0.0f;

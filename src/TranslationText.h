@@ -81,7 +81,13 @@ namespace TranslationText
 			// (kGuess), a translation that brings a conversion of its own (%s, %d) is refused: its English may be a printf line this scan
 			// reads as plain ("% d", a space flag), and a conversion with no argument behind it reads garbage. Shown as text, a % is text
 			const auto translated = Placeholders(a_translated);
-			if (a_shown == Shown::kGuess && std::ranges::any_of(translated, [](const std::string& a_p) { return a_p.starts_with('%'); })) {
+			// read by printf's own rules for that refusal ("% d" is a conversion there, the space flag): as many as the English has
+			const auto conversions = [](std::string_view a_s) {
+				return std::ranges::count_if(Placeholders(a_s, true), [](const std::string& a_p) { return a_p.starts_with('%'); });
+			};
+			if (a_shown == Shown::kGuess &&
+				(conversions(a_translated) != conversions(a_english) ||
+					std::ranges::any_of(translated, [](const std::string& a_p) { return a_p.starts_with('%'); }))) {
 				return false;
 			}
 			const auto fields = [](std::vector<std::string> a_all) {

@@ -99,8 +99,8 @@ namespace Crossfire
 				const auto ahead = static_cast<float>(DevBenchGlue::Number(a_args, "ahead").value_or(165.0));
 				const auto up = static_cast<float>(DevBenchGlue::Number(a_args, "up").value_or(110.0));
 				const auto size = static_cast<float>(DevBenchGlue::Number(a_args, "size").value_or(1.0));
-				if (!ShowDesign(look, pair, color, ahead, up, size)) {
-					return DevBenchGlue::Refusal("no such look '" + look + "' or pair '" + pair + "'");
+				if (const auto why = ShowDesign(look, pair, color, ahead, up, size); !why.empty()) {
+					return DevBenchGlue::Refusal(why);
 				}
 				return json{ { "ok", true }, { "look", look }, { "pair", pair }, { "queued", true }, { "note", "queued for the main thread; models (and tinted, when tinted) rising proves it played" } };
 			}

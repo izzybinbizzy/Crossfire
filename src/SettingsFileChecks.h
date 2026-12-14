@@ -17,7 +17,7 @@ namespace SettingsFileChecks
 {
 	using Check = void (*)(bool a_ok, const char* a_what, int a_line);
 
-	inline constexpr int kCount = 35;
+	inline constexpr int kCount = 37;
 
 #define SETTINGSFILE_CHECK(x) a_check((x), #x, __LINE__)
 
@@ -39,6 +39,8 @@ namespace SettingsFileChecks
 		// a broken pair (a lone high surrogate) is a damaged file, and a stray zero in UTF-8 is no text: both unreadable
 		SETTINGSFILE_CHECK(SettingsFile::Judge(std::string("\xFF\xFE[\0\x00\xD8", 6)).Unreadable());
 		SETTINGSFILE_CHECK(SettingsFile::Judge(std::string("[S]\nA=1\0", 8)).Unreadable());
+		// one stray zero in a short file is no UTF-16: never read as text that a save could replace
+		SETTINGSFILE_CHECK(SettingsFile::Judge(std::string(";ab\0", 4)).state != State::kRead);
 		// a UTF-8 mark is read; a letter past ASCII and a pair past the first plane come out as UTF-8
 		SETTINGSFILE_CHECK(SettingsFile::Judge("\xEF\xBB\xBF[S]\nA=1").state == State::kRead);
 		SETTINGSFILE_CHECK(SettingsFile::Judge(std::string("\xFF\xFE\xE9\0", 4)).text == "\xC3\xA9");
@@ -157,6 +159,8 @@ namespace SettingsFileChecks
 			}
 			SETTINGSFILE_CHECK(first && second && bytesOf(folder / "again.ini") == "B=2\n" && !leftover);
 		}
+		// a write that must not replace (a_replace false) onto a file already there fails, and the file keeps its bytes
+		SETTINGSFILE_CHECK(SettingsFile::WriteText(folder / "again.ini", "C=3\n", false, false) != 0 && bytesOf(folder / "again.ini") == "B=2\n");
 		std::filesystem::remove_all(folder, ec);
 	}
 
