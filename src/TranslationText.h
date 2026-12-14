@@ -82,8 +82,11 @@ namespace TranslationText
 			// reads as plain ("% d", a space flag), and a conversion with no argument behind it reads garbage. Shown as text, a % is text
 			const auto translated = Placeholders(a_translated);
 			// read by printf's own rules for that refusal ("% d" is a conversion there, the space flag): as many as the English has
+			// the same conversions in the same order, not only as many: "% f" for "% d" would hand printf the wrong type
 			const auto conversions = [](std::string_view a_s) {
-				return std::ranges::count_if(Placeholders(a_s, true), [](const std::string& a_p) { return a_p.starts_with('%'); });
+				auto all = Placeholders(a_s, true);
+				std::erase_if(all, [](const std::string& a_p) { return !a_p.starts_with('%'); });
+				return all;
 			};
 			if (a_shown == Shown::kGuess &&
 				(conversions(a_translated) != conversions(a_english) ||
@@ -135,7 +138,9 @@ namespace TranslationText
 	[[nodiscard]] inline std::string MenuName(std::string_view a_english, std::string_view a_shown)
 	{
 		if (a_english.find('/') != std::string_view::npos) {
-			return std::string(a_shown);
+			// a path on purpose: its levels are the English's - a translation that would add or lose one is not used
+			const auto levels = [](std::string_view a_s) { return std::ranges::count(a_s, '/'); };
+			return std::string(levels(a_shown) == levels(a_english) ? a_shown : a_english);
 		}
 		std::string out;
 		out.reserve(a_shown.size());
