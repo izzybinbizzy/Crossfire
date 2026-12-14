@@ -30,6 +30,7 @@
 #include <span>
 #include <sstream>
 #include <string>
+#include <tuple>
 
 namespace
 {
@@ -1451,6 +1452,24 @@ namespace
 		m.Advance(t, std::nanf(""));
 		m.Advance(t, -3.0f);
 		CHECK(m.Idle());
+
+		// the grace ends inside a span (CodeRabbit 4914779386): Advance lands as 1 ms ticks do - the drain that began at the grace's
+		// end comes before a gate the cooling opens later (no Surge), and a gate the cooling opens before it lets Surge go
+		for (const auto& [heat, cool, surge] : { std::tuple{ 99.0f, 0.05f, false }, std::tuple{ 90.0f, 0.25f, true } }) {
+			Tuning g;
+			g.cool = cool;
+			g.grace = 3.0f;
+			Meter whole, fine;
+			for (auto* each : { &whole, &fine }) {
+				each->SetCharge(g, kFull);
+				each->SetHeat(heat);
+			}
+			whole.Advance(g, 3.1f);
+			for (float s = 0.0f; s < 3.1f; s += 0.001f) {
+				fine.Tick(g, std::min(0.001f, 3.1f - s));
+			}
+			CHECK(whole.Now() == fine.Now() && (whole.Now() == Meter::State::kSurge) == surge && Near(whole.Charge(g), fine.Charge(g), 0.05f));
+		}
 
 		// AU11: a pass woken after 0.8 s asleep - the bars cool through 0.8 s less this frame, a held spell gets this frame alone
 		const auto w = SplitWake(0.8f + kFrame, kFrame);

@@ -17,7 +17,7 @@ namespace SettingsFileChecks
 {
 	using Check = void (*)(bool a_ok, const char* a_what, int a_line);
 
-	inline constexpr int kCount = 37;
+	inline constexpr int kCount = 38;
 
 #define SETTINGSFILE_CHECK(x) a_check((x), #x, __LINE__)
 

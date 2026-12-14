@@ -359,12 +359,8 @@ namespace Heat
 				_heat = 0.0f;
 			}
 			_sinceCast += dt;
-			// the step's cooling may open the gate: Surge starts on the bar as it stood, before the step's drain takes it below full
-			// (a step that ends just past the grace would otherwise drain first)
-			StartIfLet(a_t);
-			if (_state != State::kBuilding) {
-				return;
-			}
+			// the drain, then the gate: Advance ends a step where the grace ends, so a step drains from its start or not at all, and a
+			// gate the cooling opens inside a draining step opens after the drain began, as frame-by-frame ticks have it
 			if (_sinceCast > std::max(a_t.grace, 0.0f)) {
 				const float drop = std::max(a_t.drain, 0.0f) * std::min(dt, _sinceCast - std::max(a_t.grace, 0.0f));
 				for (auto& c : _charge) {
@@ -389,8 +385,15 @@ namespace Heat
 				float step = std::min(left, 0.25f);
 				if (_state != State::kBuilding && _timer > 0.0f) {
 					step = std::min(step, _timer);
-				} else if (const float t = SecondsToRedLine(a_t); t > 0.0f) {
-					step = std::min(step, t);
+				} else {
+					if (const float t = SecondsToRedLine(a_t); t > 0.0f) {
+						step = std::min(step, t);
+					}
+					// the grace's end is a boundary too: the cooling before it never shares a step with the drain after it (a remainder
+					// under 0.1 ms is no step: at 3 s a float cannot add it, and the walk would stall on it)
+					if (const float grace = std::max(a_t.grace, 0.0f) - _sinceCast; _state == State::kBuilding && grace > 1e-4f) {
+						step = std::min(step, grace);
+					}
 				}
 				Tick(a_t, step);
 				left -= step;

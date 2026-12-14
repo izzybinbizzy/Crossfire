@@ -80,6 +80,7 @@ namespace Plugin
 
 		std::mutex        gInLock;  // what other threads hand the pass; no game call is made under it
 		std::vector<Cast> gCasts;
+		std::uint32_t     gBenchHoldCalls{ 0 };  // gInLock: DevBench's hold calls, so a reset puts back no hold over a newer one
 
 		std::atomic<bool>          gKey{ false };
 		std::atomic<bool>          gKeyHeld{ false };
@@ -411,7 +412,11 @@ namespace Plugin
 	}
 	void BenchHoldSurgeKey(bool a_down)
 	{
-		gBenchHold = a_down;
+		{
+			std::lock_guard lock(gInLock);
+			gBenchHold = a_down;
+			++gBenchHoldCalls;
+		}
 		WakeMeters();
 	}
 	void BenchSetCharge(float a_charge)
@@ -476,23 +481,38 @@ namespace Plugin
 			const float heat = on ? gBenchHeat.load() : -1.0f;
 			const float charge = on ? gBenchCharge.load() : -1.0f;
 			const int   stage = on ? gBenchStage.load() : -1;
-			const bool  hold = on && gBenchHold.load();
 			// switched on: the casts and the key taken since are the new session's (OnCast and PressSurgeKey take nothing while
 			// Crossfire is off), so they reach this first pass
 			std::vector<Cast> taken;
 			const bool        key = on && gKey.load();
+			bool              hold = false;
+			std::uint32_t     holdCalls = 0;
 			if (on) {
 				std::lock_guard lock(gInLock);
 				taken.swap(gCasts);
+				hold = gBenchHold.load();
+				holdCalls = gBenchHoldCalls;
 			}
 			ReleaseAll();
 			if (on) {
-				gBenchHeat = heat;
-				gBenchCharge = charge;
-				gBenchStage = stage;
-				gBenchHold = hold;
-				gKey = key;
+				// put back only what nothing newer replaced during the reset: a value DevBench sent since stands, and a cast or a press
+				// made since is kept after the ones taken before it
+				float noHeat = -1.0f, noCharge = -1.0f;
+				int   noStage = -1;
+				gBenchHeat.compare_exchange_strong(noHeat, heat);
+				gBenchCharge.compare_exchange_strong(noCharge, charge);
+				gBenchStage.compare_exchange_strong(noStage, stage);
+				if (key) {
+					gKey = true;
+				}
 				std::lock_guard lock(gInLock);
+				if (gBenchHoldCalls == holdCalls) {
+					gBenchHold = hold;
+				}
+				taken.insert(taken.end(), gCasts.begin(), gCasts.end());
+				if (taken.size() > 256) {
+					taken.resize(256);
+				}
 				gCasts.swap(taken);
 			}
 		}

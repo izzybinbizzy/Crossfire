@@ -104,14 +104,15 @@ namespace Plugin
 			if (r.customRead) {
 				files.custom = SettingsText::CustomOver(r.customText, files.values);
 			}
+			// the shared reader counts both files' values together: the Custom file's are taken out, so each file's count reads alone -
+			// counted before the clamped lines below are marked, which are the shipped file's own lines
+			const auto fromCustom = static_cast<std::size_t>(std::ranges::count(files.custom, true));
 			// a line clamped back onto the shipped default is still the player's own: no preset goes over it
 			for (std::size_t i = 0; i < r.clamped.size() && i < files.custom.size(); ++i) {
 				if (r.clamped[i]) {
 					files.custom[i] = true;
 				}
 			}
-			// the shared reader counts both files' values together: the Custom file's are taken out, so each file's count reads alone
-			const auto fromCustom = static_cast<std::size_t>(std::ranges::count(files.custom, true));
 			SKSE::log::info("advanced settings: {} of {} value(s) read from {}{}; the Custom file sets {}", r.read - std::min(r.read, fromCustom),
 				SettingsText::kKnobCount, AdvancedSettings::MainPath(SettingsText::kAdvancedFolder, SettingsText::kAdvancedTitle).filename().string(),
 				wrote ? " - it was missing and was written whole" : "", fromCustom);
@@ -246,8 +247,13 @@ namespace Plugin
 		const bool picked = static_cast<std::size_t>(gSettings.preset) != beforePreset;
 		const auto byPick =
 			picked ? SettingsText::WithPreset(gFiles.values, gFiles.custom, static_cast<std::size_t>(gSettings.preset)) : decltype(values){};
+		// only a knob a preset sets is the pick's (every preset names the same keys); SoundVolume and the other knobs no preset names
+		// stay a direct edit
+		const auto presetSets = [](std::size_t a_i) {
+			return std::ranges::any_of(SettingsText::kPresets[0].values, [a_i](const auto& a_kv) { return SettingsText::KnobIndex(a_kv.first) == a_i; });
+		};
 		for (std::size_t i = 0; i < values.size() && i < now.size() && i < before.size(); ++i) {
-			const bool fromPick = picked && i < byPick.size() && now[i] == byPick[i];
+			const bool fromPick = picked && i < byPick.size() && presetSets(i) && now[i] == byPick[i];
 			if (now[i] != before[i] && !fromPick) {
 				values[i] = now[i];
 			}
