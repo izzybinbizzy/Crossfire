@@ -188,10 +188,11 @@ namespace Plugin
 				}
 				const float before = seen.noCutoff && raw == LightWords::kNoCutoff ? LightWords::kNoCutoffDrawn : raw;
 				const float factor = HandFactor::ReachCutoffFactor(a_factor, (std::max)(a_factor, 0.05f), seen.fade.base, seen.cutoff.BaseFor(before), data.radius.z);
-				// another mod's light takes the scaled cutoff exactly (a light's own 0.01 scaled for a bigger reach goes below 0.01), only a
-				// value that is no cutoff is refused; our own lights keep the 0.01 to 0.99 of LightWords::Write
+				// another mod's light takes the scaled cutoff exactly, below 0.01 or above 0.99 too (a light's own 0.01 scaled for a bigger
+				// reach goes below 0.01); a value that is no cutoff is refused, and 1 or more (1 means none of its own) is held at 0.99; our own
+				// lights keep the 0.01 to 0.99 of LightWords::Write
 				const float want = seen.cutoff.Apply(before, factor);
-				LightWords::RestoreCutoff(a_light, std::isfinite(want) && want > 0.0f ? (std::min)(want, 0.99f) : before);
+				LightWords::RestoreCutoff(a_light, std::isfinite(want) && want > 0.0f ? (want < 1.0f ? want : 0.99f) : before);
 				seen.cutoff.written = LightWords::Cutoff(a_light);  // as written: our own write, never read back as another's
 			}
 		}

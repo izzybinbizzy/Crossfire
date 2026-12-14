@@ -37,12 +37,11 @@ namespace Plugin
 		// and cell as form ids, looked up again on the main thread (a spell made in play, or a game load, may have freed them)
 		struct NotedImpact
 		{
-			RE::NiPoint3        at;
-			RE::FormID          spell{ 0 };
-			RE::FormID          cell{ 0 };
-			float               size{ 1.0f };                                     // as big as the player's impacts were when it landed (gMarkSize)
-			RE::ObjectRefHandle hit;                                              // whom it struck, a handle only: resolved on the main thread (Capture)
-			float               feet{ std::numeric_limits<float>::quiet_NaN() };  // the struck actor's feet at the impact, when read then
+			RE::NiPoint3 at;
+			RE::FormID   spell{ 0 };
+			RE::FormID   cell{ 0 };
+			float        size{ 1.0f };                                     // as big as the player's impacts were when it landed (gMarkSize)
+			float        feet{ std::numeric_limits<float>::quiet_NaN() };  // the struck actor's feet at the impact, when read then
 		};
 		std::mutex               gNotedLock;
 		std::vector<NotedImpact> gNoted;  // gNotedLock
@@ -72,8 +71,6 @@ namespace Plugin
 		std::unordered_map<std::uint32_t, MarkSparks> gCrackles;      // a shock mark's id -> its crackle
 		float                                         gClock = 0.0f;  // the marks' own seconds, for the crackles
 		constexpr int                                 kShock = 3;
-		// how far above its feet a struck actor's impact can be (a giant's chest); further below than this the actor has dropped since
-		constexpr float kBodyHeight = 400.0f;
 
 		Marks::Rules RulesOf(const Settings& a_s)
 		{
@@ -174,21 +171,12 @@ namespace Plugin
 				}
 				// the size it landed at; a_size only for an impact noted before any size was published
 				const float size = std::isfinite(n.size) && n.size > 0.0f ? n.size : a_size;
-				// a spell that struck someone hit them at chest height: the mark goes on the ground at their feet, where it burns and
-				// where its reach finds them (resolved here, on the main thread)
+				// a spell that struck someone hit them at chest height: the mark goes on the ground at their feet as they stood at the hit,
+				// where it burns and where its reach finds them. Off the main thread no feet were read: the mark stays at the impact,
+				// never at where the actor stands later (a step onto a ledge since would move it there)
 				RE::NiPoint3 at = n.at;
 				if (std::isfinite(n.feet)) {
 					at.z = n.feet;
-				} else if (const auto hit = n.hit.get(); hit && hit->As<RE::Actor>()) {
-					// read now, a frame after the impact: only while the actor still stands where it was struck (64 units across), so a
-					// step up a ledge since never lifts the mark off the ground it hit
-					// and only while its feet are still below the impact by no more than a body's height: one that dropped off a ledge
-					// since is not standing where it was hit, and the mark stays at the impact
-					const auto  feet = hit->GetPosition();
-					const float dx = feet.x - n.at.x, dy = feet.y - n.at.y, below = n.at.z - feet.z;
-					if (dx * dx + dy * dy <= 64.0f * 64.0f && below >= 0.0f && below <= kBodyHeight) {
-						at.z = feet.z;
-					}
 				}
 				const auto added = gPool.Add(PointOf(at), element, a_r, n.cell ? PlaceOfCell(cell) : 0, size);
 				if (added.id) {
@@ -316,9 +304,9 @@ namespace Plugin
 			return;
 		}
 		// values only, off the main thread too: what this AddImpact handed over and the projectile's own fields (its parent cell's
-		// id); the struck reference is resolved, and the place worked out, by the main thread (Capture)
+		// id); the place is worked out by the main thread (Capture)
 		const auto* cell = a_projectile->GetParentCell();
-		NotedImpact n{ a_impact->desiredTargetLoc, rd.spell->GetFormID(), cell ? cell->GetFormID() : 0, size, a_impact->collidee };
+		NotedImpact n{ a_impact->desiredTargetLoc, rd.spell->GetFormID(), cell ? cell->GetFormID() : 0, size };
 		// on the main thread (the usual AddImpact) the struck actor's feet are read now, at the impact itself
 		if (Crossfire::OnMainThread()) {
 			if (const auto hit = a_impact->collidee.get(); hit && hit->As<RE::Actor>()) {

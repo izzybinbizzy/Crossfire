@@ -19,9 +19,12 @@ namespace Plugin
 	// main thread, at data load: which lighting the game draws with (Lighting.cpp, the shared GameLighting.h)
 	void                   ReadLighting();
 	[[nodiscard]] Settings Config();
+	// ... and the change count of that very copy (a_gen): an input judged by it carries the count, so a switch-off tells it apart
+	[[nodiscard]] Settings Config(std::uint64_t& a_gen);
 	// any thread: this thread's own copy, made again only after a setting changed - for a hook or a draw that reads the settings
 	// many times a second; good until this thread's next call
 	[[nodiscard]] const Settings& ConfigNow();
+	[[nodiscard]] const Settings& ConfigNow(std::uint64_t& a_gen);  // ... and the copy's own change count
 	// any thread: how many times the settings have changed - an input taken under later settings than a pass read is not the pass's
 	[[nodiscard]] std::uint64_t SettingsGen() noexcept;
 	void                        SetConfig(const Settings& a_settings);

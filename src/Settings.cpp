@@ -64,9 +64,13 @@ namespace Plugin
 		bool gMenuForeign{ false };
 		// the last save of the menu's file failed (the log says why): the menu says so until one succeeds
 		std::atomic<bool> gSaveFailed{ false };
-		// under gLock: the preset picks made, so a reload tells a pick made while it read (the same preset again included) from none
+		// under gLock: one count of the preset picks and the direct knob edits together, so their order is known
+		std::uint64_t gOps{ 0 };
+		// under gLock: the count at the last preset pick, so a reload tells a pick made while it read (the same preset again included)
+		// from none
 		std::uint64_t gPicks{ 0 };
-		// under gLock: each knob's direct edits (ApplySetting), so a reload tells an edit made while it read from none by the count
+		// under gLock: the count at each knob's last direct edit (ApplySetting), so a reload tells an edit made while it read from none,
+		// and a preset picked after it from one picked before
 		std::vector<std::uint64_t> gKnobEdits = std::vector<std::uint64_t>(SettingsText::kKnobCount, 0);
 
 		// written beside the file, then moved over it: a crash or a full disk mid-write leaves the old settings, never half a file
@@ -141,9 +145,17 @@ namespace Plugin
 		return gSettings;
 	}
 
+	Settings Config(std::uint64_t& a_gen)
+	{
+		std::lock_guard lock(gLock);
+		// every change counts under gLock: this count is the copy's own
+		a_gen = gGen.load(std::memory_order_relaxed);
+		return gSettings;
+	}
+
 	std::uint64_t SettingsGen() noexcept { return gGen.load(std::memory_order_acquire); }
 
-	const Settings& ConfigNow()
+	const Settings& ConfigNow(std::uint64_t& a_gen)
 	{
 		thread_local Settings      kept;
 		thread_local std::uint64_t keptGen = 0;
@@ -152,7 +164,14 @@ namespace Plugin
 			kept = gSettings;
 			keptGen = gGen.load(std::memory_order_relaxed);
 		}
+		a_gen = keptGen;
 		return kept;
+	}
+
+	const Settings& ConfigNow()
+	{
+		std::uint64_t gen = 0;
+		return ConfigNow(gen);
 	}
 
 	void SetConfig(const Settings& a_settings)
@@ -172,7 +191,7 @@ namespace Plugin
 		if (IniText::SameText(a_key, "Preset")) {
 			if (a_value >= 0 && a_value < SettingsText::kPresetCount) {
 				SettingsText::ApplyPreset(gSettings, static_cast<std::size_t>(a_value), gFiles.values, gFiles.custom);
-				++gPicks;
+				gPicks = ++gOps;
 				taken = true;
 			}
 		} else {
@@ -180,7 +199,7 @@ namespace Plugin
 			// a knob set straight (the menu, DevBench) is counted, so a reload reading meanwhile keeps it even when it lands back on the
 			// value the read began with
 			if (const auto i = SettingsText::KnobIndex(a_key); taken && i < gKnobEdits.size()) {
-				++gKnobEdits[i];
+				gKnobEdits[i] = ++gOps;
 			}
 		}
 		gGen.fetch_add(1, std::memory_order_release);
@@ -193,7 +212,7 @@ namespace Plugin
 	{
 		std::lock_guard lock(gLock);
 		SettingsText::ApplyPreset(gSettings, a_preset, gFiles.values, gFiles.custom);
-		++gPicks;
+		gPicks = ++gOps;
 		gGen.fetch_add(1, std::memory_order_release);
 		WakeMeters();
 	}
@@ -282,7 +301,10 @@ namespace Plugin
 			const bool fromPick = picked && i < byPick.size() && presetSets(i) && now[i] == byPick[i];
 			// edited straight during the read: kept even when the edit came back to the value the read began with
 			const bool edited = i < gKnobEdits.size() && i < editsBefore.size() && gKnobEdits[i] != editsBefore[i];
-			if (edited || (now[i] != before[i] && !fromPick)) {
+			// ... unless a preset that sets this knob was picked after the edit: the pick replaced it, and its value is worked out
+			// again on the new files
+			const bool editStands = edited && !(picked && presetSets(i) && gPicks > gKnobEdits[i]);
+			if (editStands || (now[i] != before[i] && !fromPick)) {
 				values[i] = now[i];
 			}
 		}

@@ -47,7 +47,7 @@ namespace Plugin
 			RE::FormID    item{ 0 };   // a form id too: a spell made at run time may be gone by the frame that reads it
 			bool          dual{ false };
 			bool          handsUnread{ false };  // the event came off the main thread: the pass reads the hands
-			std::uint64_t gen{ 0 };              // the settings' change count when it was taken (SettingsGen)
+			std::uint64_t gen{ 0 };              // the change count of the settings it was judged by (ConfigNow)
 		};
 
 		// the main thread's: the pass asks the game about these actors, so no other thread may ever wait on them
@@ -82,7 +82,12 @@ namespace Plugin
 		std::mutex        gInLock;  // what other threads hand the pass; no game call is made under it
 		std::vector<Cast> gCasts;
 
-		std::atomic<bool>          gKey{ false };
+		std::atomic<bool> gKey{ false };
+		// gInLock with each value: the change count each of these inputs was taken under, so a switch-off drops only those taken
+		// before it (ResetAll) and keeps one made after Crossfire came back on
+		std::uint64_t gKeyAt{ 0 }, gBenchStageAt{ 0 }, gBenchHeatAt{ 0 }, gBenchChargeAt{ 0 }, gBenchHoldAt{ 0 };
+		// main thread: the change count the last switch-off read; a cast judged by older settings is never counted after it
+		std::uint64_t              gOffGen{ 0 };
 		std::atomic<bool>          gKeyHeld{ false };
 		std::atomic<int>           gBenchStage{ -1 };
 		std::atomic<bool>          gBenchHold{ false };  // DevBench's set=hold: the focus gate's key held by the bench, not the hand
@@ -322,7 +327,8 @@ namespace Plugin
 		const bool player = a_caster->IsPlayerRef();
 		// the switches as last published by the settings, not only as the pass last read them: Enemies turned on just before a
 		// cast counts it; nothing is queued while Crossfire is off (the pass that switches it on keeps what came after)
-		const auto& s = ConfigNow();
+		std::uint64_t gen = 0;
+		const auto&   s = ConfigNow(gen);
 		if (!s.enabled || (!player && !gEnemiesOn.load(std::memory_order_relaxed) && !s.enemies)) {
 			return;
 		}
@@ -342,7 +348,7 @@ namespace Plugin
 		{
 			std::lock_guard lock(gInLock);
 			if (gCasts.size() < 256) {
-				gCasts.push_back({ a_caster->GetFormID(), a_spell, dual, !main, SettingsGen() });
+				gCasts.push_back({ a_caster->GetFormID(), a_spell, dual, !main, gen });
 			}
 		}
 		if (player) {
@@ -399,10 +405,15 @@ namespace Plugin
 	void PressSurgeKey()
 	{
 		// nothing is taken while Crossfire is off: a press then would fire Surge the moment it is switched on
-		if (!ConfigNow().enabled) {
+		std::uint64_t gen = 0;
+		if (!ConfigNow(gen).enabled) {
 			return;
 		}
-		gKey = true;
+		{
+			std::lock_guard lock(gInLock);
+			gKeyAt = gen;
+			gKey = true;
+		}
 		WakeMeters();
 	}
 	void HoldSurgeKey(bool a_down)
@@ -412,21 +423,31 @@ namespace Plugin
 	}
 	void BenchHoldSurgeKey(bool a_down)
 	{
-		gBenchHold = a_down;
+		{
+			std::lock_guard lock(gInLock);
+			gBenchHoldAt = SettingsGen();
+			gBenchHold = a_down;
+		}
 		WakeMeters();
 	}
 	void BenchSetCharge(float a_charge)
 	{
+		std::lock_guard lock(gInLock);
+		gBenchChargeAt = SettingsGen();
 		gBenchCharge = std::isfinite(a_charge) ? std::clamp(a_charge, 0.0f, Heat::kFull) : 0.0f;
 		WakeMeters();
 	}
 	void BenchSetHeat(float a_heat)
 	{
+		std::lock_guard lock(gInLock);
+		gBenchHeatAt = SettingsGen();
 		gBenchHeat = std::isfinite(a_heat) ? std::clamp(a_heat, 0.0f, Heat::kFull) : 0.0f;
 		WakeMeters();
 	}
 	void BenchForceStage(Heat::Stage a_stage)
 	{
+		std::lock_guard lock(gInLock);
+		gBenchStageAt = SettingsGen();
 		gBenchStage = static_cast<int>(a_stage);
 		WakeMeters();
 	}
@@ -488,9 +509,10 @@ namespace Plugin
 		gArmed.fetch_and(~std::uint32_t{ kMetersWoken | kMetersTimed }, std::memory_order_relaxed);
 		gMeterFrames.fetch_add(1, std::memory_order_relaxed);
 		NewReadFrame();
-		// read before the settings: a cast taken after Crossfire came back on carries a later count, and a switch-off this frame keeps it
-		const auto readGen = SettingsGen();
-		const auto s = Config();
+		// the settings with their own change count: a cast judged by later settings (Crossfire back on) carries a later count, and a
+		// switch-off this frame keeps it
+		std::uint64_t readGen = 0;
+		const auto    s = Config(readGen);
 		gEnemiesOn = s.enemies;
 		gEnemyGrowth.clear();  // made again below from the enemies kept; a pass that stops early leaves it empty (grown art goes back)
 		// the frame's own time for the frame's work; a slept span only cools and drains the bars (Heat::SplitWake)
@@ -510,6 +532,7 @@ namespace Plugin
 				ReleaseSurge();
 				ReleaseMarks();
 			} else {
+				gOffGen = readGen;
 				ReleaseAll(readGen);
 			}
 		}
@@ -553,7 +576,14 @@ namespace Plugin
 				gPlayer.meter.Advance(sleptWith ? *sleptWith : t, wake.slept);
 			}
 			sleptWith = t;
+			// what the ward took since the last frame was taken in the state the frame starts in: never after this frame's casts, key or
+			// DevBench's values (a Heat set ends a cooldown), nor after its time (a cooldown ending now feeds none)
+			const bool wasBuilding = gPlayer.meter.Now() == Heat::Meter::State::kBuilding;
 			for (const auto& c : gCastsNow) {
+				// judged by settings a switch-off has since overtaken: queued after that switch-off's own clear, and never counted
+				if (c.gen <= gOffGen) {
+					continue;
+				}
 				auto*       actor = RE::TESForm::LookupByID<RE::Actor>(c.actor);
 				const auto* item = RE::TESForm::LookupByID<RE::MagicItem>(c.item);
 				if (!item) {
@@ -608,8 +638,6 @@ namespace Plugin
 			}
 			focusing = (t.mode == Heat::SurgeMode::kKey && (gKeyHeld.load() || gBenchHold.load())) || HandsCharged(player);
 			gPlayer.meter.Focus(t, focusing, dt);
-			// what the ward took since the last frame was taken in the state before this frame's time: a cooldown ending now feeds none
-			const bool wasBuilding = gPlayer.meter.Now() == Heat::Meter::State::kBuilding;
 			gPlayer.meter.Advance(t, dt);
 			// his roadmap's ward interaction: a spell a held ward stops feeds the Surge bar. The game spends the ward's power on it (its
 			// damage, as Dynamic Wards reads it), so it works with or without that mod; a power put back (a new ward) only re-reads.
@@ -807,13 +835,25 @@ namespace Plugin
 			std::lock_guard lock(gInLock);
 			std::erase_if(gCasts, [a_keepAfter](const Cast& a_cast) { return a_cast.gen <= a_keepAfter; });
 		}
-		gKey = false;
 		gKeyHeld = false;
-		gBenchHold = false;
 		gWardHit = false;
-		gBenchStage = -1;
-		gBenchHeat = -1.0f;
-		gBenchCharge = -1.0f;
+		// the key and DevBench's values: each taken under later settings than the switch-off read (Crossfire back on) stays
+		std::lock_guard lock(gInLock);
+		if (gKeyAt <= a_keepAfter) {
+			gKey = false;
+		}
+		if (gBenchHoldAt <= a_keepAfter) {
+			gBenchHold = false;
+		}
+		if (gBenchStageAt <= a_keepAfter) {
+			gBenchStage = -1;
+		}
+		if (gBenchHeatAt <= a_keepAfter) {
+			gBenchHeat = -1.0f;
+		}
+		if (gBenchChargeAt <= a_keepAfter) {
+			gBenchCharge = -1.0f;
+		}
 	}
 
 	MeterView PlayerView()

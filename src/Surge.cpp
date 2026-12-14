@@ -244,7 +244,8 @@ namespace Plugin
 		{
 			RE::FormID target{ 0 };
 			RE::FormID source{ 0 };
-			float      heat{ 0.0f };  // the Heat when it landed: a hit taken after a sleep is judged as it was
+			// its Heat's share past Warm when it landed, by that moment's Warm: judged as it was, whatever changed since
+			float share{ 0.0f };
 		};
 		struct RecentHit
 		{
@@ -308,10 +309,9 @@ namespace Plugin
 				return;
 			}
 			static const RE::BSFixedString chest{ "NPC Spine2 [Spn2]" };
-			const float                    warm = Heat::ThresholdsOf(a_s.tuning)[0];
 			for (const auto& h : hits) {
-				// each hit by the Heat it landed at (from Warm): a hit taken after a sleep is judged as it was
-				const float k = HeatShare(h.heat, warm);
+				// each hit by its share past Warm as it landed (NoteHit): a hit taken after a sleep or a settings change is judged as it was
+				const float k = h.share;
 				if (k <= 0.0f) {
 					continue;
 				}
@@ -1040,9 +1040,11 @@ namespace Plugin
 		if (!a_target || !a_source || !MetersAwake()) {
 			return;
 		}
+		// the Heat and the Warm it is judged against, both of this moment
+		const float      share = HeatShare(PlayerView().heat, Heat::ThresholdsOf(ConfigNow().tuning)[0]);
 		std::scoped_lock lock(gHitLock);
 		if (gNotedHits.size() < 64) {
-			gNotedHits.push_back({ a_target->GetFormID(), a_source, PlayerView().heat });
+			gNotedHits.push_back({ a_target->GetFormID(), a_source, share });
 		}
 	}
 
