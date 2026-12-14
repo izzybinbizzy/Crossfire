@@ -325,6 +325,11 @@ namespace Plugin
 		if (!s.enabled || (!player && !gEnemiesOn.load(std::memory_order_relaxed) && !s.enemies)) {
 			return;
 		}
+		// only a spell, scroll, potion or enchantment counts and wakes the meters (the game's form map is safe from any thread;
+		// nothing of the record is read here)
+		if (!RE::TESForm::LookupByID<RE::MagicItem>(a_spell)) {
+			return;
+		}
 		// the hands are read here only on the main thread (the cast's own moment, dual or not); an event from any other thread
 		// hands on ids alone and the pass reads the hands (src/Meters.cpp, the casts' loop) - game objects stay on the main thread
 		const bool main = Crossfire::OnMainThread();

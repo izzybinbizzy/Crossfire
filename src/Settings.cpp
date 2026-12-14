@@ -6,7 +6,7 @@
 //   Crossfire.ini                              the menu's, written whenever the menu changes a setting - never when it
 //                                                     was there and could not be read whole (SettingsFile.h)
 //   Crossfire - Advanced Settings.ini          every number, read and laid out by the shared AdvancedSettings.h:
-//                                                     written only when it is missing or lacks a value, never by the menu
+//                                                     written only when it is missing, never by the menu
 //   Crossfire - Advanced Settings - Custom.ini the player's own lines, never written
 // The preset picked in the menu goes over the shipped defaults and under the player's lines (SettingsText::WithPreset).
 // "Read the advanced files again" (the menu, DevBench) picks up a hand edit made while the game runs.
@@ -85,8 +85,8 @@ namespace Plugin
 			return read.taken;
 		}
 
-		// the Advanced Settings file (made or completed when it lacks a value) and the player's Custom file over it, each problem
-		// logged; and which knobs the Custom file sets
+		// the Advanced Settings file (made when it is missing; a value it lacks keeps its default and is named) and the player's
+		// Custom file over it, each problem logged; and which knobs the Custom file sets
 		// a_reload: the game is running (the menu's Read the files again): the shipped file is not rewritten then
 		AdvancedFiles ReadAdvancedFiles(bool a_reload = false)
 		{
@@ -114,7 +114,7 @@ namespace Plugin
 			const auto fromCustom = static_cast<std::size_t>(std::ranges::count(files.custom, true));
 			SKSE::log::info("advanced settings: {} of {} value(s) read from {}{}; the Custom file sets {}", r.read - std::min(r.read, fromCustom),
 				SettingsText::kKnobCount, AdvancedSettings::MainPath(SettingsText::kAdvancedFolder, SettingsText::kAdvancedTitle).filename().string(),
-				wrote ? " - it was missing a value and was written whole" : "", fromCustom);
+				wrote ? " - it was missing and was written whole" : "", fromCustom);
 			return files;
 		}
 	}

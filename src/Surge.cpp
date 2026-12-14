@@ -1289,10 +1289,11 @@ namespace Plugin
 		       gLight[1].load() == 1.0f;
 	}
 
+	// enemy spells kept while no shooter grows (gTheirSpells) need no pass: nothing grows them, and a shooter growing again wakes it
 	bool SurgeAtRest()
 	{
 		return gPower == 1.0f && gWild == 0.0f && gNodes.empty() && gControllers.empty() && gSpawned.empty() && gRiding.empty() && gLingering.empty() &&
-		       gUnattached.empty() && !gCopiesWaiting.load(std::memory_order_relaxed) && gTheirSpells.empty() && gShootersShown == 0 &&
+		       gUnattached.empty() && !gCopiesWaiting.load(std::memory_order_relaxed) && gShootersShown == 0 &&
 		       gRecentHits.empty() && !gCasting[0] && !gCasting[1] && !gHitArtAlive && gLight[0].load() == 1.0f && gLight[1].load() == 1.0f &&
 		       !(gTime < gVentUntil);
 	}

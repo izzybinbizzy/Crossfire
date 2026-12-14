@@ -288,8 +288,7 @@ namespace Plugin
 		// values only, off the main thread too: what this AddImpact handed over and the projectile's own fields (its parent cell's
 		// id); the struck reference is resolved, and the place worked out, by the main thread (Capture)
 		const auto* cell = a_projectile->GetParentCell();
-		NotedImpact n{ a_impact->desiredTargetLoc, rd.spell->GetFormID(), cell ? cell->GetFormID() : 0, gMarkSize.load(std::memory_order_relaxed),
-			a_impact->collidee };
+		NotedImpact n{ a_impact->desiredTargetLoc, rd.spell->GetFormID(), cell ? cell->GetFormID() : 0, 1.0f, a_impact->collidee };
 		// on the main thread (the usual AddImpact) the struck actor's feet are read now, at the impact itself
 		if (Crossfire::OnMainThread()) {
 			if (const auto hit = a_impact->collidee.get(); hit && hit->As<RE::Actor>()) {
@@ -301,6 +300,8 @@ namespace Plugin
 		if (window != gCaptureGen.load(std::memory_order_relaxed) || !gOpen.load(std::memory_order_relaxed)) {
 			return;
 		}
+		// the window's size as the pass published it under this lock: a read before the lock could still hold the last window's
+		n.size = gMarkSize.load(std::memory_order_relaxed);
 		// a spray still on the same ground is handed back the impact it already holds: that is no new impact. A new projectile
 		// whose impact reuses a freed one's address is new
 		const auto from = a_projectile->GetFormID();
