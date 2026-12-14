@@ -11,6 +11,7 @@
 #include "FloorLightChecks.h"
 #include "Po3TweaksChecks.h"
 #include "SettingsFileChecks.h"
+#include "ShaderTextChecks.h"
 #include "Surge.h"
 #include "Marks.h"
 #include "LightCurve.h"
@@ -1610,6 +1611,7 @@ int main(int argc, char** argv)
 	FloorLightChecks::Run(Check);
 	Po3TweaksChecks::Run(Check);
 	SettingsFileChecks::Run(Check);  // the reader of Crossfire.ini and the clash files: a file there but unreadable is never "no file"
+	ShaderTextChecks::Run(Check);    // the lighting reader's shader, feature file and Community Shaders log readers
 	std::printf("%d passed, %d failed\n", gPassed, gFailed);
 	return gFailed == 0 ? 0 : 1;
 }
