@@ -149,6 +149,7 @@ namespace Plugin
 			const auto args = json::parse(a_args ? a_args : "", nullptr, false);
 			const auto set = Field(args, "set");
 			bool       ok = true;
+			bool       bench = false;  // a bench value: refused only while Crossfire is off
 			float      number = 0.0f;
 			const auto text = Field(args, "value");
 			// the whole value a number: "1junk" is no 1
@@ -156,16 +157,21 @@ namespace Plugin
 			const bool haveNumber = !text.empty() && read.ec == std::errc{} && read.ptr == text.data() + text.size() && std::isfinite(number);
 			// the bench values are refused while Crossfire is off: the reply says so
 			if (set == "charge" && haveNumber) {
+				bench = true;
 				ok = BenchSetCharge(number);
 			} else if (set == "heat" && haveNumber) {
+				bench = true;
 				ok = BenchSetHeat(number);
 			} else if (set == "stage" && haveNumber && number >= 0.0f && number <= 4.0f) {
+				bench = true;
 				ok = BenchForceStage(static_cast<Heat::Stage>(static_cast<int>(number)));
 			} else if (set == "surge") {
+				bench = true;
 				ok = BenchForceStage(Heat::Stage::kSurge);
 			} else if (set == "key") {
 				PressSurgeKey();
 			} else if (set == "hold" && haveNumber) {
+				bench = true;
 				ok = BenchHoldSurgeKey(number != 0.0f);
 			} else if (set == "preset" && haveNumber && number >= 0.0f && number < static_cast<float>(std::size(SettingsText::kPresets))) {
 				ApplyPreset(static_cast<std::size_t>(number));
@@ -180,7 +186,9 @@ namespace Plugin
 			} else {
 				ok = false;
 			}
-			if (a_write) {
+			if (a_write && !ok && bench) {
+				a_write(a_sink, R"({"queued":false,"error":"Crossfire is switched off: the bars take no value until it is on"})");
+			} else if (a_write) {
 				a_write(a_sink, ok ? R"({"queued":true})" :
 									 R"j({"queued":false,"error":"set is charge or heat (value), stage (value 0-4), surge, key, hold (value 0 or 1), preset (value 0-2), visuals (value 0 or 1), reload or setting (key, value)"})j");
 			}

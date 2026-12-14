@@ -772,13 +772,15 @@ namespace
 		CHECK(!h.Changed(std::numeric_limits<float>::infinity()));
 
 		// on inverse-square lighting the cutoff a hand light takes (AU20): at the factor 1 it stays; at any factor the light's reach,
-		// as the shader works it out (reach^2 = K x fade / cutoff - offset x size^2), is exactly that factor times its own - for a
+		// as the shader works it out (reach^2 = K x 4 fade / cutoff - offset x size^2), is exactly that factor times its own - for a
 		// small light and a large one, a dim and a bright one, the hand cooling below 1 too
 		CHECK(Near(HandFactor::ReachCutoffFactor(1.0f, 1.0f, 1.2f, 0.2f, 1.414f), 1.0f));
 		bool reachFollows = true;
 		for (const float factor : { 0.35f, 1.15f, 1.3f, 1.6f, 2.0f }) {
 			for (const auto [fade, cutoff, size] : { std::array{ 1.0f, 0.1f, 1.414f }, std::array{ 3.0f, 0.4f, 1.414f }, std::array{ 0.6f, 0.05f, 3.0f } }) {
-				const auto  reach2 = [size](float a_fade, float a_cutoff) { return HandFactor::kIslK * a_fade / a_cutoff - HandFactor::kReachOffset * size * size; };
+				const auto reach2 = [size](float a_fade, float a_cutoff) {
+					return HandFactor::kIntensity * HandFactor::kIslK * a_fade / a_cutoff - HandFactor::kReachOffset * size * size;
+				};
 				const float c = cutoff * HandFactor::ReachCutoffFactor(factor, factor, fade, cutoff, size);
 				const float want = factor * factor * reach2(fade, cutoff), got = reach2(fade * factor, c);
 				reachFollows = reachFollows && reach2(fade, cutoff) > 0.0f && std::abs(got - want) <= 1.0e-3f * want;
@@ -786,6 +788,17 @@ namespace
 		}
 		CHECK(reachFollows);
 		CHECK(Near(HandFactor::ReachCutoffFactor(2.0f, 2.0f, 1.0f, 0.0f, 1.414f), 0.5f));  // no cutoff: brightness over reach^2
+		// our own light's cutoff (CutoffFor): the radius the shader works out from it - sqrt(K (2 x 4 fade - cutoff size^2) /
+		// (2 cutoff)), Open Shaders' and Community Shaders 1.4.6's - is the reach asked for, wherever the cutoff is not held
+		bool reachAsked = true;
+		for (const auto [fade, reach] : { std::array{ 0.9f, 160.0f }, std::array{ 2.4f, 340.0f }, std::array{ 0.5f, 200.0f }, std::array{ 1.2f, 600.0f } }) {
+			const float c = HandFactor::CutoffFor(fade, reach, 1.414f);
+			const float drawn = std::sqrt(HandFactor::kIslK * (2.0f * HandFactor::kIntensity * fade - c * 1.414f * 1.414f) / (2.0f * c));
+			reachAsked = reachAsked && c > 0.01f && c < 0.99f && std::abs(drawn - reach) <= 1.0e-3f * reach;
+		}
+		CHECK(reachAsked);
+		CHECK(HandFactor::CutoffFor(1.0f, 1.0f, 1.414f) == 0.99f && HandFactor::CutoffFor(0.001f, 5000.0f, 1.414f) == 0.01f);
+		CHECK(HandFactor::CutoffFor(std::numeric_limits<float>::quiet_NaN(), 100.0f, 1.414f) == 0.99f);
 	}
 
 	void SettingsFiles()

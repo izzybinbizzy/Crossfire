@@ -243,6 +243,17 @@ namespace Crossfire
 			const StreamRef* leading{ nullptr };
 		};
 
+		// a stream of one side comes at the other: a beam aims at it; a spray or breath sits at the hand, so the corridor alone held a
+		// lock for a caster who had turned away - it is in the corridor AND aims at the other side
+		[[nodiscard]] bool Aims(const StreamRef& a_s, Vec3 a_from, Vec3 a_to)
+		{
+			if (a_s.info->stream == Core::Stream::kBeam) {
+				return Core::BeamAims(a_s.now, a_s.dir, a_to, a_s.radius);
+			}
+			return Core::InCorridor(Core::Project(a_s.now, a_from, a_to), Core::Length(a_to - a_from), a_s.radius) &&
+			       Core::BeamAims(a_s.now, a_s.dir, a_to, a_s.radius);
+		}
+
 		[[nodiscard]] Seen Look(std::uint32_t a_shooter, Vec3 a_from, Vec3 a_to)
 		{
 			Seen       out;
@@ -251,18 +262,10 @@ namespace Crossfire
 				return out;
 			}
 			out.streaming = !it->second.empty();
-			const float D = Core::Length(a_to - a_from);
-			bool        sources[4]{};
+			bool sources[4]{};
 			for (const auto i : it->second) {
 				const auto& s = gStreams[i];
-				bool        ok = false;
-				// a spray or breath sits at the hand, so the corridor alone held a lock for a caster who had turned away
-				if (s.info->stream == Core::Stream::kBeam) {
-					ok = Core::BeamAims(s.now, s.dir, a_to, s.radius);
-				} else {
-					ok = Core::InCorridor(Core::Project(s.now, a_from, a_to), D, s.radius) && Core::BeamAims(s.now, s.dir, a_to, s.radius);
-				}
-				if (!ok) {
+				if (!Aims(s, a_from, a_to)) {
 					continue;
 				}
 				out.seen = true;
@@ -578,6 +581,11 @@ namespace Crossfire
 				}
 				for (const auto i : it->second) {
 					const auto& s = gStreams[i];
+					// only a stream that comes at the other side is part of the lock (Look's test): one aimed elsewhere - the other hand's
+					// spray at another foe - is never cut, and one that turned away is let go (RestoreBeams gives its range back)
+					if (!Aims(s, sideA ? a_s.muzzleA : a_s.muzzleB, sideA ? a_s.muzzleB : a_s.muzzleA)) {
+						continue;
+					}
 					// every stream that locks is a beam or a spray, and a spray (Flames, Frostbite, a breath) is ONE long-lived
 					// FlameProjectile at the hand that reaches out to its range (ClashClassify: ProjectileFlame -> kStream), so
 					// both are cut at the front

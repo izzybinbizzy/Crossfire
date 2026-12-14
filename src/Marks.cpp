@@ -84,8 +84,6 @@ namespace Plugin
 
 		Marks::Point PointOf(const RE::NiPoint3& a_p) { return { a_p.x, a_p.y, a_p.z }; }
 
-		// where a reference is, as one number: its interior cell, or the worldspace of its exterior (walking from one exterior
-		// cell into the next keeps a mark; a load door or fast travel does not). 0: not placed anywhere yet
 		// where a cell is: an interior cell by itself, an exterior one by its worldspace (main thread)
 		std::uint64_t PlaceOfCell(const RE::TESObjectCELL* a_cell)
 		{
@@ -99,6 +97,8 @@ namespace Plugin
 			return world ? (2ull << 32) | world->GetFormID() : (1ull << 32) | a_cell->GetFormID();
 		}
 
+		// where a reference is, as one number: its interior cell, or the worldspace of its exterior (walking from one exterior
+		// cell into the next keeps a mark; a load door or fast travel does not). 0: not placed anywhere yet
 		std::uint64_t PlaceOf(const RE::TESObjectREFR* a_ref) { return PlaceOfCell(a_ref ? a_ref->GetParentCell() : nullptr); }
 
 		void EndLook(std::uint32_t a_id)

@@ -235,6 +235,18 @@ namespace Plugin
 
 		RE::MagicCaster* HandCaster(RE::Actor* a_actor, std::size_t a_hand) { return a_actor->GetActorRuntimeData().magicCasters[a_hand]; }
 
+		// a hand still casting (a held spell goes on through a cooldown's end, and the game sends no second cast event for it)
+		bool CastingNow(RE::Actor* a_actor)
+		{
+			for (std::size_t i = 0; a_actor && i < 2; ++i) {
+				const auto* caster = HandCaster(a_actor, i);
+				if (caster && caster->currentSpell && caster->state.get() == RE::MagicCaster::State::kCasting) {
+					return true;
+				}
+			}
+			return false;
+		}
+
 		// the hands' held spells this frame
 		void Held(RE::Actor* a_actor, Track& a_track, const Heat::Tuning& a_t, const Settings& a_s, float a_delta)
 		{
@@ -538,7 +550,7 @@ namespace Plugin
 		// a ward hit wakes the pass only while there is one to run: Crossfire on, with a player
 		gWardsFeedOn = on && s.tuning.wardsFeed;
 		// switched off: everything let go, its inputs too. Switched on: only the state is let go - the inputs taken since (casts, the
-		// key, DevBench's values; OnCast and PressSurgeKey take nothing while Crossfire is off) are the new session's and stay where they
+		// key, DevBench's values; OnCast, PressSurgeKey and the bench take nothing while Crossfire is off) are the new session's and stay where they
 		// are, so none taken during the reset is lost
 		if (on != std::exchange(gWasOn, on)) {
 			if (on) {
@@ -692,8 +704,9 @@ namespace Plugin
 				if (const float back = Regen(actor, track, enemyTuning, dt); back > 0.0f) {
 					takeBack.emplace_back(actorPtr, back);
 				}
-				// an idle meter holds nothing: its next cast makes it anew
-				if (track.meter.Idle()) {
+				// an idle meter holds nothing: its next cast makes it anew - unless a hand still casts: a held spell that went on past the
+				// cooldown's end (Held ran before Advance ended it) builds again next frame, with no new cast to make the meter again
+				if (track.meter.Idle() && !CastingNow(actor)) {
 					it = gEnemies.erase(it);
 				} else {
 					NoteEnemyGrowth(actorPtr, track, enemyTuning, s);

@@ -13,18 +13,27 @@
 
 namespace HandFactor
 {
-	// Community Shaders' inverse-square lighting: cutoff = K x fade / (reach^2 + size^2) - a light's reach comes from its fade and
-	// its cutoff, never its radius. The shader takes kReachOffset x size^2 off K x fade / cutoff (Illuminated's LightMath.h)
+	// Community Shaders' inverse-square lighting: a light's reach comes from its fade and its cutoff, never its radius. Light Limit
+	// Fix draws it at kIntensity times its fade and works out reach^2 = K x 4 fade / cutoff - kReachOffset x size^2 (Open Shaders'
+	// LightLimitFix.cpp, Community Shaders 1.4.6's add-on), so the cutoff for a reach is 4 K fade / (reach^2 + K/2 size^2)
 	inline constexpr float kIslK = 3918.88f;
 	inline constexpr float kReachOffset = kIslK / 2.0f;
+	inline constexpr float kIntensity = 4.0f;
+
+	// the cutoff a light of a_fade and a_size takes to reach a_reach, held to the 0.01 to 0.99 our own lights keep
+	[[nodiscard]] inline float CutoffFor(float a_fade, float a_reach, float a_size) noexcept
+	{
+		const float c = kIntensity * kIslK * a_fade / (a_reach * a_reach + kReachOffset * a_size * a_size);
+		return std::isfinite(c) ? std::clamp(c, 0.01f, 0.99f) : 0.99f;
+	}
 
 	// how much such a light's cutoff is multiplied so it reaches a_reach times as far at a_brightness times its fade, from its own
-	// base fade, cutoff and size: Illuminated's LightMath::ReachCutoffFactor, the same numbers, so a hand light grows alike under
-	// Crossfire and Illuminated (on ENB and Vanilla the radius does it)
+	// base fade, cutoff and size: Illuminated's LightMath::ReachCutoffFactor with the renderer's four times the fade, so the reach
+	// grows by the factor on Community Shaders as the radius does on ENB and Vanilla
 	[[nodiscard]] inline float ReachCutoffFactor(float a_brightness, float a_reach, float a_fade, float a_cutoff, float a_size) noexcept
 	{
 		const float q2 = a_reach * a_reach;
-		const float whole = a_cutoff > 0.0f ? kIslK * a_fade / a_cutoff : 0.0f;
+		const float whole = a_cutoff > 0.0f ? kIntensity * kIslK * a_fade / a_cutoff : 0.0f;
 		const float offset = kReachOffset * a_size * a_size;
 		const float share = std::isfinite(whole + offset) && whole > 0.0f ? std::clamp(offset / whole, 0.0f, 1.0f) : 0.0f;
 		return a_brightness / (std::max)(q2 + (1.0f - q2) * share, 1.0e-4f);

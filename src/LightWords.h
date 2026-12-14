@@ -22,7 +22,7 @@ namespace LightWords
 	inline constexpr const char* kClash = "CrossfireClashLight";  // ClashLights.cpp's: the clash designs' and the afterglows'
 
 	inline constexpr std::uint32_t kInverseSquare = 1u << 10, kInitialised = 1u << 8;
-	inline constexpr float         kK = HandFactor::kIslK;  // cutoff = K * fade / (reach^2 + size^2)
+	inline constexpr float         kK = HandFactor::kIslK;  // cutoff = 4 K fade / (reach^2 + K/2 size^2): HandFactor::CutoffFor
 	inline constexpr float         kSize = 1.414f;          // the light's size, carried in its radius' z
 
 	// read once at data load by Lighting.cpp (the shared GameLighting.h), before any light of ours is made
@@ -39,7 +39,7 @@ namespace LightWords
 	// third word (Community Shaders' light-record id) cleared
 	inline void Write(RE::NiPointLight* a_light, float a_fade, float a_reach) noexcept
 	{
-		const float                        cutoff = std::clamp(kK * a_fade / (a_reach * a_reach + kSize * kSize), 0.01f, 0.99f);
+		const float                        cutoff = HandFactor::CutoffFor(a_fade, a_reach, kSize);
 		const bool                         drawn = InverseSquareDrawn();
 		const std::array<std::uint32_t, 2> words{ drawn ? kInverseSquare | kInitialised : kInitialised, drawn ? std::bit_cast<std::uint32_t>(cutoff) : 0u };
 		std::memcpy(reinterpret_cast<std::byte*>(&a_light->GetLightRuntimeData()), words.data(), sizeof(words));

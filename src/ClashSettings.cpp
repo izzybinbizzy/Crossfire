@@ -212,7 +212,9 @@ namespace Crossfire
 		}
 
 		std::atomic<bool> gSaveFailed{ false };  // the last save failed and none has worked since (ClashSaveFailed)
-		std::uint64_t     gSavedRev{ 0 };        // gMenuLock: counts the saves that worked, so a reload read before one is not taken
+		// gMenuLock: counts the saves begun (each saving change bumps it as it is taken, under gSaving), so a reload read before one -
+		// written since or still writing - is not taken
+		std::uint64_t gSavedRev{ 0 };
 
 		// true when the file was written
 		bool Save(const Core::Config& a_config)
@@ -258,8 +260,6 @@ namespace Crossfire
 				constexpr std::string_view kNote = "Crossfire Clashes.ini could not be saved; Crossfire.log says why";
 				std::scoped_lock           notes(gMenuLock);
 				std::erase(gNotes, kNote);
-				// under gMenuLock: a reload read before this save is refused by Take, which reads it under the same lock
-				++gSavedRev;
 			}
 			return true;
 		}
@@ -301,7 +301,8 @@ namespace Crossfire
 				if (a_expect && gMenuEdits != *a_expect) {
 					return false;
 				}
-				// a save made after the files were read wrote what the menu holds now: the older read would put it back
+				// a save begun after the files were read (written since, or still writing) holds what the menu holds now: the older read
+				// would put it back
 				if (a_savedAt && gSavedRev != *a_savedAt) {
 					return false;
 				}
@@ -435,6 +436,8 @@ namespace Crossfire
 			gMenu.groundSurge = a_on[5];
 			gen = ++gMenuGen;
 			++gMenuEdits;
+			// a save begins: a reload read before it is refused (Take), whether or not the save is done by then
+			gSavedRev += a_save ? 1 : 0;
 			return gMenu;
 		}();
 		Hand(std::move(now), a_save, gen);
@@ -460,6 +463,7 @@ namespace Crossfire
 			TakeSettings(gMenu, a_config);
 			gen = ++gMenuGen;
 			++gMenuEdits;
+			gSavedRev += a_save ? 1 : 0;  // a save begins (SetVisuals)
 			return gMenu;
 		}();
 		Hand(std::move(now), a_save, gen);
@@ -482,6 +486,8 @@ namespace Crossfire
 				++gMenuEdits;
 			}
 			gen = gMenuGen;
+			// a refused change still saves what the menu holds: a save begins (SetVisuals)
+			gSavedRev += a_save ? 1 : 0;
 			return gMenu;
 		}();
 		if (taken || a_save) {
