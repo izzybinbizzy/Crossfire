@@ -13,6 +13,8 @@
 
 #include "HandFactor.h"
 
+#include <cstring>
+
 namespace LightWords
 {
 	// our lights' names: the hand scaling leaves both alone

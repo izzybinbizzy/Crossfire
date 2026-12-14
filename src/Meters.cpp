@@ -421,35 +421,50 @@ namespace Plugin
 		gKeyHeld = a_down;
 		WakeMeters();
 	}
-	void BenchHoldSurgeKey(bool a_down)
+	namespace
 	{
+		// a bench value is taken only while Crossfire is on, stamped with the settings count that judged it (PressSurgeKey's way):
+		// one sent while it is off would play the moment it is switched on
+		template <class Set>
+		bool TakeBench(std::uint64_t& a_at, Set&& a_set)
 		{
-			std::lock_guard lock(gInLock);
-			gBenchHoldAt = SettingsGen();
-			gBenchHold = a_down;
+			std::uint64_t gen = 0;
+			if (!ConfigNow(gen).enabled) {
+				return false;
+			}
+			{
+				std::lock_guard lock(gInLock);
+				a_at = gen;
+				a_set();
+			}
+			WakeMeters();
+			return true;
 		}
-		WakeMeters();
 	}
-	void BenchSetCharge(float a_charge)
+
+	bool BenchHoldSurgeKey(bool a_down)
 	{
-		std::lock_guard lock(gInLock);
-		gBenchChargeAt = SettingsGen();
-		gBenchCharge = std::isfinite(a_charge) ? std::clamp(a_charge, 0.0f, Heat::kFull) : 0.0f;
-		WakeMeters();
+		// let go: always taken (it can only end a hold)
+		if (!a_down) {
+			std::lock_guard lock(gInLock);
+			gBenchHold = false;
+			return true;
+		}
+		return TakeBench(gBenchHoldAt, [] { gBenchHold = true; });
 	}
-	void BenchSetHeat(float a_heat)
+	bool BenchSetCharge(float a_charge)
 	{
-		std::lock_guard lock(gInLock);
-		gBenchHeatAt = SettingsGen();
-		gBenchHeat = std::isfinite(a_heat) ? std::clamp(a_heat, 0.0f, Heat::kFull) : 0.0f;
-		WakeMeters();
+		const float charge = std::isfinite(a_charge) ? std::clamp(a_charge, 0.0f, Heat::kFull) : 0.0f;
+		return TakeBench(gBenchChargeAt, [charge] { gBenchCharge = charge; });
 	}
-	void BenchForceStage(Heat::Stage a_stage)
+	bool BenchSetHeat(float a_heat)
 	{
-		std::lock_guard lock(gInLock);
-		gBenchStageAt = SettingsGen();
-		gBenchStage = static_cast<int>(a_stage);
-		WakeMeters();
+		const float heat = std::isfinite(a_heat) ? std::clamp(a_heat, 0.0f, Heat::kFull) : 0.0f;
+		return TakeBench(gBenchHeatAt, [heat] { gBenchHeat = heat; });
+	}
+	bool BenchForceStage(Heat::Stage a_stage)
+	{
+		return TakeBench(gBenchStageAt, [a_stage] { gBenchStage = static_cast<int>(a_stage); });
 	}
 
 	namespace

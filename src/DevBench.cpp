@@ -154,18 +154,19 @@ namespace Plugin
 			// the whole value a number: "1junk" is no 1
 			const auto read = text.empty() ? std::from_chars_result{} : std::from_chars(text.data(), text.data() + text.size(), number);
 			const bool haveNumber = !text.empty() && read.ec == std::errc{} && read.ptr == text.data() + text.size() && std::isfinite(number);
+			// the bench values are refused while Crossfire is off: the reply says so
 			if (set == "charge" && haveNumber) {
-				BenchSetCharge(number);
+				ok = BenchSetCharge(number);
 			} else if (set == "heat" && haveNumber) {
-				BenchSetHeat(number);
+				ok = BenchSetHeat(number);
 			} else if (set == "stage" && haveNumber && number >= 0.0f && number <= 4.0f) {
-				BenchForceStage(static_cast<Heat::Stage>(static_cast<int>(number)));
+				ok = BenchForceStage(static_cast<Heat::Stage>(static_cast<int>(number)));
 			} else if (set == "surge") {
-				BenchForceStage(Heat::Stage::kSurge);
+				ok = BenchForceStage(Heat::Stage::kSurge);
 			} else if (set == "key") {
 				PressSurgeKey();
 			} else if (set == "hold" && haveNumber) {
-				BenchHoldSurgeKey(number != 0.0f);
+				ok = BenchHoldSurgeKey(number != 0.0f);
 			} else if (set == "preset" && haveNumber && number >= 0.0f && number < static_cast<float>(std::size(SettingsText::kPresets))) {
 				ApplyPreset(static_cast<std::size_t>(number));
 			} else if (set == "visuals" && (VisualPick(args) == 0 || VisualPick(args) == 1)) {

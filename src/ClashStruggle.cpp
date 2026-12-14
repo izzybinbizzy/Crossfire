@@ -16,6 +16,7 @@
 #include "CrossfireAPI.h"
 
 #include <cstdio>
+#include <cstring>
 #include <limits>
 
 namespace Crossfire

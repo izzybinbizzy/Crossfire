@@ -110,11 +110,12 @@ namespace Plugin
 	void ResetAll(std::uint64_t a_keepAfter = UINT64_MAX);  // a game is loading (every cast dropped)
 	void PressSurgeKey();                                   // any thread: the key went down (acted on next frame, if the game is not in a menu)
 	void HoldSurgeKey(bool a_down);                         // any thread: the key held or let go (the focus gate)
-	void BenchHoldSurgeKey(bool a_down);                    // any thread: DevBench holds the key or lets it go (kept apart from the real key)
-	// the bench (DevBench, the Debug page): the player's bars, on the next frame
-	void BenchSetCharge(float a_charge);
-	void BenchSetHeat(float a_heat);
-	void BenchForceStage(Heat::Stage a_stage);
+	// the bench (DevBench, the Debug page): the player's bars, on the next frame; false while Crossfire is off (nothing is taken then,
+	// as with the key, so nothing plays at the switch-on)
+	bool BenchHoldSurgeKey(bool a_down);  // DevBench holds the key or lets it go (kept apart from the real key); a let-go is always taken
+	bool BenchSetCharge(float a_charge);
+	bool BenchSetHeat(float a_heat);
+	bool BenchForceStage(Heat::Stage a_stage);
 
 	struct MeterView
 	{

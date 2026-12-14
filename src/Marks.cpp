@@ -40,8 +40,10 @@ namespace Plugin
 			RE::NiPoint3 at;
 			RE::FormID   spell{ 0 };
 			RE::FormID   cell{ 0 };
-			float        size{ 1.0f };                                     // as big as the player's impacts were when it landed (gMarkSize)
-			float        feet{ std::numeric_limits<float>::quiet_NaN() };  // the struck actor's feet at the impact, when read then
+			float        size{ 1.0f };  // as big as the player's impacts were when it landed (gMarkSize)
+			// whom it struck, a handle's value only: resolved on the main thread (Capture), never off it
+			RE::ObjectRefHandle hit;
+			float               feet{ std::numeric_limits<float>::quiet_NaN() };  // the struck actor's feet at the impact, when read then
 		};
 		std::mutex               gNotedLock;
 		std::vector<NotedImpact> gNoted;  // gNotedLock
@@ -172,11 +174,17 @@ namespace Plugin
 				// the size it landed at; a_size only for an impact noted before any size was published
 				const float size = std::isfinite(n.size) && n.size > 0.0f ? n.size : a_size;
 				// a spell that struck someone hit them at chest height: the mark goes on the ground at their feet as they stood at the hit,
-				// where it burns and where its reach finds them. Off the main thread no feet were read: the mark stays at the impact,
-				// never at where the actor stands later (a step onto a ledge since would move it there)
+				// where it burns and where its reach finds them
 				RE::NiPoint3 at = n.at;
 				if (std::isfinite(n.feet)) {
 					at.z = n.feet;
+				} else if (n.hit) {
+					// heard off the main thread, no feet read: on an actor (or on one gone since) the impact is in the air, and where the
+					// actor stands now is not where it was hit - no mark rather than one hanging there
+					const auto hit = n.hit.get();
+					if (!hit || hit->As<RE::Actor>()) {
+						continue;
+					}
 				}
 				const auto added = gPool.Add(PointOf(at), element, a_r, n.cell ? PlaceOfCell(cell) : 0, size);
 				if (added.id) {
@@ -306,7 +314,7 @@ namespace Plugin
 		// values only, off the main thread too: what this AddImpact handed over and the projectile's own fields (its parent cell's
 		// id); the place is worked out by the main thread (Capture)
 		const auto* cell = a_projectile->GetParentCell();
-		NotedImpact n{ a_impact->desiredTargetLoc, rd.spell->GetFormID(), cell ? cell->GetFormID() : 0, size };
+		NotedImpact n{ a_impact->desiredTargetLoc, rd.spell->GetFormID(), cell ? cell->GetFormID() : 0, size, a_impact->collidee };
 		// on the main thread (the usual AddImpact) the struck actor's feet are read now, at the impact itself
 		if (Crossfire::OnMainThread()) {
 			if (const auto hit = a_impact->collidee.get(); hit && hit->As<RE::Actor>()) {

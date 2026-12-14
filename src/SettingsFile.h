@@ -376,7 +376,7 @@ namespace SettingsFile
 	// permission) for the log, where a stream says only that it failed: 0, or the cause of the first step that failed (EIO when
 	// the runtime gave none). a_lineEnds: text mode, each line end two bytes on the disk as Notepad writes; else the bytes as
 	// they are. a_replace false: put in place only while no file has that name (a file made meanwhile is never written over; the
-	// cause is then that it exists). The Illuminated Core Framework's way (its Kernel.cpp WriteText)
+	// cause is then that it exists)
 	namespace Detail
 	{
 		// the platform's three calls the writer needs (the Windows C runtime's on Windows, POSIX's elsewhere - the off-game tests)
