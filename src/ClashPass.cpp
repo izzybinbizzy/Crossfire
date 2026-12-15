@@ -1272,6 +1272,7 @@ namespace Crossfire
 		}
 		tasks->AddTask([look = *look, pair = std::string(a_pair), a_color, a_ahead, a_up, size]() {
 			Safe::Guarded("a design shown for DevBench", [&] {
+				NoteTask();
 				auto* player = RE::PlayerCharacter::GetSingleton();
 				if (!player) {
 					return;

@@ -102,6 +102,9 @@ namespace Crossfire
 		// spray hits the game reported off the main thread: the impact lists the pass walks on the main thread could change
 		// under it then (0 = never seen)
 		std::atomic<std::uint64_t> impactsOffThread{ 0 };
+		// our own SKSE tasks that ran off the main thread, and those of them that ran while the player's update ran our pass
+		// (0 = never seen; DevBench reads them, nothing acts on them)
+		std::atomic<std::uint64_t> tasksOffThread{ 0 }, tasksInPass{ 0 };
 	};
 	[[nodiscard]] Stats& Counters();
 
@@ -110,6 +113,8 @@ namespace Crossfire
 	void               TurnProjectile(RE::Projectile* a_p, Core::Vec3 a_dir);                                                   // its velocity, angles and model together
 	bool               LockAtLaunch(RE::Projectile* a_p, const Info& a_info, RE::Actor* a_shooter, const Core::Config& a_cfg);  // a bolt the pass first sees
 	void               LockBeam(RE::Projectile* a_p);                                                                           // a one-shot bolt, as it picks its target
+	void               InPass(bool a_in) noexcept;                                                                              // main thread: the player's update is running our pass, or no longer
+	void               NoteTask() noexcept;                                                                                     // first thing in each task of ours: counted when it ran off the main thread
 	[[nodiscard]] bool OnMainThread();                                                                                          // the game's main thread (the one SKSE's post-load ran on)
 
 	// one stream projectile of this frame's pass, for ClashStruggle.cpp; `entry` stays valid until the end of the pass

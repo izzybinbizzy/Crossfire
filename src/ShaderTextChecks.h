@@ -16,7 +16,7 @@ namespace ShaderTextChecks
 	using Check = void (*)(bool a_ok, const char* a_what, int a_line);
 
 	// the checks one Run makes (raise it when checks are added)
-	inline constexpr int kCount = 49;
+	inline constexpr int kCount = 50;
 
 #define SHADERTEXT_CHECK(...) a_check((__VA_ARGS__), #__VA_ARGS__, __LINE__)
 
@@ -93,6 +93,9 @@ namespace ShaderTextChecks
 		SHADERTEXT_CHECK(!ShaderText::FeatureIniLoads("") && !ShaderText::FeatureIniLoads("[Info]\nVersion =\n") &&
 						 !ShaderText::FeatureIniLoads("[Other]\nVersion = 1-1\n") && !ShaderText::FeatureIniLoads("[Info]\n; Version = 1-1\n"));
 		SHADERTEXT_CHECK(ShaderText::FeatureIniLoads("[Other]\nVersion = 1\n[Info]\nName = x\nVersion = 3-1\n"));
+		// a Version given twice: the last one is read, as SimpleIni keeps it - in one [Info] or across two
+		SHADERTEXT_CHECK(ShaderText::FeatureIniLoads("[Info]\nVersion = 1-0-0\nVersion = 1-1-0\n") &&
+						 !ShaderText::FeatureIniLoads("[Info]\nVersion = 1-1-0\n[Other]\nx = 1\n[Info]\nVersion = 1-0-0\n"));
 		SHADERTEXT_CHECK(!ShaderText::FeatureIniLoads("[Info]\nVersion = 1-0-9\n") && !ShaderText::FeatureIniLoads("[Info]\nVersion = 1-1-x\n") &&
 						 !ShaderText::FeatureIniLoads("[Info]\nVersion = -1\n") && ShaderText::FeatureIniLoads("[Info]\nVersion = 1.2\n"));
 		SHADERTEXT_CHECK(ShaderText::FeatureVersion("1-1-0") == std::optional(std::array<unsigned, 4>{ 1, 1, 0, 0 }) && !ShaderText::FeatureVersion("1--1") &&

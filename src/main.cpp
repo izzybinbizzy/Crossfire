@@ -84,6 +84,7 @@ namespace
 				return;
 			}
 			const auto start = std::chrono::steady_clock::now();
+			Crossfire::InPass(true);
 			if (meters) {
 				Guarded("the meters", [&] { Plugin::Frame(a_delta); });
 			}
@@ -93,6 +94,7 @@ namespace
 				const ::FrameCost::Scope cost{ 5, "the clashes and spell struggles" };
 				Guarded("the clashes", [&] { Crossfire::Update(a_delta); });
 			}
+			Crossfire::InPass(false);
 			Plugin::NoteFrameCost(std::chrono::duration<float, std::micro>(std::chrono::steady_clock::now() - start).count());
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -272,6 +274,7 @@ namespace
 					if (auto* tasks = SKSE::GetTaskInterface()) {
 						tasks->AddTask([]() {
 							Guarded("a loading screen ended", [] {
+								Crossfire::NoteTask();
 								Plugin::RenewHandGlow();
 								Crossfire::ClearLights();
 							});

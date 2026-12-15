@@ -390,6 +390,7 @@ namespace Crossfire
 			}
 			tasks->AddTask([config = std::move(a_config), a_gen]() {
 				Safe::Guarded("the clash settings taken", [&] {
+					NoteTask();
 					if (a_gen < gLiveGen) {
 						return;
 					}
@@ -523,6 +524,7 @@ namespace Crossfire
 		}
 		tasks->AddTask([loaded = std::move(*loaded), at, seq, savedAt]() mutable {
 			Safe::Guarded("the clash settings reloaded", [&] {
+				NoteTask();
 				if (!Take(std::move(loaded), at, seq, savedAt)) {
 					SKSE::log::info("settings reload skipped: a menu change, a save or a newer read came after it was read");
 					return;
