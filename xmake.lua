@@ -1,6 +1,6 @@
--- Spell Mastery Heat - SKSE plugin. GPL-3.0-or-later, see LICENSE.txt.
+-- Crossfire - SKSE plugin. GPL-3.0-or-later, see LICENSE.txt.
 set_xmakever("3.0.0")
-set_project("SpellMasteryHeat")
+set_project("Crossfire")
 set_version("1.0.0")
 set_license("GPL-3.0-or-later")
 set_arch("x64")
@@ -29,13 +29,13 @@ includes("lib/commonlibsse-ng")
 -- DevBench's reports are JSON (MIT-licensed library; the same version CommonLib pins for its own JSON option)
 add_requires("nlohmann_json v3.12.0")
 
-target("SpellMasteryHeat", function()
+target("Crossfire", function()
     add_defines("NOMINMAX") -- windows.h min/max macros break std::min/max and numeric_limits::max
     add_deps("commonlibsse-ng")
     add_rules("commonlibsse-ng.plugin", {
-        name = "SpellMasteryHeat",
+        name = "Crossfire",
         author = "izzydoingit",
-        description = "Arcane Overdrive: casting builds heat, heat builds power",
+        description = "Crossfire - Spell Clashes and Heat: casting builds heat, heat builds power",
     })
     add_packages("nlohmann_json")
     -- the source is split by job (see the file map at the top of src/main.cpp); every .cpp in src is built

@@ -1,12 +1,13 @@
-// Arcane Overdrive - SKSE plugin
+// Crossfire - SKSE plugin
 // Copyright (C) 2026 izzydoingit
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
-// The Overdrive bar as TrueHUD's special bar (TrueHUD by Ersh, GPL-3.0; TrueHUDAPI.h copied unchanged): the extra bar under
+// The Surge bar as TrueHUD's special bar (TrueHUD by Ersh, GPL-3.0; TrueHUDAPI.h copied unchanged): the extra bar under
 // the player's health, magicka and stamina, and on the floating bars of enemies whose spells build heat. Filled with the
-// charge, colored by the Heat's stage, flashed when Overdrive is ready and at a misfire. TrueHUD lets one mod own its
-// special bar at a time: when another holds it, Arcane says so in its log and on the Debug page, and leaves it be.
+// charge, colored by the Heat's stage, flashed when Surge is ready and at a misfire. TrueHUD lets one mod own its
+// special bar at a time: when another holds it, Crossfire says so in its log and on the Debug page, and leaves it be.
 
+#include "Guarded.h"
 #include "Plugin.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -35,22 +36,23 @@ namespace Plugin
 	{
 		using TRUEHUD_API::APIResult;
 
-		constexpr auto kAskAgain = std::chrono::seconds(10);  // another mod may give the special bar up later
+		// another mod may give the special bar up later and TrueHUD sends no word of it: asked again at her next cast, never on a clock
+		constexpr std::uint32_t kAskAtOnce = 0xFFFFFFFF;
 
-		TRUEHUD_API::IVTrueHUD2*              gApi = nullptr;
-		bool                                  gOwned = false, gWasReady = false;
-		std::chrono::steady_clock::time_point gNextAsk{};
-		bool                                  gTakenLogged = false;  // said once, not every 10 s
-		std::uint32_t                         gColor = 0;
-		int                                   gMisfires = 0;
-		std::atomic<int>                      gState{ static_cast<int>(TrueHudState::kMissing) };
+		TRUEHUD_API::IVTrueHUD2* gApi = nullptr;
+		bool                     gOwned = false, gWasReady = false;
+		std::uint32_t            gAskedAtCast = kAskAtOnce;
+		bool                     gTakenLogged = false;  // said once, not at every cast
+		std::uint32_t            gColor = 0;
+		int                      gMisfires = 0;
+		std::atomic<int>         gState{ static_cast<int>(TrueHudState::kMissing) };
 
 		// the bar's color for the Heat's stage, 0xRRGGBB: tan cold, amber, orange, flame, red in the red zone, white-hot in
-		// Overdrive, ash in the burnout
+		// Surge, ash in the burnout
 		std::uint32_t ColorOf(const MeterView& a_v)
 		{
 			using S = Heat::Meter::State;
-			if (a_v.state == S::kOverdrive) {
+			if (a_v.state == S::kSurge) {
 				return 0xFFF0C8;
 			}
 			if (a_v.state == S::kCooldown) {
@@ -72,19 +74,29 @@ namespace Plugin
 		}
 
 		// TrueHUD asks these on its own thread for each actor whose bar it draws
-		float Current(RE::Actor* a_actor) { return ChargeOf(a_actor); }
+		float Current(RE::Actor* a_actor)
+		{
+			return Safe::Guarded("TrueHUD's bar", 0.0f, [a_actor] { return ChargeOf(a_actor); });
+		}
 		float Most(RE::Actor*) { return Heat::kFull; }
 
 		void Take()
 		{
 			const auto handle = SKSE::GetPluginHandle();
 			const auto r = gApi->RequestSpecialResourceBarsControl(handle);
+			auto       registered = APIResult::NotOwner;
 			if (r == APIResult::OK || r == APIResult::AlreadyGiven) {
-				gOwned = gApi->RegisterSpecialResourceFunctions(handle, TRUEHUD_API::SpecialResourceCallback(Current), TRUEHUD_API::SpecialResourceCallback(Most), true) ==
-				         APIResult::OK;
+				// special mode off: in it TrueHUD reads the most as the bar's resting value, and ours rests at 0 (empty)
+				registered = gApi->RegisterSpecialResourceFunctions(handle, TRUEHUD_API::SpecialResourceCallback(Current),
+					TRUEHUD_API::SpecialResourceCallback(Most), false);
+				gOwned = registered == APIResult::OK;
+				if (!gOwned) {
+					gApi->ReleaseSpecialResourceBarControl(handle);  // given control but not the bar: hand it back
+				}
 			}
 			if (gOwned || r != APIResult::AlreadyTaken || !gTakenLogged) {
-				SKSE::log::info("TrueHUD's special bar: {}", gOwned ? "the Overdrive bar" : "held by another mod - left to it, asked again every 10 s");
+				SKSE::log::info("TrueHUD's special bar: {} (asked: {}, registered: {})",
+					gOwned ? "the Surge bar" : "not ours - asked again at the next cast", static_cast<int>(r), static_cast<int>(registered));
 				gTakenLogged = !gOwned;
 			}
 		}
@@ -98,7 +110,7 @@ namespace Plugin
 			gApi->ReleaseSpecialResourceBarControl(handle);
 			gOwned = false;
 			gColor = 0;
-			gNextAsk = {};  // switched on again: asked at once
+			gAskedAtCast = kAskAtOnce;  // switched on again: asked at once
 			SKSE::log::info("TrueHUD's special bar: given back (switched off)");
 		}
 	}
@@ -116,15 +128,19 @@ namespace Plugin
 			return;
 		}
 		const bool want = a_s.enabled && a_s.bar;
-		const auto now = std::chrono::steady_clock::now();
-		if (want && !gOwned && now >= gNextAsk) {
-			gNextAsk = now + kAskAgain;
+		if (want && !gOwned && gAskedAtCast != PlayerCastsNow()) {
+			gAskedAtCast = PlayerCastsNow();
 			Take();
 		} else if (!want && gOwned) {
 			Let();
+		} else if (!want) {
+			gAskedAtCast = kAskAtOnce;  // refused before and switched off: switched on again, it asks at once
 		}
 		if (!gOwned) {
 			gState = static_cast<int>(want ? TrueHudState::kTaken : TrueHudState::kOff);
+			// followed while the bar is not ours too, so taking it back flashes nothing that happened meanwhile
+			gWasReady = a_v.ready;
+			gMisfires = a_v.misfires;
 			return;
 		}
 		gState = static_cast<int>(TrueHudState::kOurs);
@@ -151,9 +167,12 @@ namespace Plugin
 	void ForgetTrueHud()
 	{
 		gColor = 0;  // the player's bar is made again with a new game: its color is sent again
+		gAskedAtCast = kAskAtOnce;
 		gWasReady = false;
 		gMisfires = 0;
 	}
 
 	TrueHudState TrueHudNow() { return static_cast<TrueHudState>(gState.load()); }
+
+	std::uint32_t HeatColor(const MeterView& a_v) { return ColorOf(a_v); }
 }

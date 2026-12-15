@@ -1,4 +1,4 @@
-// Arcane Overdrive - SKSE plugin
+// Crossfire - SKSE plugin
 // Copyright (C) 2026 izzydoingit
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace Marks
@@ -33,10 +34,11 @@ namespace Marks
 	{
 		std::uint32_t id{ 0 };
 		Point         at{};
-		int           element{ 0 };  // 1 fire (a scorch), 2 frost
+		int           element{ 0 };  // 1 fire (a scorch), 2 frost, 3 shock
 		float         age{ 0.0f };
 		float         tickIn{ 0.0f };  // seconds to its next hurt
 		std::uint64_t place{ 0 };      // where it was left: an interior cell, or an exterior worldspace (Marks.cpp PlaceOf)
+		float         size{ 1.0f };    // as big as the spell that left it (1 to 2): its look and its reach
 	};
 
 	struct Added
@@ -58,15 +60,18 @@ namespace Marks
 		return dx * dx + dy * dy <= a_radius * a_radius && std::abs(dz) <= a_radius;
 	}
 
-	// one hurt: a_perSecond over one tick, x1.5 in Overdrive ("scaled by heat"), less the target's resistance (percent, capped
+	// how far a mark reaches: the rule's radius, as big as the spell that left it
+	[[nodiscard]] inline float Reach(const Mark& a_mark, const Rules& a_r) noexcept { return a_r.radius * a_mark.size; }
+
+	// one hurt: a_perSecond over one tick, x1.5 in Surge ("scaled by heat"), less the target's resistance (percent, capped
 	// at 85 like the game's own)
-	[[nodiscard]] inline float Hurt(float a_perSecond, float a_tick, bool a_overdrive, float a_resistPct) noexcept
+	[[nodiscard]] inline float Hurt(float a_perSecond, float a_tick, bool a_surge, float a_resistPct) noexcept
 	{
 		if (!std::isfinite(a_perSecond) || !std::isfinite(a_tick) || a_perSecond <= 0.0f || a_tick <= 0.0f) {
 			return 0.0f;
 		}
 		const float resist = std::isfinite(a_resistPct) ? std::clamp(a_resistPct, 0.0f, 85.0f) : 0.0f;
-		return a_perSecond * a_tick * (a_overdrive ? 1.5f : 1.0f) * (1.0f - resist / 100.0f);
+		return a_perSecond * a_tick * (a_surge ? 1.5f : 1.0f) * (1.0f - resist / 100.0f);
 	}
 
 	class Pool
@@ -75,17 +80,19 @@ namespace Marks
 		[[nodiscard]] const std::vector<Mark>& All() const noexcept { return _marks; }
 
 		// an impact at a_at of a_element: refreshes a live mark of the same element close by, else a new mark (the oldest
-		// ends first when the pool is full)
-		Added Add(const Point& a_at, int a_element, const Rules& a_r, std::uint64_t a_place = 0)
+		// ends first when the pool is full). a_size: the spell's size, 1 to 2; a refreshed mark keeps the larger
+		Added Add(const Point& a_at, int a_element, const Rules& a_r, std::uint64_t a_place = 0, float a_size = 1.0f)
 		{
 			Added out;
 			if (!Finite(a_at) || a_r.max == 0) {
 				return out;
 			}
+			const float size = std::isfinite(a_size) ? std::clamp(a_size, 1.0f, 2.0f) : 1.0f;
 			for (auto& m : _marks) {
 				const float dx = m.at.x - a_at.x, dy = m.at.y - a_at.y, dz = m.at.z - a_at.z;
 				if (m.element == a_element && m.place == a_place && dx * dx + dy * dy + dz * dz <= a_r.merge * a_r.merge) {
 					m.age = 0.0f;
+					m.size = (std::max)(m.size, size);
 					out.id = m.id;
 					return out;
 				}
@@ -95,7 +102,7 @@ namespace Marks
 				out.ended = oldest->id;
 				_marks.erase(oldest);
 			}
-			_marks.push_back({ ++_next, a_at, a_element, 0.0f, a_r.tick, a_place });
+			_marks.push_back({ ++_next, a_at, a_element, 0.0f, a_r.tick, a_place, size });
 			out.id = _marks.back().id;
 			out.fresh = true;
 			return out;
@@ -114,6 +121,17 @@ namespace Marks
 			});
 		}
 
+		// seconds until the first live mark next hurts or ends: between those nothing of a mark changes, so nothing need run
+		// for it (Marks.cpp MarksNextChange). The largest float with no mark; 0 or less when one is due now
+		[[nodiscard]] float SecondsToNext(const Rules& a_r) const noexcept
+		{
+			float next = std::numeric_limits<float>::max();
+			for (const auto& m : _marks) {
+				next = (std::min)({ next, a_r.life - m.age, m.tickIn });
+			}
+			return next;
+		}
+
 		// a_dt seconds on: the marks whose time is up end (their ids into a_ended), the ones whose hurt is due tick (into
 		// a_ticked). One tick per mark per call at most, so a long frame never hurts twice at once.
 		void Advance(float a_dt, const Rules& a_r, std::vector<std::uint32_t>& a_ended, std::vector<std::uint32_t>& a_ticked)
@@ -121,19 +139,36 @@ namespace Marks
 			const float dt = std::isfinite(a_dt) ? std::clamp(a_dt, 0.0f, 0.25f) : 0.0f;
 			const float tick = a_r.tick > 0.05f ? a_r.tick : 0.05f;
 			for (auto it = _marks.begin(); it != _marks.end();) {
+				// a hurt due inside this step, before the mark's end, still ticks (a refreshed mark keeps its tick timer); one due
+				// exactly at the end does not
+				const bool due = it->tickIn <= dt && it->age + it->tickIn < a_r.life;
 				it->age += dt;
+				it->tickIn -= dt;
+				if (due) {
+					a_ticked.push_back(it->id);
+					it->tickIn = std::max(it->tickIn + tick, 0.0f);
+				}
 				if (it->age >= a_r.life) {
 					a_ended.push_back(it->id);
 					it = _marks.erase(it);
 					continue;
 				}
-				it->tickIn -= dt;
-				if (it->tickIn <= 0.0f) {
-					a_ticked.push_back(it->id);
-					it->tickIn = std::max(it->tickIn + tick, 0.0f);
-				}
 				++it;
 			}
+		}
+
+		// a whole span on (a slept pass hands its full span): aged in steps Advance takes whole, so a hurt due in it is neither
+		// skipped nor doubled; a span past a minute is cut there (a load or a pause, not play)
+		void AdvanceSpan(float a_span, const Rules& a_r, std::vector<std::uint32_t>& a_ended, std::vector<std::uint32_t>& a_ticked)
+		{
+			float left = std::isfinite(a_span) ? std::clamp(a_span, 0.0f, 60.0f) : 0.0f;
+			// a step is at most one tick long: Advance gives a mark one tick per call, so a short tick still ticks each time due
+			const float tick = a_r.tick > 0.05f ? a_r.tick : 0.05f;
+			do {
+				const float step = (std::min)({ left, 0.25f, tick });
+				Advance(step, a_r, a_ended, a_ticked);
+				left -= step;
+			} while (left > 0.0f && !_marks.empty());
 		}
 
 		[[nodiscard]] const Mark* Find(std::uint32_t a_id) const noexcept

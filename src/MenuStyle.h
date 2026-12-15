@@ -1,5 +1,5 @@
-// MenuStyle.h - the shared look of izzydoingit's SKSE Menu Framework pages (one identical copy per plugin, like
-// Translation.h). Each mod passes its own accent; the layout, the icon headers, the notes and the color picker with its
+// MenuStyle.h - the shared look of izzydoingit's SKSE Menu Framework pages (one identical copy in each live plugin, like
+// Translation.h; a parked plugin keeps the copy it was built with). Each mod passes its own accent; the layout, the icon headers, the notes and the color picker with its
 // spectrum bar are the same everywhere.
 // Copyright (C) 2026 izzydoingit. GPL-3.0-or-later.
 //
@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace MenuStyle
 {
@@ -93,8 +95,10 @@ namespace MenuStyle
 	{
 		using namespace ImGuiMCP;
 		Spacing();
+		// made before the font is pushed: a throw here leaves no font on the stack
+		const auto icon = FontAwesome::UnicodeToUtf8(a_icon);
 		FontAwesome::PushSolid();
-		TextColored(gTheme.accent, "%s", FontAwesome::UnicodeToUtf8(a_icon).c_str());
+		TextColored(gTheme.accent, "%s", icon.c_str());
 		FontAwesome::Pop();
 		SameLine();
 		TextColored(gTheme.accent, "%s", a_text);
@@ -110,11 +114,45 @@ namespace MenuStyle
 		PopTextWrapPos();
 	}
 
-	// a hover tooltip on the item just drawn
+	// a line the player must see (a settings file that could not be read): wrapped, in the warning red
+	inline void Warning(const char* a_text)
+	{
+		using namespace ImGuiMCP;
+		PushTextWrapPos(0.0f);
+		TextColored(kBad, "%s", a_text);
+		PopTextWrapPos();
+	}
+
+	// the item just drawn is hovered and its tooltip opened: igBeginItemTooltip where the SKSE Menu Framework has it (an older one has
+	// not, and the header calls what it looks up without a check - asked once), else the hover and the plain tooltip it is made of.
+	// Close it with EndTooltip
+	inline bool BeginItemTip()
+	{
+		using namespace ImGuiMCP;
+		static const auto itemTooltip = GetMenuFrameworkFunction<bool (*)()>("igBeginItemTooltip");
+		return itemTooltip ? itemTooltip() : (IsItemHovered() && BeginTooltip());
+	}
+
+	// a one-line hover tooltip on the item just drawn (SetItemTooltip's job, through BeginItemTip, so an older framework is no crash)
+	inline void ItemTip(const char* a_text)
+	{
+		using namespace ImGuiMCP;
+		if (BeginItemTip()) {
+			TextUnformatted(a_text);
+			EndTooltip();
+		}
+	}
+
+	// a hover tooltip on the item just drawn, wrapped to a readable width so a long one never runs past the screen
 	inline void Tip(const char* a_text)
 	{
 		using namespace ImGuiMCP;
-		SetItemTooltip("%s", a_text);
+		if (BeginItemTip()) {
+			PushTextWrapPos(GetFontSize() * 30.0f);
+			TextUnformatted(a_text);
+			PopTextWrapPos();
+			EndTooltip();
+		}
 	}
 
 	// a small round dot and a label: on (accent) or off (muted)
@@ -134,8 +172,21 @@ namespace MenuStyle
 	inline bool SpectrumBar(const char* a_id, float a_rgb[3])
 	{
 		using namespace ImGuiMCP;
-		const auto      pos = GetCursorScreenPos();
-		const float     w = (std::max)(120.0f, GetContentRegionAvail().x), h = 16.0f;
+		const auto pos = GetCursorScreenPos();
+		// the row's own width: drawing, the click area and the hue all use it, so no hue is cut off; a row with no room draws none
+		const float w = GetContentRegionAvail().x, h = 16.0f;
+		// the bars being dragged, by their ImGui id (render thread only; every row's bar is "##spectrum" under its own PushID): one
+		// whose row loses its room mid-drag still reports the edit, once
+		static std::vector<ImGuiID> dragging;
+		const ImGuiID               id = GetID(a_id);
+		const auto                  held = std::ranges::find(dragging, id);
+		if (!(w >= 1.0f)) {
+			if (held != dragging.end()) {
+				dragging.erase(held);
+				return true;
+			}
+			return false;
+		}
 		auto*           dl = GetWindowDrawList();
 		constexpr ImU32 kStops[] = { IM_COL32(255, 0, 0, 255), IM_COL32(255, 255, 0, 255), IM_COL32(0, 255, 0, 255),
 			IM_COL32(0, 255, 255, 255), IM_COL32(0, 0, 255, 255), IM_COL32(255, 0, 255, 255), IM_COL32(255, 0, 0, 255) };
@@ -148,8 +199,15 @@ namespace MenuStyle
 		if (IsItemActive()) {
 			const float t = std::clamp((GetMousePos().x - pos.x) / w, 0.0f, 0.9999f);
 			ColorConvertHSVtoRGB(t, 1.0f, 1.0f, &a_rgb[0], &a_rgb[1], &a_rgb[2]);
+			if (held == dragging.end()) {
+				dragging.push_back(id);
+			}
 		}
-		return IsItemDeactivated();
+		const bool done = IsItemDeactivated();
+		if (done) {
+			std::erase(dragging, id);
+		}
+		return done;
 	}
 
 	struct Swatch
@@ -174,7 +232,7 @@ namespace MenuStyle
 				std::copy_n(q.rgb, 3, a_rgb);
 				done = true;
 			}
-			SetItemTooltip("%s", q.name);
+			ItemTip(q.name);
 		}
 		done |= SpectrumBar("##spectrum", a_rgb);
 		PopID();

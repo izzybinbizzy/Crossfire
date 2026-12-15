@@ -1,31 +1,34 @@
-// Spell Mastery Heat - SKSE plugin
+// Crossfire - SKSE plugin
 // Copyright (C) 2026 izzydoingit
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
 // The bars (Heat.h). The player has a pair; with "Enemies build heat" on (off by default), every other actor that casts a
 // spell gets a pair too, and its spells get the same bonus and penalties (no bars or hand lights for them; their
-// Overdrive goes by itself when the gate lets it - an enemy has no key).
+// Surge goes by itself when the gate lets it - an enemy has no key).
 //
 //   a cast         the game's spell cast event (main.cpp), queued with its element and whether it was dual cast; counted
-//                  on the next frame. Held spells are not counted there: the per-frame pass adds their charge and heat for
-//                  each frame a hand is casting one.
-//   every frame    held spells, the Overdrive key (a press, and holding it for the focus gate), the cooling, the drain and
+//                  on the next frame. Held spells are not counted there: the pass adds their charge and heat for each frame
+//                  a hand is casting one.
+//   the pass       held spells, the Surge key (a press, and holding it for the focus gate), the cooling, the drain and
 //                  the clocks (Heat::Meter::Tick), the slow magicka, a misfire's backlash, the hand lights (Hands.cpp), and
-//                  what the bars and the Debug page show.
+//                  what the bars and the Debug page show. It runs each frame only while something is above rest: a cast
+//                  (SKSE's action event, the spell cast event), the key, a setting or a load wakes it, and it goes back to
+//                  sleep by itself - on a cold mod the player's update hook does nothing else (main.cpp).
 //   the bonus      Multiplier, asked by the effect hook in main.cpp as each new effect takes its perks, on whatever thread
-//                  the game applies it: everything here is behind one lock.
+//                  the game applies it: it reads what the pass published and waits on no lock a game call is made under.
 //
 // Slow magicka during the cooldown: part of each frame's natural regeneration is taken back (Heat::TakeBack). Nothing on
 // the actor is changed for longer than that frame - no modifier on its magicka rate - so a crash in the middle of a
 // cooldown leaves nothing behind, and a load or a restart has nothing to undo; the bars themselves are cleared on load.
 
+#include "ClashShared.h"
 #include "Plugin.h"
+#include "Surge.h"
 
 namespace Plugin
 {
 	namespace
 	{
-		constexpr float kForgetEnemy = 30.0f;  // seconds an enemy's bars may sit idle before they are forgotten
 		constexpr float kMisfireFlash = 0.6f;  // seconds a misfire's sputter lasts
 		constexpr float kStagger = 0.4f;       // a backlash's stagger, the game's own stagger graph value
 
@@ -33,53 +36,146 @@ namespace Plugin
 		{
 			Heat::Meter     meter;
 			float           lastMagicka{ -1.0f };
-			float           idle{ 0.0f };
 			RE::ActorHandle actor;  // an enemy's (the player's is not needed)
+			// the actor this track was made for: a form id can be given again to another (a dead summon's)
+			const RE::Actor* made{ nullptr };
 		};
 
 		struct Cast
 		{
-			RE::ActorHandle      actor;
-			const RE::MagicItem* item{ nullptr };
-			bool                 dual{ false };
+			RE::FormID    actor{ 0 };  // a form id: the event's thread makes no handle
+			RE::FormID    item{ 0 };   // a form id too: a spell made at run time may be gone by the frame that reads it
+			bool          dual{ false };
+			bool          handsUnread{ false };  // the event came off the main thread: the pass reads the hands
+			std::uint64_t gen{ 0 };              // the change count of the settings it was judged by (ConfigNow)
 		};
 
-		std::mutex                               gLock;  // everything below, up to the view
-		Track                                    gPlayer;
-		std::unordered_map<std::uint32_t, Track> gEnemies;  // by the actor's handle
-		std::vector<Cast>                        gCasts;
-		float                                    gMisfire{ 0.0f };  // a misfire's flash left, seconds
+		// the main thread's: the pass asks the game about these actors, so no other thread may ever wait on them
+		Track                                 gPlayer;
+		std::unordered_map<RE::FormID, Track> gEnemies;          // by the actor's form id (other threads ask by it, no handle made)
+		float                                 gMisfire{ 0.0f };  // a misfire's flash left, seconds
+		// the enemies whose spells grow this pass (EnemiesGrowing): made fresh each pass, its room kept, so a pass allocates nothing
+		std::vector<EnemyGrowth> gEnemyGrowth;
+		// the ward power the player's ward has spent, as the pass last read it (-1: not read since the load)
+		float gWardTaken{ -1.0f };
+		// the game's ward-hit event: the pass reads the ward for half a second after one (the power is spent in that call)
+		std::atomic<bool> gWardHit{ false };
+		std::atomic<bool> gWardsFeedOn{ false };
+		float             gWardWindow{ 0.0f };
 
-		std::atomic<bool>          gKey{ false };
+		// with Enemy spells grow on, an enemy kept this pass whose spells are grown by its own Surge bar, as the player's are by hers
+		void NoteEnemyGrowth(const RE::NiPointer<RE::Actor>& a_actor, const Track& a_track, const Heat::Tuning& a_t, const Settings& a_s)
+		{
+			if (!a_s.enemySpellsGrow || !a_s.spellGrowth || gEnemyGrowth.size() >= kMostEnemiesGrowing) {
+				return;
+			}
+			const auto  state = a_track.meter.Now();
+			const auto  phase = state == Heat::Meter::State::kSurge    ? Surge::Phase::kSurge :
+			                    state == Heat::Meter::State::kCooldown ? Surge::Phase::kBurnout :
+			                                                             Surge::Phase::kBuilding;
+			const float size = Surge::Growth(phase, a_track.meter.Charge(a_t) / Heat::kFull, a_s.growthMax);
+			if (size != 1.0f) {
+				gEnemyGrowth.push_back({ a_actor, a_track.actor.native_handle(), size });
+			}
+		}
+
+		std::mutex        gInLock;  // what other threads hand the pass; no game call is made under it
+		std::vector<Cast> gCasts;
+
+		std::atomic<bool> gKey{ false };
+		// gInLock with each value: the change count each of these inputs was taken under, so a switch-off drops only those taken
+		// before it (ResetAll) and keeps one made after Crossfire came back on
+		std::uint64_t gKeyAt{ 0 }, gBenchStageAt{ 0 }, gBenchHeatAt{ 0 }, gBenchChargeAt{ 0 }, gBenchHoldAt{ 0 };
+		// main thread: the change count the last switch-off read; a cast judged by older settings is never counted after it
+		std::uint64_t              gOffGen{ 0 };
 		std::atomic<bool>          gKeyHeld{ false };
 		std::atomic<int>           gBenchStage{ -1 };
+		std::atomic<bool>          gBenchHold{ false };  // DevBench's set=hold: the focus gate's key held by the bench, not the hand
 		std::atomic<float>         gBenchHeat{ -1.0f };
 		std::atomic<float>         gBenchCharge{ -1.0f };
 		std::atomic<std::uint64_t> gBoosted{ 0 };
 
+		std::atomic<bool>          gEnemiesAny{ false };  // an enemy has a meter: only then is leaving combat of any interest
+		std::atomic<bool>          gEnemiesOn{ false };   // the Enemies switch as the pass last read it (a setting wakes the pass)
+		std::atomic<std::uint32_t> gPlayerCasts{ 0 }, gMeterFrames{ 0 };
+
 		std::mutex gViewLock;
 		MeterView  gView;
 
-		// each frame's charges for TrueHUD, which asks on its own thread for every bar it draws: read without the meters' lock
-		std::atomic<float>                       gPlayerCharge{ 0.0f };
-		std::mutex                               gChargeLock;
-		std::unordered_map<std::uint32_t, float> gEnemyCharges;  // by the actor's handle
+		// each frame's charges and bonuses, for what asks on its own thread: TrueHUD for every bar it draws, the effect hook for every effect
+		struct Published
+		{
+			float            charge{ 0.0f };
+			float            bonus{ 1.0f };
+			const RE::Actor* actor{ nullptr };
+		};
+		std::atomic<float>                        gPlayerCharge{ 0.0f };
+		std::atomic<float>                        gPlayerBonus{ 1.0f };
+		std::mutex                                gChargeLock;
+		std::unordered_map<RE::FormID, Published> gEnemyNow;        // by the actor's form id, as gEnemies
+		bool                                      gWasOn{ false };  // main thread: the mod ran last frame
+		// main thread: the bar's state and readiness the sounds last heard (Cues.cpp), so each plays once at its change
+		Heat::Meter::State gCueState{ Heat::Meter::State::kBuilding };
+		bool               gCueReady{ false };
+		std::vector<Cast>  gCastsNow;  // main thread: this frame's casts, swapped out of gCasts
 
-		void PublishCharges(float a_player, std::unordered_map<std::uint32_t, float>&& a_enemies)
+		// updated in place, so a frame with the same enemies as the last allocates nothing
+		void PublishCharges(float a_player, float a_bonus, const Heat::Tuning& a_enemyTuning)
 		{
 			gPlayerCharge = a_player;
+			gPlayerBonus = a_bonus;
+			// main thread: whether the last publish left any enemy's charge for the other threads
+			static bool published = false;
+			if (gEnemies.empty() && !published) {
+				return;
+			}
 			std::lock_guard lock(gChargeLock);
-			gEnemyCharges = std::move(a_enemies);
+			std::erase_if(gEnemyNow, [](const auto& a_kv) { return !gEnemies.contains(a_kv.first); });
+			for (const auto& [key, track] : gEnemies) {
+				gEnemyNow[key] = { track.meter.Charge(a_enemyTuning), track.meter.Bonus(a_enemyTuning), track.made };
+			}
+			published = !gEnemyNow.empty();
 		}
 
 		bool Counts(const SpellInfo& a_info, const Settings& a_s) { return Heat::BuildsHeat(a_info.facts, a_s.counts); }
 
-		// an enemy's bars: no key, so Overdrive goes by itself when its gate lets it (the focus gate, which needs a key or
+		// a hand casting or holding a spell: its heat and the hand's look move every frame
+		bool HandBusy(RE::PlayerCharacter* a_player)
+		{
+			for (std::size_t hand = 0; a_player && hand < 2; ++hand) {
+				const auto* caster = a_player->GetActorRuntimeData().magicCasters[hand];
+				if (caster && caster->currentSpell) {
+					return true;
+				}
+			}
+			return false;
+		}
+
+		// a ward held in a hand (any mod's: the effect that raises Ward Power, Dynamic Wards' test): what the ward feed reads
+		bool WardHeld(RE::PlayerCharacter* a_player)
+		{
+			for (std::size_t hand = 0; a_player && hand < 2; ++hand) {
+				const auto* caster = a_player->GetActorRuntimeData().magicCasters[hand];
+				if (!caster || !caster->currentSpell) {
+					continue;
+				}
+				// any of its effects that raises Ward Power: a mod's ward need not make it the costliest one
+				for (const auto* e : caster->currentSpell->effects) {
+					const auto* base = e ? e->baseEffect : nullptr;
+					if (base && base->data.primaryAV == RE::ActorValue::kWardPower && !base->IsDetrimental()) {
+						return true;
+					}
+				}
+			}
+			return false;
+		}
+
+		// an enemy's bars: no key, so Surge goes by itself when its gate lets it (the focus gate, which needs a key or
 		// two charged hands, is the sweet spot for them)
 		Heat::Tuning EnemyTuning(Heat::Tuning a_t)
 		{
-			if (a_t.mode == Heat::OverdriveMode::kKey) {
-				a_t.mode = Heat::OverdriveMode::kAutomatic;
+			if (a_t.mode == Heat::SurgeMode::kKey) {
+				a_t.mode = Heat::SurgeMode::kAutomatic;
 			}
 			if (a_t.gate == Heat::Gate::kFocus) {
 				a_t.gate = Heat::Gate::kSweetSpot;
@@ -87,7 +183,8 @@ namespace Plugin
 			return a_t;
 		}
 
-		// an actor whose spells build heat: the player, and with Enemies on, anyone else who is not on the player's side
+		// an actor whose spells build heat: the player, and with Enemies on, anyone alive and hostile to her who is not hers
+		// (Marks.cpp's Hurtable) - never a court wizard or a bystander. Main thread: it asks the game about factions
 		bool Heats(RE::Actor* a_actor, const Settings& a_s)
 		{
 			if (!a_actor) {
@@ -96,10 +193,14 @@ namespace Plugin
 			if (a_actor->IsPlayerRef()) {
 				return true;
 			}
-			return a_s.enemies && !a_actor->IsPlayerTeammate() && !a_actor->IsDead();
+			auto* player = RE::PlayerCharacter::GetSingleton();
+			if (!a_s.enemies || !player || a_actor->IsDead() || a_actor->IsPlayerTeammate() || !a_actor->IsHostileToActor(player)) {
+				return false;
+			}
+			return !a_actor->IsCommandedActor() || a_actor->GetCommandingActor().get() != player;
 		}
 
-		Track* TrackOf(RE::Actor* a_actor, const Settings& a_s, bool a_make)
+		Track* TrackOf(RE::Actor* a_actor, const Settings& a_s)
 		{
 			if (!a_actor) {
 				return nullptr;
@@ -110,15 +211,19 @@ namespace Plugin
 			if (!a_s.enemies) {
 				return nullptr;
 			}
-			const auto key = a_actor->GetHandle().native_handle();
+			const auto key = a_actor->GetFormID();
 			if (const auto it = gEnemies.find(key); it != gEnemies.end()) {
-				return &it->second;
+				if (it->second.made == a_actor) {
+					return &it->second;
+				}
+				gEnemies.erase(it);
 			}
-			if (!a_make || !Heats(a_actor, a_s)) {
+			if (!Heats(a_actor, a_s)) {
 				return nullptr;
 			}
 			auto& track = gEnemies[key];
 			track.actor = a_actor->GetHandle();
+			track.made = a_actor;
 			return &track;
 		}
 
@@ -129,6 +234,22 @@ namespace Plugin
 		}
 
 		RE::MagicCaster* HandCaster(RE::Actor* a_actor, std::size_t a_hand) { return a_actor->GetActorRuntimeData().magicCasters[a_hand]; }
+
+		// a hand still holding a spell that builds heat (Held's own test): it goes on through a cooldown's end, and the game sends no
+		// second cast event for it
+		bool HoldingNow(RE::Actor* a_actor, const Settings& a_s)
+		{
+			for (std::size_t i = 0; a_actor && i < 2; ++i) {
+				const auto* caster = HandCaster(a_actor, i);
+				if (!caster || !caster->currentSpell || caster->state.get() != RE::MagicCaster::State::kCasting) {
+					continue;
+				}
+				if (const auto info = Read(caster->currentSpell); info.held && Counts(info, a_s)) {
+					return true;
+				}
+			}
+			return false;
+		}
 
 		// the hands' held spells this frame
 		void Held(RE::Actor* a_actor, Track& a_track, const Heat::Tuning& a_t, const Settings& a_s, float a_delta)
@@ -158,24 +279,38 @@ namespace Plugin
 			return true;
 		}
 
-		// slow magicka: take back part of this frame's regeneration
-		void Regen(RE::Actor* a_actor, Track& a_track, const Heat::Tuning& a_t, float a_delta)
+		// slow magicka: part of this frame's regeneration, to take back once the meters' lock is let go -> how much
+		float Regen(RE::Actor* a_actor, Track& a_track, const Heat::Tuning& a_t, float a_delta)
 		{
 			auto*       owner = a_actor->AsActorValueOwner();
 			const float now = owner->GetActorValue(RE::ActorValue::kMagicka);
 			const float regen = a_track.meter.MagickaRegen(a_t);
+			float       back = 0.0f;
 			if (regen < 1.0f && a_track.lastMagicka >= 0.0f && a_delta > 0.0f) {
 				// what natural regeneration could give in this frame, with room to spare (a quarter of the pool a second);
 				// a bigger rise is a potion or a spell, and is left alone
 				const float pool = std::max(owner->GetPermanentActorValue(RE::ActorValue::kMagicka), 1.0f);
-				const float back = Heat::TakeBack(a_track.lastMagicka, now, pool * 0.25f * a_delta + 0.5f, regen);
-				if (back > 0.0f) {
-					owner->DamageActorValue(RE::ActorValue::kMagicka, back);
-					a_track.lastMagicka = now - back;
-					return;
-				}
+				back = Heat::TakeBack(a_track.lastMagicka, now, pool * 0.25f * a_delta + 0.5f, regen);
 			}
-			a_track.lastMagicka = now;
+			a_track.lastMagicka = now - std::max(back, 0.0f);
+			return back;
+		}
+
+		// a keyboard key's or mouse button's own state, for a release the key event never brought (an alt-tab); a gamepad's is trusted
+		bool KeyStillDown(int a_code)
+		{
+			auto* input = RE::BSInputDeviceManager::GetSingleton();
+			if (a_code >= 0 && a_code < 256) {
+				auto* keyboard = input ? input->GetKeyboard() : nullptr;
+				// the bytes IsPressed reads; IsPressed itself links device code CommonLib does not have
+				return !keyboard || (keyboard->GetRuntimeData().curState[static_cast<std::size_t>(a_code)] & 0x80) != 0;
+			}
+			// mouse buttons are 256 + their DirectInput button (the wheel is never a key)
+			if (const int button = a_code - 256; button >= 0 && button < 8) {
+				auto* mouse = input ? input->GetMouse() : nullptr;
+				return !mouse || (mouse->GetRuntimeData().dInputNextState.rgbButtons[static_cast<std::size_t>(button)] & 0x80) != 0;
+			}
+			return true;
 		}
 
 		// a misfire with Backlash on: a stagger, and a bite out of the magicka pool
@@ -187,81 +322,260 @@ namespace Plugin
 			if (bite > 0.0f) {
 				owner->DamageActorValue(RE::ActorValue::kMagicka, bite);
 			}
-			a_player->SetGraphVariableFloat("staggerMagnitude", kStagger);
-			a_player->NotifyAnimationGraph("staggerStart");
+			// no stagger on a horse, in a kill move or while ragdolled: those animation graphs do not take one
+			const bool stagger = !a_player->IsOnMount() && !a_player->IsInKillMove() && !a_player->IsInRagdollState();
+			if (stagger) {
+				a_player->SetGraphVariableFloat("staggerMagnitude", kStagger);
+				a_player->NotifyAnimationGraph("staggerStart");
+			}
 			if (a_log) {
-				SKSE::log::info("misfire backlash: a stagger, {:.0f} magicka", bite);
+				SKSE::log::info("misfire backlash: {}, {:.0f} magicka", stagger ? "a stagger" : "no stagger (mounted, a kill move or ragdolled)", bite);
 			}
 		}
 	}
 
-	void OnCast(RE::Actor* a_caster, const RE::MagicItem* a_item)
+	void OnCast(RE::Actor* a_caster, RE::FormID a_spell)
 	{
-		if (!a_caster || !a_item) {
+		if (!a_caster || a_spell == 0) {
 			return;
 		}
-		bool dual = false;
-		for (std::size_t i = 0; i < 2; ++i) {
+		// nobody else's cast wakes a cold mod unless their spells build heat - and nobody else's is looked up
+		const bool player = a_caster->IsPlayerRef();
+		// the switches as last published by the settings, not only as the pass last read them: Enemies turned on just before a
+		// cast counts it; nothing is queued while Crossfire is off (the pass that switches it on keeps what came after)
+		std::uint64_t gen = 0;
+		const auto&   s = ConfigNow(gen);
+		if (!s.enabled || (!player && !gEnemiesOn.load(std::memory_order_relaxed) && !s.enemies)) {
+			return;
+		}
+		// only a spell, scroll, potion or enchantment counts and wakes the meters (the game's form map is safe from any thread;
+		// nothing of the record is read here)
+		if (!RE::TESForm::LookupByID<RE::MagicItem>(a_spell)) {
+			return;
+		}
+		// the hands are read here only on the main thread (the cast's own moment, dual or not); an event from any other thread
+		// hands on ids alone and the pass reads the hands (src/Meters.cpp, the casts' loop) - game objects stay on the main thread
+		const bool main = Crossfire::OnMainThread();
+		bool       dual = false;
+		for (std::size_t i = 0; main && i < 2; ++i) {
 			const auto* caster = HandCaster(a_caster, i);
 			dual = dual || (caster && caster->GetIsDualCasting());
 		}
-		std::lock_guard lock(gLock);
-		if (gCasts.size() < 256) {
-			gCasts.push_back({ a_caster->GetHandle(), a_item, dual });
+		{
+			std::lock_guard lock(gInLock);
+			if (gCasts.size() < 256) {
+				gCasts.push_back({ a_caster->GetFormID(), a_spell, dual, !main, gen });
+			}
+		}
+		if (player) {
+			PlayerBeganCast();
+		} else {
+			WakeMeters();
 		}
 	}
 
-	void PressOverdriveKey() { gKey = true; }
-	void HoldOverdriveKey(bool a_down) { gKeyHeld = a_down; }
-	void BenchSetCharge(float a_charge) { gBenchCharge = std::isfinite(a_charge) ? std::clamp(a_charge, 0.0f, Heat::kFull) : 0.0f; }
-	void BenchSetHeat(float a_heat) { gBenchHeat = std::isfinite(a_heat) ? std::clamp(a_heat, 0.0f, Heat::kFull) : 0.0f; }
-	void BenchForceStage(Heat::Stage a_stage) { gBenchStage = static_cast<int>(a_stage); }
+	void NoteActorLeft(RE::FormID)
+	{
+		// the next pass asks every tracked enemy whether it still heats (Heats), so the event only has to wake it
+		if (gEnemiesAny.load(std::memory_order_relaxed)) {
+			WakeMeters();
+		}
+	}
+
+	const std::vector<EnemyGrowth>& EnemiesGrowing() { return gEnemyGrowth; }
+
+	void WakeMeters() noexcept { gArmed.fetch_or(kMetersWoken, std::memory_order_relaxed); }
+
+	void WardHit() noexcept
+	{
+		if (gWardsFeedOn.load(std::memory_order_relaxed)) {
+			gWardHit.store(true, std::memory_order_relaxed);
+			WakeMeters();
+		}
+	}
+	bool MetersAwake() noexcept { return (gArmed.load(std::memory_order_relaxed) & (kMetersWoken | kMetersRunning | kMetersTimed)) != 0; }
 
 	namespace
 	{
-		std::atomic<float> gFrameUsAvg{ 0.0f }, gFrameUsMax{ 0.0f };
-
-		// Frame's own time, taken whichever way it returns
-		struct FrameTimer
-		{
-			std::chrono::steady_clock::time_point start{ std::chrono::steady_clock::now() };
-			FrameTimer() = default;
-			FrameTimer(const FrameTimer&) = delete;
-			FrameTimer& operator=(const FrameTimer&) = delete;
-			~FrameTimer()
-			{
-				const float us = std::chrono::duration<float, std::micro>(std::chrono::steady_clock::now() - start).count();
-				const float avg = gFrameUsAvg.load(std::memory_order_relaxed);
-				gFrameUsAvg.store(avg <= 0.0f ? us : avg + (us - avg) * 0.05f, std::memory_order_relaxed);  // about the last 20 frames
-				gFrameUsMax.store(std::max(gFrameUsMax.load(std::memory_order_relaxed), us), std::memory_order_relaxed);
-			}
-		};
+		// main thread: a pass asleep on a timer - the time it sleeps for and the time slept so far (ME1)
+		float gTimedFor = 0.0f;
+		float gTimedSum = 0.0f;
 	}
 
-	FrameCost FrameCostNow() { return { gFrameUsAvg.load(), gFrameUsMax.load() }; }
-
-	void ResetFrameCost()
+	bool MetersDue(std::uint32_t a_armed, float a_delta) noexcept
 	{
-		gFrameUsAvg = 0.0f;
-		gFrameUsMax = 0.0f;
+		const bool timed = (a_armed & kMetersTimed) != 0;
+		if (timed) {
+			gTimedSum += std::isfinite(a_delta) ? std::max(a_delta, 0.0f) : 0.0f;
+		}
+		return (a_armed & (kMetersWoken | kMetersRunning)) != 0 || (timed && gTimedSum >= gTimedFor);
+	}
+	void PlayerBeganCast() noexcept
+	{
+		gPlayerCasts.fetch_add(1, std::memory_order_relaxed);
+		WakeMeters();
+	}
+	std::uint32_t PlayerCastsNow() noexcept { return gPlayerCasts.load(std::memory_order_relaxed); }
+	std::uint32_t MeterFrames() noexcept { return gMeterFrames.load(std::memory_order_relaxed); }
+
+	void PressSurgeKey()
+	{
+		// nothing is taken while Crossfire is off: a press then would fire Surge the moment it is switched on
+		std::uint64_t gen = 0;
+		if (!ConfigNow(gen).enabled) {
+			return;
+		}
+		{
+			std::lock_guard lock(gInLock);
+			gKeyAt = gen;
+			gKey = true;
+		}
+		WakeMeters();
+	}
+	void HoldSurgeKey(bool a_down)
+	{
+		gKeyHeld = a_down;
+		WakeMeters();
+	}
+	namespace
+	{
+		// a bench value is taken only while Crossfire is on, stamped with the settings count that judged it (PressSurgeKey's way):
+		// one sent while it is off would play the moment it is switched on
+		template <class Set>
+		bool TakeBench(std::uint64_t& a_at, Set&& a_set)
+		{
+			std::uint64_t gen = 0;
+			if (!ConfigNow(gen).enabled) {
+				return false;
+			}
+			{
+				std::lock_guard lock(gInLock);
+				a_at = gen;
+				a_set();
+			}
+			WakeMeters();
+			return true;
+		}
+	}
+
+	bool BenchHoldSurgeKey(bool a_down)
+	{
+		// let go: always taken (it can only end a hold)
+		if (!a_down) {
+			std::lock_guard lock(gInLock);
+			gBenchHold = false;
+			return true;
+		}
+		return TakeBench(gBenchHoldAt, [] { gBenchHold = true; });
+	}
+	bool BenchSetCharge(float a_charge)
+	{
+		const float charge = std::isfinite(a_charge) ? std::clamp(a_charge, 0.0f, Heat::kFull) : 0.0f;
+		return TakeBench(gBenchChargeAt, [charge] { gBenchCharge = charge; });
+	}
+	bool BenchSetHeat(float a_heat)
+	{
+		const float heat = std::isfinite(a_heat) ? std::clamp(a_heat, 0.0f, Heat::kFull) : 0.0f;
+		return TakeBench(gBenchHeatAt, [heat] { gBenchHeat = heat; });
+	}
+	bool BenchForceStage(Heat::Stage a_stage)
+	{
+		return TakeBench(gBenchStageAt, [a_stage] { gBenchStage = static_cast<int>(a_stage); });
+	}
+
+	namespace
+	{
+		// the whole frame is the shared meter's slot after the passes' (FrameCost.h), reset with them at each load
+		constexpr std::size_t kWholeFrame = 7;
+	}
+
+	void NoteFrameCost(float a_us) { ::FrameCost::Note(kWholeFrame, "the whole frame: the meters and the clashes", a_us); }
+
+	FrameCost FrameCostNow()
+	{
+		const auto& s = ::FrameCost::Slots()[kWholeFrame];
+		// asleep nothing of the mod runs: the average is 0, not the last run's; the worst stays
+		return { MetersAwake() || Crossfire::Awake() ? s.usAvg.load(std::memory_order_relaxed) : 0.0f, s.usMax.load(std::memory_order_relaxed) };
+	}
+
+	namespace
+	{
+		// the meters' own state back to rest (main thread); the inputs other threads hand in are left as they are (ResetAll drops them)
+		void ResetState()
+		{
+			gPlayer = {};
+			gEnemies.clear();
+			gEnemyGrowth.clear();
+			gWardTaken = -1.0f;
+			gEnemiesAny = false;
+			gPlayerBonus = 1.0f;
+			gPlayerCharge = 0.0f;
+			{
+				std::lock_guard lock(gChargeLock);
+				gEnemyNow.clear();
+			}
+			{
+				std::lock_guard lock(gViewLock);
+				gView = {};
+			}
+			gMisfire = 0.0f;
+			gWardWindow = 0.0f;
+			gCueState = Heat::Meter::State::kBuilding;
+			gCueReady = false;
+		}
 	}
 
 	void Frame(float a_delta)
 	{
-		const FrameTimer timer;
+		// a timed sleep ends here: the whole time slept is caught up below (the meter's Advance is exact over any span)
+		float      span = a_delta;
+		const bool slept = (gArmed.load(std::memory_order_relaxed) & kMetersTimed) != 0;
+		if (slept) {
+			span = gTimedSum;
+			gTimedSum = 0.0f;
+			SurgeWoke();
+		}
+		// before anything is read: a wake from here on runs the pass again next frame
+		gArmed.fetch_or(kMetersRunning, std::memory_order_relaxed);
+		gArmed.fetch_and(~std::uint32_t{ kMetersWoken | kMetersTimed }, std::memory_order_relaxed);
+		gMeterFrames.fetch_add(1, std::memory_order_relaxed);
 		NewReadFrame();
-		const auto  s = Config();
-		const float dt = std::isfinite(a_delta) ? std::clamp(a_delta, 0.0f, 0.25f) : 0.0f;
+		// the settings with their own change count: a cast judged by later settings (Crossfire back on) carries a later count, and a
+		// switch-off this frame keeps it
+		std::uint64_t readGen = 0;
+		const auto    s = Config(readGen);
+		gEnemiesOn = s.enemies;
+		gEnemyGrowth.clear();  // made again below from the enemies kept; a pass that stops early leaves it empty (grown art goes back)
+		// the frame's own time for the frame's work; a slept span only cools and drains the bars (Heat::SplitWake)
+		const auto  wake = Heat::SplitWake(slept ? span : a_delta, a_delta);
+		const float dt = wake.frame;
 		auto*       player = RE::PlayerCharacter::GetSingleton();
-		if (!s.enabled || !player) {
-			ResetAll();
-			ReleaseHands();
-			ReleaseOverload();
-			ReleaseMarks();
-			UpdateTrueHud({}, s);  // switched off: TrueHUD's special bar is given back
-			PublishCharges(0.0f, {});
-			std::lock_guard lock(gViewLock);
-			gView = {};
+		const bool  on = s.enabled && player;
+		// a ward hit wakes the pass only while there is one to run: Crossfire on, with a player
+		gWardsFeedOn = on && s.tuning.wardsFeed;
+		// switched off: everything let go, its inputs too. Switched on: only the state is let go - the inputs taken since (casts, the
+		// key, DevBench's values; OnCast, PressSurgeKey and the bench take nothing while Crossfire is off) are the new session's and stay where they
+		// are, so none taken during the reset is lost
+		if (on != std::exchange(gWasOn, on)) {
+			if (on) {
+				ResetState();
+				ReleaseHands();
+				ReleaseSurge();
+				ReleaseMarks();
+			} else {
+				gOffGen = readGen;
+				ReleaseAll(readGen);
+			}
+		}
+		if (!on) {
+			UpdateTrueHud({}, s);                               // switched off: TrueHUD's special bar is given back
+			UpdateArcColors({}, s);                             // ... and Reticle Arcs' spell arcs their own colors
+			PublishCharges(0.0f, 1.0f, EnemyTuning(s.tuning));  // the enemies were let go: their charges with them
+			{
+				std::lock_guard lock(gViewLock);
+				gView = {};
+			}
+			gArmed.fetch_and(~std::uint32_t{ kMetersRunning }, std::memory_order_relaxed);
 			return;
 		}
 		const auto& t = s.tuning;
@@ -269,21 +583,57 @@ namespace Plugin
 		Heat::Stage stage = Heat::Stage::kCold;
 		MeterView   view;
 		bool        backlash = false;
+		bool        misfired = false;
+		// slow magicka, taken after the lock: kept from frame to frame so a frame allocates nothing (main thread only)
+		static std::vector<std::pair<RE::NiPointer<RE::Actor>, float>> takeBack;
+		takeBack.clear();
+		bool atRest = false;
+		bool quietBars = false;
+		bool wardHeld = false;  // a held ward the feed reads
+		bool focusing = false;
 		{
-			std::lock_guard   lock(gLock);
-			std::vector<Cast> casts;
-			casts.swap(gCasts);
-			for (const auto& c : casts) {
-				const auto actorPtr = c.actor.get();
-				auto*      actor = actorPtr.get();
-				const auto info = Read(c.item);
-				if (info.held || !Counts(info, s)) {
+			gCastsNow.clear();
+			{
+				std::lock_guard lock(gInLock);
+				gCastsNow.swap(gCasts);
+			}
+			const ::FrameCost::Scope cost{ 0, "the bars: casts, held spells, the key, the clocks" };
+			// the time slept passes BEFORE this frame's casts, key and bench land: a cast made now is not cooled by the second
+			// slept before it, and its grace starts now (A6 2026-12-01)
+			// ... under the tuning the pass went to sleep with: a setting changed during the sleep (its change is what woke the pass)
+			// takes effect from the wake on, never over the time slept before it
+			static std::optional<Heat::Tuning> sleptWith;
+			if (slept) {
+				gPlayer.meter.Advance(sleptWith ? *sleptWith : t, wake.slept);
+			}
+			sleptWith = t;
+			// what the ward took since the last frame was taken in the state the frame starts in: never after this frame's casts, key or
+			// DevBench's values (a Heat set ends a cooldown), nor after its time (a cooldown ending now feeds none)
+			const bool wasBuilding = gPlayer.meter.Now() == Heat::Meter::State::kBuilding;
+			for (const auto& c : gCastsNow) {
+				// judged by settings a switch-off has since overtaken: queued after that switch-off's own clear, and never counted
+				if (c.gen <= gOffGen) {
 					continue;
 				}
-				if (auto* track = TrackOf(actor, s, true)) {
-					track->meter.Cast(track == &gPlayer ? t : enemyTuning, info.school, CostOf(c.item, actor), info.element, c.dual);
+				auto*       actor = RE::TESForm::LookupByID<RE::Actor>(c.actor);
+				const auto* item = RE::TESForm::LookupByID<RE::MagicItem>(c.item);
+				if (!item) {
+					continue;
+				}
+				const auto info = Read(item);
+				if (!Counts(info, s)) {
+					continue;
+				}
+				bool dual = c.dual;
+				for (std::size_t i = 0; c.handsUnread && actor && i < 2; ++i) {
+					const auto* caster = HandCaster(actor, i);
+					dual = dual || (caster && caster->GetIsDualCasting());
+				}
+				// every counted cast makes sure its caster has a meter; a held spell builds Heat while it is held (Held, below), not here
+				if (auto* track = TrackOf(actor, s); track && !info.held) {
+					track->meter.Cast(track == &gPlayer ? t : enemyTuning, info.school, CostOf(item, actor), info.element, dual);
 					if (s.debugLog && track == &gPlayer) {
-						SKSE::log::info("cast {} ({}{}): charge {:.0f}, heat {:.0f}, {}", c.item->GetName(), Heat::SchoolName(info.school), c.dual ? ", dual" : "",
+						SKSE::log::info("cast {} ({}{}): charge {:.0f}, heat {:.0f}, {}", item->GetName(), Heat::SchoolName(info.school), dual ? ", dual" : "",
 							gPlayer.meter.Charge(t), gPlayer.meter.HeatNow(), Heat::StageName(gPlayer.meter.StageNow(t)));
 					}
 				}
@@ -295,10 +645,11 @@ namespace Plugin
 					if (r == Heat::Release::kMisfire) {
 						gMisfire = kMisfireFlash;
 						backlash = t.backlash;
+						misfired = true;
 					}
 					if (s.debugLog) {
-						static constexpr const char* kSaid[]{ "Overdrive", "not ready", "too cold", "too hot", "waiting to cool", "MISFIRE", "hold to focus" };
-						SKSE::log::info("the Overdrive key: {} (heat {:.0f})", kSaid[static_cast<int>(r)], gPlayer.meter.HeatNow());
+						static constexpr const char* kSaid[]{ "Surge", "not ready", "too cold", "too hot", "waiting to cool", "MISFIRE", "hold to focus" };
+						SKSE::log::info("the Surge key: {} (heat {:.0f})", kSaid[static_cast<int>(r)], gPlayer.meter.HeatNow());
 					}
 				}
 			}
@@ -313,27 +664,67 @@ namespace Plugin
 			}
 
 			Held(player, gPlayer, t, s, dt);
-			const bool focusing = (t.mode == Heat::OverdriveMode::kKey && gKeyHeld.load()) || HandsCharged(player);
+			if (t.mode != Heat::SurgeMode::kKey || !KeyStillDown(s.surgeKey)) {
+				gKeyHeld = false;
+			}
+			focusing = (t.mode == Heat::SurgeMode::kKey && (gKeyHeld.load() || gBenchHold.load())) || HandsCharged(player);
 			gPlayer.meter.Focus(t, focusing, dt);
-			gPlayer.meter.Tick(t, dt);
-			Regen(player, gPlayer, t, dt);
+			gPlayer.meter.Advance(t, dt);
+			// his roadmap's ward interaction: a spell a held ward stops feeds the Surge bar. The game spends the ward's power on it (its
+			// damage, as Dynamic Wards reads it), so it works with or without that mod; a power put back (a new ward) only re-reads.
+			// Read only while a ward is held: what was spent while none was is forgotten, never fed late
+			wardHeld = t.wardsFeed && WardHeld(player);
+			if (!wardHeld) {
+				gWardTaken = -1.0f;
+			} else {
+				const auto spent = Heat::WardSpent(gWardTaken, -player->GetActorValueModifier(RE::ACTOR_VALUE_MODIFIER::kDamage, RE::ActorValue::kWardPower));
+				if (spent.feed > 0.0f && wasBuilding) {
+					gPlayer.meter.Absorb(t, spent.feed);
+				}
+				gWardTaken = spent.mark;
+			}
+			if (const float back = Regen(player, gPlayer, t, dt); back > 0.0f) {
+				takeBack.emplace_back(RE::NiPointer<RE::Actor>(player), back);
+			}
 			gMisfire = std::max(gMisfire - dt, 0.0f);
 			for (auto it = gEnemies.begin(); it != gEnemies.end();) {
 				const auto actorPtr = it->second.actor.get();
 				auto*      actor = actorPtr.get();
 				auto&      track = it->second;
-				if (actor) {
-					Held(actor, track, enemyTuning, s, dt);
-					track.meter.Tick(enemyTuning, dt);
-					Regen(actor, track, enemyTuning, dt);
+				// enemy meters switched off (or the actor gone): let go before anything of this frame is charged to it
+				if (!actor || !s.enemies) {
+					it = gEnemies.erase(it);
+					continue;
 				}
-				track.idle = track.meter.Idle() ? track.idle + dt : 0.0f;
-				if (!actor || !s.enemies || actor->IsDead() || track.idle > kForgetEnemy) {
+				// one no longer hostile (calmed, yielded, made a follower) or dead loses its meter before anything of this frame is charged
+				// to it, so its spells stop taking the bonus (Multiplier). Asked of every tracked enemy each pass of the meters, not only
+				// after a combat or death event (those still wake the pass): a change of side can come without one
+				if (!Heats(actor, s)) {
+					it = gEnemies.erase(it);
+					continue;
+				}
+				Held(actor, track, enemyTuning, s, dt);
+				track.meter.Advance(enemyTuning, dt);
+				if (const float back = Regen(actor, track, enemyTuning, dt); back > 0.0f) {
+					takeBack.emplace_back(actorPtr, back);
+				}
+				// an idle meter holds nothing: its next cast makes it anew - unless a hand still holds one that counts: a spell that went on past the
+				// cooldown's end (Held ran before Advance ended it) builds again next frame, with no new cast to make the meter again
+				if (track.meter.Idle() && !HoldingNow(actor, s)) {
 					it = gEnemies.erase(it);
 				} else {
+					NoteEnemyGrowth(actorPtr, track, enemyTuning, s);
 					++it;
 				}
 			}
+			gEnemiesAny = !gEnemies.empty();
+			if (gWardHit.exchange(false, std::memory_order_relaxed)) {
+				gWardWindow = 0.5f;
+			}
+			gWardWindow = wardHeld ? (std::max)(gWardWindow - dt, 0.0f) : 0.0f;
+			atRest = gEnemies.empty() && gPlayer.meter.Idle() && gMisfire <= 0.0f && gWardWindow <= 0.0f;
+			// the bars alone move, by whole points: an enemy meter, a hand casting or focusing, a misfire flash move every frame
+			quietBars = gEnemies.empty() && gMisfire <= 0.0f && !focusing && !HandBusy(player);
 
 			const auto& m = gPlayer.meter;
 			const auto  band = Heat::BandOf(t);
@@ -343,7 +734,7 @@ namespace Plugin
 			view.stage = stage;
 			view.state = m.Now();
 			view.timer = m.Timer();
-			view.timerOf = m.Now() == Heat::Meter::State::kOverdrive ? t.burst : std::max(t.cooldown, 0.1f);
+			view.timerOf = m.Now() == Heat::Meter::State::kSurge ? t.burst : std::max(t.cooldown, 0.1f);
 			view.ready = m.Ready(t);
 			view.gate = m.Gated(t);
 			view.bandLow = band.low;
@@ -356,57 +747,145 @@ namespace Plugin
 			view.bonus = m.Bonus(t);
 			view.regen = m.MagickaRegen(t);
 			view.enemies = gEnemies.size();
-			std::unordered_map<std::uint32_t, float> enemyCharges;
-			for (const auto& [key, track] : gEnemies) {
-				enemyCharges.emplace(key, track.meter.Charge(enemyTuning));
+			PublishCharges(view.charge, view.bonus, enemyTuning);
+			// the cycle's beats, each heard once at its change (the sounds' own switches are read in PlayCue)
+			if (misfired) {
+				PlayCue(Cue::kMisfire);
 			}
-			PublishCharges(view.charge, std::move(enemyCharges));
+			if (view.state == Heat::Meter::State::kSurge && gCueState != Heat::Meter::State::kSurge) {
+				PlayCue(Cue::kFire);
+			}
+			if (view.state == Heat::Meter::State::kCooldown && gCueState == Heat::Meter::State::kSurge) {
+				PlayCue(Cue::kBurnout);
+			}
+			if (view.ready && !gCueReady) {
+				PlayCue(Cue::kReady);
+			}
+			gCueState = view.state;
+			gCueReady = view.ready;
 		}
 		if (backlash) {
 			Backlash(player, t, s.debugLog);
 		}
+		for (const auto& [actor, back] : takeBack) {
+			actor->AsActorValueOwner()->DamageActorValue(RE::ActorValue::kMagicka, back);
+		}
+		takeBack.clear();
 		view.boosted = gBoosted.load();
-		UpdateOverload(view, s, dt);  // the spells grow with the charge, sputter in the cooldown and at a misfire - before the hand lights read it
-		UpdateHands(stage, stage, s);
-		UpdateMarks(view, s, dt);  // Overheating fire / frost spells leave scorch / frost marks that hurt
-		UpdateTrueHud(view, s);
-		std::lock_guard lock(gViewLock);
-		gView = view;
+		{
+			// the spells grow with the charge, sputter in the cooldown and at a misfire - before the hand lights read it
+			const ::FrameCost::Scope cost{ 1, "the spells' growth, red zone, focus and lingering effects" };
+			UpdateSurge(view, s, dt);
+		}
+		{
+			const ::FrameCost::Scope cost{ 2, "the hand lights" };
+			UpdateHands(stage, stage, s);
+		}
+		{
+			// Overheating fire / frost spells leave scorch / frost marks that hurt
+			const ::FrameCost::Scope cost{ 3, "the scorch and frost marks" };
+			// after a timed sleep the whole span slept: a mark is aged by it exactly (Marks::Pool::AdvanceSpan)
+			UpdateMarks(view, s, slept ? wake.slept + wake.frame : dt);
+		}
+		ReleaseSpellsNow();
+		{
+			const ::FrameCost::Scope cost{ 4, "TrueHUD's bar and Reticle Arcs' colors" };
+			UpdateTrueHud(view, s);
+			UpdateArcColors(view, s);
+		}
+		{
+			std::lock_guard lock(gViewLock);
+			gView = view;
+		}
+		// back to sleep once all of it is at rest: the bars and the view above have just shown it so
+		if (atRest && SurgeAtRest() && HandsAtRest() && MarksAtRest()) {
+			gArmed.fetch_and(~std::uint32_t{ kMetersRunning }, std::memory_order_relaxed);
+		} else if (quietBars && SurgeQuiet() && HandsQuiet() && MarksQuiet()) {
+			// nothing moves frame by frame: asleep until the bars next move a whole point (ME1) or a live mark next hurts, crackles or
+			// ends (MK3); a wake from anywhere ends it
+			if (const float wait = (std::min)(gPlayer.meter.SecondsToNextChange(t), MarksNextChange(s)); wait > 0.05f) {
+				gTimedFor = wait;
+				gTimedSum = 0.0f;
+				gArmed.fetch_or(kMetersTimed, std::memory_order_relaxed);
+				gArmed.fetch_and(~std::uint32_t{ kMetersRunning }, std::memory_order_relaxed);
+			}
+		}
+	}
+
+	namespace
+	{
+		// an enemy with no meter has no published bonus
+		float EnemyBonus(RE::Actor* a_actor)
+		{
+			// no enemy has a meter: no lock; and never a handle asked of the game off the main thread (it can make one)
+			if (!gEnemiesAny.load(std::memory_order_relaxed)) {
+				return 1.0f;
+			}
+			const auto      key = a_actor->GetFormID();
+			std::lock_guard lock(gChargeLock);
+			const auto      it = gEnemyNow.find(key);
+			return it != gEnemyNow.end() && it->second.actor == a_actor ? it->second.bonus : 1.0f;
+		}
 	}
 
 	float Multiplier(RE::Actor* a_caster, const RE::MagicItem* a_item, const RE::EffectSetting* a_effect)
 	{
-		if (!a_caster || !a_item || !a_effect) {
+		// asleep: every meter is idle, and an idle meter gives no bonus
+		if (!a_caster || !a_item || !a_effect || !MetersAwake()) {
 			return 1.0f;
 		}
-		const auto s = Config();
-		if (!s.enabled || !Heats(a_caster, s) || !Boosted(a_effect, s.boost)) {
+		const auto& s = ConfigNow();
+		// any thread: only the player, or an enemy whose meter the main thread already made (Heats judged it then)
+		if (!s.enabled || (!a_caster->IsPlayerRef() && !s.enemies) || !Boosted(a_effect, s.boost)) {
 			return 1.0f;
 		}
 		const auto info = Read(a_item);
-		using K = Heat::SpellFacts::Kind;
-		const bool spell = info.facts.kind == K::kSpell || ((info.facts.kind == K::kStaff || info.facts.kind == K::kScroll) && s.counts.stavesAndScrolls);
-		if (!spell) {
+		if (!Heat::KindCounts(info.facts.kind, s.counts)) {
 			return 1.0f;
 		}
-		std::lock_guard lock(gLock);
-		const auto*     track = TrackOf(a_caster, s, false);
-		const float     k = track ? track->meter.Bonus(track == &gPlayer ? s.tuning : EnemyTuning(s.tuning)) : 1.0f;
+		const float k = a_caster->IsPlayerRef() ? gPlayerBonus.load() : EnemyBonus(a_caster);
 		if (k != 1.0f) {
 			++gBoosted;
 		}
 		return k;
 	}
 
-	void ResetAll()
+	void ReleaseAll(std::uint64_t a_keepAfter)
 	{
-		std::lock_guard lock(gLock);
-		gPlayer = {};
-		gEnemies.clear();
-		gCasts.clear();
-		gMisfire = 0.0f;
-		gKey = false;
+		ResetAll(a_keepAfter);
+		ReleaseHands();
+		ReleaseSurge();
+		ReleaseMarks();
+	}
+
+	void ResetAll(std::uint64_t a_keepAfter)
+	{
+		ResetState();
+		// the inputs handed in from other threads: a load or a switch-off drops what was meant for the game before - a cast taken
+		// after Crossfire came back on (a later settings count than the switch-off's frame read) is the new session's and stays
+		{
+			std::lock_guard lock(gInLock);
+			std::erase_if(gCasts, [a_keepAfter](const Cast& a_cast) { return a_cast.gen <= a_keepAfter; });
+		}
 		gKeyHeld = false;
+		gWardHit = false;
+		// the key and DevBench's values: each taken under later settings than the switch-off read (Crossfire back on) stays
+		std::lock_guard lock(gInLock);
+		if (gKeyAt <= a_keepAfter) {
+			gKey = false;
+		}
+		if (gBenchHoldAt <= a_keepAfter) {
+			gBenchHold = false;
+		}
+		if (gBenchStageAt <= a_keepAfter) {
+			gBenchStage = -1;
+		}
+		if (gBenchHeatAt <= a_keepAfter) {
+			gBenchHeat = -1.0f;
+		}
+		if (gBenchChargeAt <= a_keepAfter) {
+			gBenchCharge = -1.0f;
+		}
 	}
 
 	MeterView PlayerView()
@@ -423,8 +902,13 @@ namespace Plugin
 		if (a_actor->IsPlayerRef()) {
 			return gPlayerCharge.load();
 		}
+		// TrueHUD asks this for every actor whose bar it draws, every frame: with no enemy meter, no lock; by form id, no handle
+		if (!gEnemiesAny.load(std::memory_order_relaxed)) {
+			return 0.0f;
+		}
+		const auto      key = a_actor->GetFormID();
 		std::lock_guard lock(gChargeLock);
-		const auto      it = gEnemyCharges.find(a_actor->GetHandle().native_handle());
-		return it != gEnemyCharges.end() ? it->second : 0.0f;
+		const auto      it = gEnemyNow.find(key);
+		return it != gEnemyNow.end() && it->second.actor == a_actor ? it->second.charge : 0.0f;
 	}
 }

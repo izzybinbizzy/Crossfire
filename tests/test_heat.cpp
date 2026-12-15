@@ -1,14 +1,23 @@
-// Spell Mastery Heat - tests for src/Heat.h, src/Scaled.h, src/SettingsText.h and src/IniText.h (no game needed).
+// Crossfire - tests for src/Heat.h, src/GlowScaled.h, src/SettingsText.h and src/IniText.h (no game needed).
 // Copyright (C) 2026 izzydoingit. GPL-3.0-or-later.
 //
 // tests/run.sh builds and runs them under g++ and clang++ with the sanitizers; build.bat runs them through xmake.
 
 #include "Heat.h"
-#include "Scaled.h"
+#include "GlowScaled.h"
+#include "HandFactor.h"
 #include "SettingsText.h"
-#include "Overload.h"
+#include "AdvancedSettingsChecks.h"
+#include "FloorLightChecks.h"
+#include "Po3TweaksChecks.h"
+#include "SettingsFileChecks.h"
+#include "ShaderTextChecks.h"
+#include "Surge.h"
 #include "Marks.h"
+#include "LightCurve.h"
+#include "TranslationText.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -22,6 +31,7 @@
 #include <span>
 #include <sstream>
 #include <string>
+#include <tuple>
 
 namespace
 {
@@ -137,7 +147,7 @@ namespace
 		const auto settle = [&t](float a_every, float& a_peak, float& a_low) {
 			Meter  r;
 			Tuning nogo = t;
-			nogo.mode = OverdriveMode::kOff;  // the charge must not start Overdrive here
+			nogo.mode = SurgeMode::kOff;  // the charge must not start Surge here
 			a_peak = 0.0f;
 			a_low = 100.0f;
 			for (float s = 0.0f, next = 0.0f; s < 40.0f; s += kFrame) {
@@ -164,7 +174,7 @@ namespace
 		const auto held = [&t](int a_hands) {
 			Meter  r;
 			Tuning nogo = t;
-			nogo.mode = OverdriveMode::kOff;
+			nogo.mode = SurgeMode::kOff;
 			for (float s = 0.0f; s < 30.0f; s += kFrame) {
 				for (int i = 0; i < a_hands; ++i) {
 					r.Hold(nogo, School::kDestruction, 14.0f, kFrame, 1);
@@ -193,7 +203,7 @@ namespace
 		CHECK(s.RedZone(t) && s.StageNow(t) == Stage::kOverheating);
 	}
 
-	// how Heat lets a full Overdrive bar go
+	// how Heat lets a full Surge bar go
 	void Gates()
 	{
 		const auto full = [](const Tuning& a_t, float a_heat) {
@@ -211,7 +221,20 @@ namespace
 		CHECK(cold.Now() == Meter::State::kBuilding);
 		auto band = full(t, 60.0f);
 		band.Tick(t, kFrame);
-		CHECK(band.Now() == Meter::State::kOverdrive);
+		CHECK(band.Now() == Meter::State::kSurge);
+		// already in the sweet spot as a long step starts (fast cooling): a quarter second at once and a 1 ms step first both go,
+		// the step's cooling never carries the Heat below the band before the gate is asked
+		{
+			Tuning fast;
+			fast.cool = 1.0f;
+			fast.heatDown = 3.0f;
+			auto whole = full(fast, 55.0f);
+			whole.Advance(fast, 0.25f);
+			auto split = full(fast, 55.0f);
+			split.Advance(fast, 0.001f);
+			split.Advance(fast, 0.249f);
+			CHECK(whole.Now() == Meter::State::kSurge && split.Now() == Meter::State::kSurge);
+		}
 		Run(band, t, 3.0f);  // the heat is spent with the burst: half of it left at its middle
 		CHECK(Near(band.HeatNow(), 30.0f, 1.5f));
 		Run(band, t, 3.1f);
@@ -223,17 +246,17 @@ namespace
 		Run(hot, t, 0.2f);
 		CHECK(hot.Now() == Meter::State::kBuilding && hot.Misfires() == 0);
 		Run(hot, t, 1.0f);  // 95 cools below 85 in under half a second
-		CHECK(hot.Now() == Meter::State::kOverdrive);
+		CHECK(hot.Now() == Meter::State::kSurge);
 
 		// the sweet spot on the key: cold does nothing, too hot misfires (heat down a stage, still building), the band goes
 		Tuning key = t;
-		key.mode = OverdriveMode::kKey;
+		key.mode = SurgeMode::kKey;
 		auto k = full(key, 30.0f);
 		CHECK(k.PressKey(key) == Release::kCold && k.Now() == Meter::State::kBuilding);
 		k.SetHeat(95.0f);
 		CHECK(k.PressKey(key) == Release::kMisfire);
 		CHECK(Near(k.HeatNow(), 70.0f) && k.Misfires() == 1 && k.Now() == Meter::State::kBuilding && k.Ready(key));
-		CHECK(k.PressKey(key) == Release::kStarted && k.Now() == Meter::State::kOverdrive);
+		CHECK(k.PressKey(key) == Release::kStarted && k.Now() == Meter::State::kSurge);
 		Tuning calm = key;
 		calm.misfire = false;  // misfires off: too hot simply does nothing
 		auto nomiss = full(calm, 95.0f);
@@ -246,6 +269,69 @@ namespace
 		a.SetHeat(82.0f);
 		CHECK(a.PressKey(narrow) == Release::kMisfire);
 
+		// two held spells of different schools at once (his roadmap's concentration check): no switch loss frame after frame -
+		// the shared bar fills as each hand's hold adds; a new hold of another school, or a cast of one, costs the switch once
+		{
+			Tuning h;
+			Meter  m;
+			m.Hold(h, School::kDestruction, 20.0f, 1.0f / 60.0f);
+			m.Advance(h, 1.0f / 60.0f);
+			m.Hold(h, School::kDestruction, 20.0f, 1.0f / 60.0f);
+			m.Hold(h, School::kRestoration, 20.0f, 1.0f / 60.0f);  // the other hand starts: a switch, once
+			m.Advance(h, 1.0f / 60.0f);
+			const float started = m.Charge(h);
+			for (int frame = 0; frame < 120; ++frame) {
+				m.Hold(h, School::kDestruction, 20.0f, 1.0f / 60.0f);
+				m.Hold(h, School::kRestoration, 20.0f, 1.0f / 60.0f);
+				m.Advance(h, 1.0f / 60.0f);
+			}
+			CHECK(m.Charge(h) > started + 5.0f);
+			// the frame the second school joins costs exactly the switch loss: the same frames against a meter with none
+			{
+				Tuning noLoss = h;
+				noLoss.switchLoss = 0.0f;
+				Meter withLoss, without;
+				for (const auto& [each, tt] : { std::pair{ &withLoss, h }, std::pair{ &without, noLoss } }) {
+					each->Hold(tt, School::kDestruction, 20.0f, 1.0f / 60.0f);
+					each->Advance(tt, 1.0f / 60.0f);
+					each->SetCharge(tt, 50.0f);
+					each->Hold(tt, School::kDestruction, 20.0f, 1.0f / 60.0f);
+					each->Hold(tt, School::kRestoration, 20.0f, 1.0f / 60.0f);
+					each->Advance(tt, 1.0f / 60.0f);
+				}
+				CHECK(Near(without.Charge(noLoss) - withLoss.Charge(h), h.switchLoss, 0.01f));
+			}
+			const float before = m.Charge(h);
+			m.Cast(h, School::kIllusion, 40.0f);  // a cast of a third school: the switch, once
+			CHECK(m.Charge(h) < before);
+			Meter one;
+			one.Cast(h, School::kDestruction, 200.0f);
+			one.Advance(h, 1.0f / 60.0f);
+			const float cast = one.Charge(h);
+			one.Hold(h, School::kRestoration, 20.0f, 1.0f / 60.0f);  // a new hold of another school costs the switch
+			CHECK(one.Charge(h) < cast);
+		}
+
+		// a spell the ward stops (his roadmap's ward interaction): its points feed the bar at WardFeed and add no Heat; nothing
+		// when switched off, at 0, for no number or a negative one; never past full
+		{
+			Tuning w;
+			Meter  m;
+			m.Absorb(w, 20.0f);
+			CHECK(Near(m.Charge(w), 10.0f) && Near(m.HeatNow(), 0.0f));
+			w.wardFeed = 0.0f;
+			m.Absorb(w, 20.0f);
+			w.wardFeed = 0.5f;
+			w.wardsFeed = false;
+			m.Absorb(w, 20.0f);
+			w.wardsFeed = true;
+			m.Absorb(w, std::nanf(""));
+			m.Absorb(w, -5.0f);
+			CHECK(Near(m.Charge(w), 10.0f));
+			m.Absorb(w, 1000.0f);
+			CHECK(Near(m.Charge(w), Heat::kFull));
+		}
+
 		// vent: below the red line it goes, cold or not; in the red a press waits for the heat to fall, then goes by itself
 		Tuning vent = key;
 		vent.gate = Gate::kVent;
@@ -256,14 +342,14 @@ namespace
 		Run(vh, vent, 0.2f);
 		CHECK(vh.Now() == Meter::State::kBuilding);
 		Run(vh, vent, 1.0f);
-		CHECK(vh.Now() == Meter::State::kOverdrive && vh.Misfires() == 0);
+		CHECK(vh.Now() == Meter::State::kSurge && vh.Misfires() == 0);
 		Tuning ventAuto = vent;
-		ventAuto.mode = OverdriveMode::kAutomatic;
+		ventAuto.mode = SurgeMode::kAutomatic;
 		auto va = full(ventAuto, 95.0f);
 		Run(va, ventAuto, 0.2f);
 		CHECK(va.Now() == Meter::State::kBuilding);
 		Run(va, ventAuto, 1.0f);
-		CHECK(va.Now() == Meter::State::kOverdrive);
+		CHECK(va.Now() == Meter::State::kSurge);
 		auto wait = full(vent, 95.0f);  // a wait ends if the bar stops being full
 		CHECK(wait.PressKey(vent) == Release::kWaiting);
 		wait.SetCharge(vent, 50.0f);
@@ -284,14 +370,14 @@ namespace
 		for (int i = 0; i < 70 && fo.Now() == Meter::State::kBuilding; ++i) {
 			fo.Focus(focus, true, kFrame);
 		}
-		CHECK(fo.Now() == Meter::State::kOverdrive);
+		CHECK(fo.Now() == Meter::State::kSurge);
 		auto fc = full(focus, 30.0f);
 		for (int i = 0; i < 120; ++i) {
 			fc.Focus(focus, true, kFrame);
 		}
 		CHECK(fc.Now() == Meter::State::kBuilding && fc.FocusHeld() == 0.0f);
 		Tuning focusAuto = focus;  // automatic waits for the focus too (two charged hands)
-		focusAuto.mode = OverdriveMode::kAutomatic;
+		focusAuto.mode = SurgeMode::kAutomatic;
 		auto fa = full(focusAuto, 60.0f);
 		Run(fa, focusAuto, 2.0f);
 		CHECK(fa.Now() == Meter::State::kBuilding);
@@ -304,11 +390,11 @@ namespace
 		auto o2 = full(open, 99.0f);
 		CHECK(o2.PressKey(open) == Release::kStarted && o2.Misfires() == 0);
 
-		// not full, Overdrive off, or in Overdrive: the key does nothing
+		// not full, Surge off, or in Surge: the key does nothing
 		Meter empty;
 		CHECK(empty.PressKey(key) == Release::kNotReady && !empty.Ready(key));
 		Tuning none = key;
-		none.mode = OverdriveMode::kOff;
+		none.mode = SurgeMode::kOff;
 		auto n = full(none, 60.0f);
 		CHECK(n.PressKey(none) == Release::kNotReady && !n.Ready(none));
 		Run(n, none, 1.0f);
@@ -323,12 +409,12 @@ namespace
 		CHECK(StageAt(t, 25.0f) == Stage::kWarm);
 		CHECK(StageAt(t, 50.0f) == Stage::kHot);
 		CHECK(StageAt(t, 75.0f) == Stage::kOverheating);
-		CHECK(StageAt(t, 100.0f) == Stage::kOverheating);  // Overdrive is a state, not a heat level
+		CHECK(StageAt(t, 100.0f) == Stage::kOverheating);  // Surge is a state, not a heat level
 		CHECK(Near(StageBonus(t, Stage::kCold), 1.0f));
 		CHECK(Near(StageBonus(t, Stage::kWarm), 1.04f));
 		CHECK(Near(StageBonus(t, Stage::kHot), 1.08f));
 		CHECK(Near(StageBonus(t, Stage::kOverheating), 1.12f));
-		CHECK(Near(StageBonus(t, Stage::kOverdrive), 1.25f));
+		CHECK(Near(StageBonus(t, Stage::kSurge), 1.25f));
 		// thresholds out of order (a hand-edited file) still give stages in order
 		Tuning odd = t;
 		odd.at = { 80.0f, 20.0f, 10.0f };
@@ -344,14 +430,14 @@ namespace
 		// light growth
 		CHECK(Near(LightFactor(0.15f, Stage::kCold), 1.0f));
 		CHECK(Near(LightFactor(0.15f, Stage::kOverheating), 1.45f));
-		CHECK(Near(LightFactor(0.15f, Stage::kOverdrive), 1.6f));
+		CHECK(Near(LightFactor(0.15f, Stage::kSurge), 1.6f));
 		CHECK(Near(LightFactor(std::nanf(""), Stage::kHot), 1.0f));
 	}
 
 	void Drain()
 	{
 		Tuning t;
-		CHECK(Near(t.drain, 5.0f) && Near(t.grace, 3.0f));  // the Overdrive bar drains slowly by default
+		CHECK(Near(t.drain, 5.0f) && Near(t.grace, 3.0f));  // the Surge bar drains slowly by default
 		t.drain = 10.0f;                                    // the numbers below: 10 a second after 2 s
 		t.grace = 2.0f;
 		Meter m;
@@ -365,6 +451,7 @@ namespace
 		CHECK(Near(m.Charge(t), 0.0f));  // never below zero
 		Run(m, t, 40.0f);                // the heat of those two casts has cooled away too
 		CHECK(m.Idle());
+		CHECK(Near(m.Bonus(t), 1.0f));  // the meters' pass sleeps at idle and Multiplier answers 1 unasked: an idle meter must give no bonus
 		// a cast resets the grace period (the last cast's school is still remembered: both get the same-school bonus)
 		m.Cast(t, School::kDestruction, 50.0f);
 		Run(m, t, 1.5f);
@@ -397,7 +484,7 @@ namespace
 		k.Cast(keep, School::kIllusion, 50.0f);
 		CHECK(Near(k.Charge(keep), 16.0f));
 
-		// one Overdrive bar per school: each builds on its own; switching cools the one being left; the heat stays shared
+		// one Surge bar per school: each builds on its own; switching cools the one being left; the heat stays shared
 		Tuning per = t;
 		per.perSchool = true;
 		Meter p;
@@ -413,7 +500,7 @@ namespace
 
 		// a full school's bar is ready only while it is the one shown: never READY over another school's partly filled bar
 		Tuning perKey = per;
-		perKey.mode = OverdriveMode::kKey;
+		perKey.mode = SurgeMode::kKey;
 		perKey.heatGate = false;
 		Meter q;
 		q.SetCharge(perKey, 0.0f);
@@ -425,9 +512,9 @@ namespace
 		CHECK(q.Now() == Meter::State::kBuilding);
 	}
 
-	void Overdrive()
+	void SurgeBar()
 	{
-		// with the Heat gate off, the Overdrive bar alone: automatic, at 100 it starts, lasts the burst, then the cooldown locks it at 0
+		// with the Heat gate off, the Surge bar alone: automatic, at 100 it starts, lasts the burst, then the cooldown locks it at 0
 		Tuning t;
 		t.heatGate = false;
 		Meter m;
@@ -436,12 +523,12 @@ namespace
 			m.Cast(t, School::kDestruction, 50.0f);
 			++casts;
 		}
-		CHECK(m.Now() == Meter::State::kOverdrive);
+		CHECK(m.Now() == Meter::State::kSurge);
 		CHECK(casts == 9);  // 8 + 12 x 8 = 104
-		CHECK(m.StageNow(t) == Stage::kOverdrive);
+		CHECK(m.StageNow(t) == Stage::kSurge);
 		CHECK(Near(m.Bonus(t), 1.25f));  // every spell, whatever its school
 		Run(m, t, 3.0f);
-		CHECK(m.Now() == Meter::State::kOverdrive);
+		CHECK(m.Now() == Meter::State::kSurge);
 		CHECK(Near(m.Charge(t), 100.0f));  // no drain while it lasts
 		Run(m, t, 3.1f);
 		CHECK(m.Now() == Meter::State::kCooldown);
@@ -463,7 +550,7 @@ namespace
 		harsh.weaker = true;
 		harsh.slowMagicka = false;
 		Meter h;
-		h.ForceStage(harsh, Stage::kOverdrive);
+		h.ForceStage(harsh, Stage::kSurge);
 		Run(h, harsh, 6.1f);
 		CHECK(h.Now() == Meter::State::kCooldown);
 		CHECK(Near(h.Bonus(harsh), 0.85f));
@@ -473,13 +560,13 @@ namespace
 		Tuning none = t;
 		none.cooldown = 0.0f;
 		Meter n;
-		n.ForceStage(none, Stage::kOverdrive);
+		n.ForceStage(none, Stage::kSurge);
 		Run(n, none, 6.1f);
 		CHECK(n.Now() == Meter::State::kBuilding);
 
 		// key press: it waits, full, until the key; the key does nothing before
 		Tuning key = t;
-		key.mode = OverdriveMode::kKey;
+		key.mode = SurgeMode::kKey;
 		key.drain = 10.0f;
 		key.grace = 2.0f;
 		Meter k;
@@ -492,7 +579,7 @@ namespace
 		CHECK(k.StageNow(key) == Stage::kOverheating);  // twenty casts' heat, none of it cooled
 		CHECK(Near(k.Bonus(key), 1.12f));
 		CHECK(k.PressKey(key) == Release::kStarted);
-		CHECK(k.Now() == Meter::State::kOverdrive);
+		CHECK(k.Now() == Meter::State::kSurge);
 		CHECK(k.PressKey(key) == Release::kNotReady);  // not twice
 		// left to drain below full, it is no longer ready
 		Meter c;
@@ -508,7 +595,7 @@ namespace
 
 		// off: the bar tops out full for ever
 		Tuning off = t;
-		off.mode = OverdriveMode::kOff;
+		off.mode = SurgeMode::kOff;
 		Meter o;
 		for (int i = 0; i < 50; ++i) {
 			o.Cast(off, School::kDestruction, 50.0f);
@@ -541,11 +628,11 @@ namespace
 		CHECK(Near(m.Charge(t), 70.0f));
 		m.SetCharge(t, -4.0f);
 		CHECK(Near(m.Charge(t), 0.0f));
-		for (auto s : { Stage::kCold, Stage::kWarm, Stage::kHot, Stage::kOverheating, Stage::kOverdrive }) {
-			m.ForceStage(t, s);  // Overdrive starts whatever the gate says
+		for (auto s : { Stage::kCold, Stage::kWarm, Stage::kHot, Stage::kOverheating, Stage::kSurge }) {
+			m.ForceStage(t, s);  // Surge starts whatever the gate says
 			CHECK(m.StageNow(t) == s);
 		}
-		m.SetHeat(30.0f);  // ends a forced Overdrive
+		m.SetHeat(30.0f);  // ends a forced Surge
 		CHECK(m.Now() == Meter::State::kBuilding);
 		m.Reset();
 		CHECK(m.Idle());
@@ -560,7 +647,7 @@ namespace
 		int                                   started = 0, misfired = 0;
 		for (int run = 0; run < 48; ++run) {
 			Tuning t;
-			t.mode = static_cast<OverdriveMode>(run % 3);
+			t.mode = static_cast<SurgeMode>(run % 3);
 			t.perSchool = run % 2 == 0;
 			t.weaker = run % 4 < 2;
 			t.heatGate = run % 8 != 7;
@@ -671,9 +758,51 @@ namespace
 		}
 		CHECK(ours.frozen || theirs.frozen);
 		CHECK(w < 5.0f && w > 0.2f);  // held, not driven away
+
+		// the factor handed to Illuminated / RELight: only a change goes out, a factor that is no number goes out as 1
+		HandFactor::Handed h;
+		CHECK(!h.Changed(1.0f));  // each mod starts at 1: nothing to hand on
+		CHECK(h.Changed(1.15f) && h.sent == 1.15f);
+		int handedOn = 0;
+		for (int frame = 0; frame < 600; ++frame) {
+			handedOn += h.Changed(1.15f) ? 1 : 0;  // a steady Warm hand for ten seconds of frames
+		}
+		CHECK(handedOn == 0);
+		CHECK(h.Changed(1.3f) && h.Changed(1.0f) && h.sent == 1.0f);
+		CHECK(h.Changed(0.35f) && h.Changed(std::numeric_limits<float>::quiet_NaN()) && h.sent == 1.0f);
+		CHECK(!h.Changed(std::numeric_limits<float>::infinity()));
+
+		// on inverse-square lighting the cutoff a hand light takes (AU20): at the factor 1 it stays; at any factor the light's reach,
+		// as the shader works it out (reach^2 = K x 4 fade / cutoff - offset x size^2), is exactly that factor times its own - for a
+		// small light and a large one, a dim and a bright one, the hand cooling below 1 too
+		CHECK(Near(HandFactor::ReachCutoffFactor(1.0f, 1.0f, 1.2f, 0.2f, 1.414f), 1.0f));
+		bool reachFollows = true;
+		for (const float factor : { 0.35f, 1.15f, 1.3f, 1.6f, 2.0f }) {
+			for (const auto [fade, cutoff, size] : { std::array{ 1.0f, 0.1f, 1.414f }, std::array{ 3.0f, 0.4f, 1.414f }, std::array{ 0.6f, 0.05f, 3.0f } }) {
+				const auto reach2 = [size](float a_fade, float a_cutoff) {
+					return HandFactor::kIntensity * HandFactor::kIslK * a_fade / a_cutoff - HandFactor::kReachOffset * size * size;
+				};
+				const float c = cutoff * HandFactor::ReachCutoffFactor(factor, factor, fade, cutoff, size);
+				const float want = factor * factor * reach2(fade, cutoff), got = reach2(fade * factor, c);
+				reachFollows = reachFollows && reach2(fade, cutoff) > 0.0f && std::abs(got - want) <= 1.0e-3f * want;
+			}
+		}
+		CHECK(reachFollows);
+		CHECK(Near(HandFactor::ReachCutoffFactor(2.0f, 2.0f, 1.0f, 0.0f, 1.414f), 0.5f));  // no cutoff: brightness over reach^2
+		// our own light's cutoff (CutoffFor): the radius the shader works out from it - sqrt(K (2 x 4 fade - cutoff size^2) /
+		// (2 cutoff)), Open Shaders' and Community Shaders 1.4.6's - is the reach asked for, wherever the cutoff is not held
+		bool reachAsked = true;
+		for (const auto [fade, reach] : { std::array{ 0.9f, 160.0f }, std::array{ 2.4f, 340.0f }, std::array{ 0.5f, 200.0f }, std::array{ 1.2f, 600.0f } }) {
+			const float c = HandFactor::CutoffFor(fade, reach, 1.414f);
+			const float drawn = std::sqrt(HandFactor::kIslK * (2.0f * HandFactor::kIntensity * fade - c * 1.414f * 1.414f) / (2.0f * c));
+			reachAsked = reachAsked && c > 0.01f && c < 0.99f && std::abs(drawn - reach) <= 1.0e-3f * reach;
+		}
+		CHECK(reachAsked);
+		CHECK(HandFactor::CutoffFor(1.0f, 1.0f, 1.414f) == 0.99f && HandFactor::CutoffFor(0.001f, 5000.0f, 1.414f) == 0.01f);
+		CHECK(HandFactor::CutoffFor(std::numeric_limits<float>::quiet_NaN(), 100.0f, 1.414f) == 0.99f);
 	}
 
-	void SettingsFile()
+	void SettingsFiles()
 	{
 		using namespace Plugin;
 		Settings s;
@@ -687,10 +816,10 @@ namespace
 		s.tuning.switchLoss = 50.0f;
 		s.tuning.at = { 20.0f, 40.0f, 60.0f };
 		s.tuning.bonusPerStage = 0.1f;
-		s.tuning.overdriveBonus = 0.5f;
+		s.tuning.surgeBonus = 0.5f;
 		s.boost = Boost::kAll;
-		s.tuning.mode = OverdriveMode::kKey;
-		s.overdriveKey = 257;
+		s.tuning.mode = SurgeMode::kKey;
+		s.surgeKey = 257;
 		s.tuning.burst = 10.0f;
 		s.tuning.cooldown = 20.0f;
 		s.tuning.slowMagicka = false;
@@ -702,6 +831,7 @@ namespace
 		s.handGlow = false;
 		s.bar = false;
 		s.arcHeat = true;
+		s.arcColors = true;
 		s.counts = { true, true };
 		s.enemies = true;
 		s.debugLog = true;
@@ -726,55 +856,124 @@ namespace
 		s.impactGrowth = 0.4f;
 		s.redZoneWild = false;
 		s.wildness = 1.5f;
-		s.overdriveFocus = false;
+		s.surgeFocus = false;
 		s.focusFlare = false;
 		s.redSparks = false;
-		// both files, each with only its own keys; read back together they give every setting
-		std::stringstream menu, advanced;
+		s.handEmbers = false;
+		s.smoulder = false;
+		s.preset = 2;
+		// the menu's file holds the menu's keys and the preset picked; the Advanced Settings file (the shared layout) every
+		// number; read back, each gives its own and together they give every setting
+		std::stringstream menu;
 		SettingsText::WriteMenu(menu, s);
-		SettingsText::WriteAdvanced(advanced, s);
-		std::stringstream both(menu.str() + advanced.str());
-		Settings          back;
-		const auto        r = SettingsText::Read(both, back);
+		const auto         advanced = AdvancedSettings::Text(SettingsText::kAdvancedTitle, SettingsText::kAdvancedKnobs, SettingsText::KnobValues(s));
+		std::stringstream  menuIn(menu.str());
+		Settings           back;
+		const auto         r = SettingsText::Read(menuIn, back);
+		std::istringstream advancedIn(advanced);
+		const auto         ra = AdvancedSettings::Read(advancedIn, SettingsText::kAdvancedKnobs);
+		SettingsText::SetKnobs(back, ra.values);
 		CHECK(back == s);
-		CHECK(r.problems.empty());
-		CHECK(r.taken == static_cast<int>(std::size(SettingsText::kKeys)));
-		CHECK(menu.str().find("ChargeSpeed") == std::string::npos && menu.str().find("[Settings]\nEnabled=0") != std::string::npos);
-		CHECK(advanced.str().find("Enabled") == std::string::npos && advanced.str().find("[Heat]\n") != std::string::npos);
-		CHECK(advanced.str().find("; how fast Heat climbs, percent (25 to 300)\nHeatUp=130\n") != std::string::npos);  // each line explained
-		Settings           fromAdvanced;                                                                               // the advanced file alone sets none of the menu's keys
-		std::istringstream advancedOnly(advanced.str());
-		SettingsText::Read(advancedOnly, fromAdvanced);
-		CHECK(fromAdvanced.enabled && Near(fromAdvanced.tuning.heatUp, 1.3f));
+		CHECK(r.problems.empty() && ra.warnings.empty() && ra.complete);
+		CHECK(r.taken == static_cast<int>(std::size(SettingsText::kMenuKeys)));
+		CHECK(menu.str().find("ChargeSpeed") == std::string::npos && menu.str().find("[Settings]\nEnabled=0\nPreset=2\n") != std::string::npos);
+		CHECK(advanced.find("Enabled") == std::string::npos && advanced.find("\n[Heat]\n") != std::string::npos);
+		CHECK(advanced.find("; How fast Heat climbs, in percent. The Difficulty preset sets it unless a file changes it.\nHeatUp ") != std::string::npos);
+		CHECK(advanced.find("HeatUp          = 130   ; default 100 - range 25 to 300\n") != std::string::npos);  // each line explained
+		Settings           fromAdvanced;                                                                         // the advanced file's text through the menu's reader: nothing taken, nothing reported
+		std::istringstream advancedOnly(advanced);
+		const auto         rAdvancedOnly = SettingsText::Read(advancedOnly, fromAdvanced);
+		CHECK(fromAdvanced == Settings{} && rAdvancedOnly.taken == 0 && rAdvancedOnly.problems.empty());
 
-		std::istringstream edited("[Settings]\nGainSpeed=9999\nOverdrive=5\nOverdriveKey=-4\nDrainSpeed=1.5\nNope=3\nHandGlow=7\n");
+		// the two tables agree: one knob per number, its default and range those of the key's own setter, its section one of
+		// the shared layout's (AdvancedLayout::kOrder), in the order a player thinks
+		CHECK(std::size(SettingsText::kAdvancedKeys) == SettingsText::kKnobCount);
+		{
+			bool same = true;
+			for (const auto& k : SettingsText::kAdvancedKnobs) {
+				const auto* key = IniText::Find(std::span<const SettingsText::Key>(SettingsText::kAdvancedKeys), k.key);
+				Settings    lo, hi;
+				if (key) {
+					key->set(lo, static_cast<int>(k.lo) - 1000);
+					key->set(hi, static_cast<int>(k.hi) + 1000);
+				}
+				// a switch's setter takes any number but 0 as on: its low end is read at 0
+				if (key && k.lo == 0.0f && k.hi == 1.0f) {
+					key->set(lo, 0);
+				}
+				same = same && key && static_cast<float>(key->get(Settings{})) == k.def && static_cast<float>(key->get(lo)) == k.lo &&
+				       static_cast<float>(key->get(hi)) == k.hi && AdvancedLayout::Rank(k.section) < AdvancedLayout::kOrder.size();
+			}
+			CHECK(same);
+		}
+		CHECK(SettingsText::KnobIndex("heatup") == SettingsText::KnobIndex("HeatUp") && SettingsText::KnobIndex("Enabled") == SettingsText::kKnobCount);
+		{
+			Settings round;
+			SettingsText::SetKnobs(round, SettingsText::KnobValues(Settings{}));
+			CHECK(round == Settings{});
+		}
+		AdvancedSettingsChecks::Run(Check);
+		AdvancedSettingsChecks::Table(Check, SettingsText::kAdvancedKnobs);
+
+		// the order a number is settled in (the master's ruling, framework section 8): the shipped default, the preset picked,
+		// the player's own line - one in the Custom file (even at the default's value) or one changed in the shipped file
+		{
+			auto              files = AdvancedSettings::Defaults(SettingsText::kAdvancedKnobs);
+			std::vector<bool> custom(SettingsText::kKnobCount, false);
+			const auto        band = SettingsText::KnobIndex("BandLow"), charge = SettingsText::KnobIndex("ChargeSpeed");
+			const auto        red = SettingsText::KnobIndex("RedLine"), marks = SettingsText::KnobIndex("MarkMax");
+			// a knob gone from the table is named here, never read past the end below
+			const bool known = band < SettingsText::kKnobCount && charge < SettingsText::kKnobCount && red < SettingsText::kKnobCount &&
+			                   marks < SettingsText::kKnobCount;
+			CHECK(known);
+			if (known) {
+				files[band] = 40.0f;
+				custom[charge] = true;
+				const auto aedra = SettingsText::WithPreset(files, custom, 2);
+				CHECK(aedra[band] == 40.0f && aedra[charge] == 100.0f && aedra[red] == 80.0f && aedra[marks] == 6.0f);
+				CHECK(SettingsText::WithPreset(files, custom, 99) == files);  // no such preset: the files as they are
+				std::istringstream customFile("[Heat]\nRedLine = 70\n[Surge]\nChargeSpeed = 9999\nNope = 1\nBandLow = many\n");
+				const auto         set = SettingsText::CustomSet(customFile);
+				CHECK(set[red] && set[charge] && !set[band] && std::ranges::count(set, true) == 2);
+				// the values and the set from one read: the same knobs set, their numbers laid over the files, the rest untouched
+				const std::string_view sameFile = "[Heat]\nRedLine = 70\n[Surge]\nChargeSpeed = 9999\nNope = 1\nBandLow = many\n";
+				auto                   over = files;
+				const auto             setOver = SettingsText::CustomOver(sameFile, over);
+				CHECK(setOver == set);
+				CHECK(over[red] == 70.0f && over[band] == files[band] && over[marks] == files[marks] && over[charge] != files[charge]);
+				// a preset picked in the game goes over the files as last read the same way
+				Settings picked;
+				SettingsText::ApplyPreset(picked, 2, files, custom);
+				CHECK(picked.preset == 2 && Near(picked.tuning.bandLow, 40.0f) && Near(picked.tuning.gain, 1.0f) && Near(picked.tuning.redLine, 80.0f) &&
+					  picked.tuning.backlash && picked.enemies);
+			}
+		}
+
+		// a hand-edited menu file: a value clamped, a key that is not whole kept at its default, a number of the Advanced
+		// Settings file put here and an unknown key both skipped and reported (the number with the file it belongs in)
+		std::istringstream edited("[Settings]\nChargeSpeed=130\nSurge=5\nSurgeKey=-4\nPreset=1.5\nNope=3\nHandGlow=7\n");
 		Settings           e;
 		const auto         re = SettingsText::Read(edited, e);
-		CHECK(Near(e.tuning.gain, 3.0f));
-		CHECK(e.tuning.mode == OverdriveMode::kOff);
-		CHECK(e.overdriveKey == 0);
-		CHECK(Near(e.tuning.drain, 5.0f));
+		CHECK(Near(e.tuning.gain, 1.0f));
+		CHECK(e.tuning.mode == SurgeMode::kOff);
+		CHECK(e.surgeKey == 0);
+		CHECK(e.preset == Settings{}.preset);
 		CHECK(e.handGlow);
-		CHECK(re.problems.size() == 2);
+		CHECK(re.problems.size() == 3 && re.taken == 3);
+		CHECK(std::ranges::count_if(re.problems, [](const std::string& p) { return p.starts_with("ChargeSpeed: a number of Crossfire - Advanced Settings.ini"); }) == 1);
 
-		// a key counts in any section; an unknown key in one of ours is reported; another mod's section is left alone quietly
-		std::istringstream sections("[Heat]\nRedLine=70\nHandGlow=0\nNope=1\n[Overdrive]\nBurstSeconds=9\n[Someone Else]\nNope=2\nRedLine=10\n");
+		// the menu's keys count in [Settings] (any case) alone; every other section - another mod's, a number's - is left alone
+		std::istringstream sections("[settings]\nHandGlow=0\nNope=1\n[Heat]\nRedLine=70\nHandGlow=1\n[Someone Else]\nNope=2\n");
 		Settings           sec;
 		const auto         rsec = SettingsText::Read(sections, sec);
-		CHECK(Near(sec.tuning.redLine, 70.0f) && !sec.handGlow && Near(sec.tuning.burst, 9.0f));
-		CHECK(rsec.problems.size() == 1 && rsec.taken == 3);
+		CHECK(!sec.handGlow && sec.tuning.redLine == Settings{}.tuning.redLine);
+		CHECK(rsec.problems.size() == 1 && rsec.taken == 1);
 
-		// an older one-file ini (his: GainSpeed 300, BlazingAt, BarY 88, BarStyle 0) still reads: Blazing is Overheating, the one
-		// meter's gain speed is the Overdrive bar's, neither old name is written again, and the old bars' style and place are
-		// skipped quietly (the bars are TrueHUD's and Reticle Arcs' now)
-		std::istringstream old("; Spell Mastery Heat\n[Settings]\nGainSpeed=300\nBlazingAt=80\nBarY=88\nBarStyle=0\nBarX=17\nBarWidth=120\nDrainSpeed=10\n");
-		Settings           o;
-		const auto         ro = SettingsText::Read(old, o);
-		CHECK(Near(o.tuning.gain, 3.0f) && Near(o.tuning.at[2], 80.0f) && Near(o.tuning.drain, 10.0f));
-		CHECK(ro.problems.empty() && ro.taken == 3);
-		CHECK(SettingsText::Apply(o, "blazingat", 70) && Near(o.tuning.at[2], 70.0f));
-		const std::string all = menu.str() + advanced.str();
-		CHECK(all.find("OverheatingAt=") != std::string::npos && all.find("Blazing") == std::string::npos && all.find("GainSpeed") == std::string::npos);
+		// the old names (Blazing is Overheating, the one meter's gain speed is the Surge bar's) are gone from every table
+		Settings o;
+		CHECK(!SettingsText::Apply(o, "BlazingAt", 70) && !SettingsText::Apply(o, "GainSpeed", 300) && o == Settings{});
+		const std::string all = menu.str() + advanced;
+		CHECK(all.find("OverheatingAt ") != std::string::npos && all.find("Blazing") == std::string::npos && all.find("GainSpeed") == std::string::npos);
 		CHECK(StageName(Stage::kOverheating) == "Overheating");
 		CHECK(SettingsText::Apply(o, "FocusMs", 99999) && Near(o.tuning.focusSeconds, 5.0f));
 		CHECK(SettingsText::Apply(o, "Gate", 7) && o.tuning.gate == Gate::kFocus);
@@ -789,7 +988,7 @@ namespace
 			Settings p;
 			p.tuning.burst = 29.0f;  // any start point
 			SettingsText::ApplyPreset(p, i);
-			CHECK(SettingsText::PresetOf(p) == std::optional<std::size_t>{ i });
+			CHECK(SettingsText::PresetOf(p) == std::optional<std::size_t>{ i } && p.preset == static_cast<int>(i));
 			for (const auto& [key, value] : SettingsText::kPresets[i].values) {
 				Settings probe;
 				CHECK(SettingsText::Apply(probe, key, value));  // every key is a real one
@@ -806,11 +1005,35 @@ namespace
 		SettingsText::ApplyPreset(aedra, 2);
 		CHECK(aedra.tuning.gate == Gate::kSweetSpot && Near(aedra.tuning.bandLow, 60.0f) && Near(aedra.tuning.redLine, 80.0f) && aedra.tuning.backlash &&
 			  Near(aedra.tuning.slowMagickaTo, 0.25f) && aedra.tuning.weaker && aedra.enemies && Near(aedra.tuning.burst, 5.0f) && Near(aedra.tuning.cooldown, 14.0f));
-		CHECK(Near(milk.tuning.bonusPerStage, aedra.tuning.bonusPerStage) && Near(milk.tuning.overdriveBonus, aedra.tuning.overdriveBonus));  // the same reward
+		CHECK(Near(milk.tuning.bonusPerStage, aedra.tuning.bonusPerStage) && Near(milk.tuning.surgeBonus, aedra.tuning.surgeBonus));  // the same reward
 		aedra.tuning.heatUp = 1.2f;
 		CHECK(!SettingsText::PresetOf(aedra).has_value());  // Custom
 		SettingsText::ApplyPreset(aedra, 99);               // out of range: nothing changes
 		CHECK(!SettingsText::PresetOf(aedra).has_value());
+
+		// the Visual preset: Full turns every effect on; Performance turns off what [Performance] names (by default the costly ones)
+		CHECK(std::size(kVisuals) == 21 && !kVisuals[14].clash && kVisuals[15].clash && kVisuals[20].clash);
+		for (const auto& v : kVisuals) {
+			Settings probe;
+			CHECK(v.clash || SettingsText::Apply(probe, v.key, 0));  // every switch of this file is a real key
+		}
+		constexpr std::array<bool, 6> kAllOn{ true, true, true, true, true, true }, kAllOff{ false, false, false, false, false, false };
+		CHECK(SettingsText::VisualsOf(Settings{}, kAllOn) == std::optional<int>{ 0 });  // the defaults are Full
+		Settings vis;
+		SettingsText::ApplyVisuals(vis, true);
+		CHECK(!vis.impactsGrow && !vis.focusFlare && !vis.redSparks && vis.spellGrowth && vis.marks && vis.handGlow && vis.lightGrowth);
+		CHECK(!vis.handEmbers && !vis.handAfterglow && !vis.hitAfterglow && !vis.smoulder);  // the lingering effects are Performance's too
+		CHECK(vis.burnoutSteam && vis.burnoutFlicker);                                       // a few puffs once: kept in Performance
+		CHECK(SettingsText::ClashVisuals(vis, true) == kAllOff);
+		CHECK(SettingsText::VisualsOf(vis, kAllOff) == std::optional<int>{ 1 });
+		CHECK(!SettingsText::VisualsOf(vis, std::array<bool, 6>{ true, false, false, false, false, false }).has_value());  // one turned back on: Custom
+		SettingsText::ApplyVisuals(vis, false);
+		CHECK(SettingsText::ClashVisuals(vis, false) == kAllOn && SettingsText::VisualsOf(vis, kAllOn) == std::optional<int>{ 0 });
+		CHECK(SettingsText::Apply(vis, "PerformanceClashLight", 0) && SettingsText::Apply(vis, "PerformanceMarks", 1));  // his own pick
+		SettingsText::ApplyVisuals(vis, true);
+		CHECK(!vis.marks && !vis.focusFlare && vis.handGlow);
+		const std::array<bool, 6> lightKept{ false, true, false, false, false, false };
+		CHECK(SettingsText::ClashVisuals(vis, true) == lightKept && SettingsText::VisualsOf(vis, lightKept) == std::optional<int>{ 1 });
 
 		CHECK(SettingsText::KeyName(34) == "G");
 		CHECK(SettingsText::KeyName(2) == "1");
@@ -833,7 +1056,7 @@ namespace
 		static_assert(SettingsText::GamepadCode(0x2000) == 277);  // B, worked out at compile time
 
 		// the two settings files that ship are exactly what the plugin writes for the built-in defaults (made with
-		// test_heat --write-menu / --write-advanced), and read back to them
+		// test_heat --write-menu, and with ADVANCED_DEFAULTS_WRITE set for the Advanced Settings file), and read back to them
 		std::string here = __FILE__;
 		here = here.substr(0, here.find_last_of("/\\") + 1);
 		const auto shippedText = [&here](const char* a_name) {
@@ -844,50 +1067,56 @@ namespace
 			std::erase(s, '\r');  // a Windows checkout may turn the line ends into CRLF; the plugin reads either
 			return std::pair{ in.good() || in.eof(), s };
 		};
-		const auto [menuOk, shippedMenu] = shippedText("SpellMasteryHeat.ini");
-		const auto [advancedOk, shippedAdvanced] = shippedText("SpellMasteryHeat Advanced.ini");
-		std::stringstream defaultMenu, defaultAdvanced;
+		const auto [menuOk, shippedMenu] = shippedText("Crossfire.ini");
+		std::stringstream defaultMenu;
 		SettingsText::WriteMenu(defaultMenu, Settings{});
-		SettingsText::WriteAdvanced(defaultAdvanced, Settings{});
 		CHECK(menuOk && shippedMenu == defaultMenu.str());
-		CHECK(advancedOk && shippedAdvanced == defaultAdvanced.str());
-		std::stringstream shippedBoth(shippedMenu + shippedAdvanced);
+		AdvancedSettingsChecks::Shipped(Check, here + "../package/SKSE/Plugins", SettingsText::kAdvancedTitle, SettingsText::kAdvancedKnobs,
+			SettingsText::kResetNote, true);
+		std::stringstream shippedMenuIn(shippedMenu);
 		Settings          fromFile;
 		fromFile.enabled = false;
-		const auto rs = SettingsText::Read(shippedBoth, fromFile);
+		const auto    rs = SettingsText::Read(shippedMenuIn, fromFile);
+		std::ifstream shippedAdvanced(AdvancedSettings::MainPath(here + "../package/SKSE/Plugins", SettingsText::kAdvancedTitle), std::ios::binary);
+		const auto    rShipped = AdvancedSettings::Read(shippedAdvanced, SettingsText::kAdvancedKnobs);
+		SettingsText::SetKnobs(fromFile, SettingsText::WithPreset(rShipped.values, std::vector<bool>(SettingsText::kKnobCount, false), static_cast<std::size_t>(fromFile.preset)));
 		CHECK(fromFile == Settings{});
-		CHECK(rs.problems.empty());
-		CHECK(rs.taken == static_cast<int>(std::size(SettingsText::kKeys)));
+		CHECK(rs.problems.empty() && rShipped.complete && rShipped.warnings.empty());
+		CHECK(rs.taken == static_cast<int>(std::size(SettingsText::kMenuKeys)));
 	}
 
-	// ------------------------------------------------------------------ the overcharge on the spells (Overload.h)
+	// ------------------------------------------------------------------ the overcharge on the spells (Surge.h)
 	void Overcharge()
 	{
-		using Overload::Phase;
+		using Surge::Phase;
 		// the burnout dip: down at the start, whole again at the end, rising the whole way
-		CHECK(Near(Overload::BurnoutDip(1.0f), Overload::kDipFloor));
-		CHECK(Near(Overload::BurnoutDip(0.0f), 1.0f));
-		CHECK(Near(Overload::BurnoutDip(0.5f), (1.0f + Overload::kDipFloor) / 2.0f));
+		// the 1 % steps a grown model is kept at (OV-a): the same step writes nothing again
+		CHECK(Surge::SizeStep(1.0f) == 100 && Surge::SizeStep(1.004f) == 100 && Surge::SizeStep(1.006f) == 101);
+		CHECK(Surge::SizeStep(2.0f) == 200 && Surge::SizeStep(0.0f) == 0 && Surge::SizeStep(-1.0f) == 0);
+		CHECK(Surge::SizeStep(std::nanf("")) == -1 && Surge::SizeStep(1e30f) == 10000);
+		CHECK(Near(Surge::BurnoutDip(1.0f), Surge::kDipFloor));
+		CHECK(Near(Surge::BurnoutDip(0.0f), 1.0f));
+		CHECK(Near(Surge::BurnoutDip(0.5f), (1.0f + Surge::kDipFloor) / 2.0f));
 		for (float l = 1.0f; l > 0.0f; l -= 0.05f) {
-			CHECK(Overload::BurnoutDip(l - 0.05f) >= Overload::BurnoutDip(l));
+			CHECK(Surge::BurnoutDip(l - 0.05f) >= Surge::BurnoutDip(l));
 		}
-		CHECK(Near(Overload::BurnoutDip(std::numeric_limits<float>::quiet_NaN()), 1.0f));
-		CHECK(Near(Overload::BurnoutDip(-3.0f), 1.0f) && Near(Overload::BurnoutDip(9.0f), Overload::kDipFloor));
+		CHECK(Near(Surge::BurnoutDip(std::numeric_limits<float>::quiet_NaN()), 1.0f));
+		CHECK(Near(Surge::BurnoutDip(-3.0f), 1.0f) && Near(Surge::BurnoutDip(9.0f), Surge::kDipFloor));
 		// ferocity follows the size; easing never jumps or overshoots
-		CHECK(Near(Overload::Ferocity(1.0f), 1.0f) && Near(Overload::Ferocity(2.0f), 1.6f) && Near(Overload::Ferocity(std::nanf("")), 1.0f));
+		CHECK(Near(Surge::Ferocity(1.0f), 1.0f) && Near(Surge::Ferocity(2.0f), 1.6f) && Near(Surge::Ferocity(std::nanf("")), 1.0f));
 		float v = 1.0f;
 		for (int i = 0; i < 30; ++i) {
-			const float next = Overload::Ease(v, 2.0f, 6.0f, 1.0f / 60.0f);
+			const float next = Surge::Ease(v, 2.0f, 6.0f, 1.0f / 60.0f);
 			CHECK(next >= v && next <= 2.0f);
 			v = next;
 		}
 		CHECK(v > 1.9f && v < 2.0f);
-		CHECK(Near(Overload::Ease(1.3f, 2.0f, 6.0f, 0.0f), 1.3f) && Near(Overload::Ease(std::nanf(""), 2.0f, 6.0f, 0.1f), 2.0f));
+		CHECK(Near(Surge::Ease(1.3f, 2.0f, 6.0f, 0.0f), 1.3f) && Near(Surge::Ease(std::nanf(""), 2.0f, 6.0f, 0.1f), 2.0f));
 		// the sputter: out about four times in five at the burnout's start, about half at its middle, never at its end
 		const auto share = [](float a_left, std::uint32_t a_seed) {
 			int shows = 0;
 			for (int i = 0; i < 2000; ++i) {
-				shows += Overload::Shows(static_cast<float>(i) / 16.0f, a_left, a_seed) ? 1 : 0;
+				shows += Surge::Shows(static_cast<float>(i) / 16.0f, a_left, a_seed) ? 1 : 0;
 			}
 			return static_cast<float>(shows) / 2000.0f;
 		};
@@ -896,69 +1125,97 @@ namespace
 		CHECK(Near(share(0.0f, 7u), 1.0f) && Near(share(0.04f, 7u), 1.0f));
 		int differ = 0;  // two hands do not sputter in step
 		for (int i = 0; i < 200; ++i) {
-			differ += Overload::Shows(static_cast<float>(i) / 16.0f, 1.0f, 1u) != Overload::Shows(static_cast<float>(i) / 16.0f, 1.0f, 2u) ? 1 : 0;
+			differ += Surge::Shows(static_cast<float>(i) / 16.0f, 1.0f, 1u) != Surge::Shows(static_cast<float>(i) / 16.0f, 1.0f, 2u) ? 1 : 0;
 		}
 		CHECK(differ > 20);
-		CHECK(Overload::Shows(std::nanf(""), std::nanf(""), 3u));
-		CHECK(Near(Overload::LightWhen(true), 1.0f) && Overload::LightWhen(false) < 0.2f);
+		CHECK(Surge::Shows(std::nanf(""), std::nanf(""), 3u));
+		CHECK(Near(Surge::LightWhen(true), 1.0f) && Surge::LightWhen(false) < 0.2f);
 
-		// the spells' own size follows the bar: normal empty, slow at first, double full and through Overdrive, 1 in burnout
-		CHECK(Near(Overload::Growth(Phase::kBuilding, 0.0f, 1.0f), 1.0f));
-		CHECK(Near(Overload::Growth(Phase::kBuilding, 0.5f, 1.0f), 1.5f));
-		CHECK(Near(Overload::Growth(Phase::kBuilding, 1.0f, 1.0f), 2.0f));
-		CHECK(Overload::Growth(Phase::kBuilding, 0.2f, 1.0f) < 1.2f);
+		// the spells' own size follows the bar: normal empty, slow at first, double full and through Surge, 1 in burnout
+		CHECK(Near(Surge::Growth(Phase::kBuilding, 0.0f, 1.0f), 1.0f));
+		CHECK(Near(Surge::Growth(Phase::kBuilding, 0.5f, 1.0f), 1.5f));
+		CHECK(Near(Surge::Growth(Phase::kBuilding, 1.0f, 1.0f), 2.0f));
+		CHECK(Surge::Growth(Phase::kBuilding, 0.2f, 1.0f) < 1.2f);
 		for (float f = 0.0f; f < 1.0f; f += 0.05f) {
-			CHECK(Overload::Growth(Phase::kBuilding, f + 0.05f, 1.0f) >= Overload::Growth(Phase::kBuilding, f, 1.0f));
+			CHECK(Surge::Growth(Phase::kBuilding, f + 0.05f, 1.0f) >= Surge::Growth(Phase::kBuilding, f, 1.0f));
 		}
-		CHECK(Near(Overload::Growth(Phase::kOverdrive, 0.0f, 1.0f), 2.0f) && Near(Overload::Growth(Phase::kBurnout, 1.0f, 1.0f), 1.0f));
-		CHECK(Near(Overload::Growth(Phase::kOverdrive, 1.0f, 50.0f), 3.0f) && Near(Overload::Growth(Phase::kBuilding, 1.0f, 0.0f), 1.0f));
-		CHECK(Near(Overload::Growth(Phase::kBuilding, std::nanf(""), std::nanf("")), 1.0f));
+		CHECK(Near(Surge::Growth(Phase::kSurge, 0.0f, 1.0f), 2.0f) && Near(Surge::Growth(Phase::kBurnout, 1.0f, 1.0f), 1.0f));
+		CHECK(Near(Surge::Growth(Phase::kSurge, 1.0f, 50.0f), 3.0f) && Near(Surge::Growth(Phase::kBuilding, 1.0f, 0.0f), 1.0f));
+		CHECK(Near(Surge::Growth(Phase::kBuilding, std::nanf(""), std::nanf("")), 1.0f));
 		// an explosion or hazard keeps its share of the growth it was made at, never smaller than the game made it
-		CHECK(Near(Overload::ImpactSize(2.0f, 0.75f), 1.75f) && Near(Overload::ImpactSize(2.0f, 9.0f), 2.0f));
-		CHECK(Near(Overload::ImpactSize(0.5f, 1.0f), 1.0f) && Near(Overload::ImpactSize(std::nanf(""), std::nanf("")), 1.0f));
+		CHECK(Near(Surge::ImpactSize(2.0f, 0.75f), 1.75f) && Near(Surge::ImpactSize(2.0f, 9.0f), 2.0f));
+		CHECK(Near(Surge::ImpactSize(0.5f, 1.0f), 1.0f) && Near(Surge::ImpactSize(std::nanf(""), std::nanf("")), 1.0f));
+		// the first-person cap (his roadmap): only in first person, only a growth past it; a shrink and third person untouched
+		CHECK(Near(Surge::HandSize(1.75f, true, 0.5f), 1.5f) && Near(Surge::HandSize(1.75f, false, 0.5f), 1.75f));
+		CHECK(Near(Surge::HandSize(1.2f, true, 0.5f), 1.2f) && Near(Surge::HandSize(0.6f, true, 0.0f), 0.6f) && Near(Surge::HandSize(2.5f, true, 0.0f), 1.0f));
+		CHECK(Near(Surge::HandSize(3.0f, true, 2.0f), 3.0f) && Near(Surge::HandSize(2.5f, true, std::nanf("")), 1.0f) && Near(Surge::HandSize(2.0f, true, 9.0f), 2.0f));
+		CHECK(Near(Surge::HandSize(3.9f, true, 2.0f), 3.9f) && Near(Surge::HandSize(3.9f, true, 1.99f), 2.99f));
+		// a ward before any cast feeds Restoration's own bar (per-school bars), which then shows it
+		{
+			Tuning per;
+			per.perSchool = true;
+			Meter m;
+			m.Absorb(per, 20.0f);
+			CHECK(Near(m.ChargeOf(per, School::kRestoration), 10.0f) && Near(m.Charge(per), 10.0f));
+		}
+		// the presets' size tiers: Subtle, Balanced (the default, Dragonborn's), Intense - each preset's spells at a full bar
+		{
+			const auto growthAt = [](std::size_t a_preset) {
+				Plugin::Settings p;
+				Plugin::SettingsText::ApplyPreset(p, a_preset);
+				return Surge::Growth(Phase::kSurge, 1.0f, p.growthMax);
+			};
+			CHECK(Near(growthAt(0), 1.25f) && Near(growthAt(1), 1.75f) && Near(growthAt(2), 2.5f) && Near(Plugin::Settings{}.growthMax, 0.75f));
+			CHECK(Near(Plugin::Settings{}.firstPersonGrowth, 0.5f));
+		}
 		// the red zone: nothing out of it, 0.35 at the red line, 1 at a full bar, scaled by the Wildness setting
-		CHECK(Near(Overload::RedDepth(false, 1.0f, 0.85f, 1.0f), 0.0f));
-		CHECK(Near(Overload::RedDepth(true, 0.85f, 0.85f, 1.0f), 0.35f) && Near(Overload::RedDepth(true, 1.0f, 0.85f, 1.0f), 1.0f));
-		CHECK(Near(Overload::RedDepth(true, 1.0f, 0.85f, 2.0f), 2.0f) && Near(Overload::RedDepth(true, 1.0f, 0.85f, 0.0f), 0.0f));
-		CHECK(Near(Overload::RedDepth(true, std::nanf(""), std::nanf(""), std::nanf("")), 0.0f));
+		CHECK(Near(Surge::RedDepth(false, 1.0f, 0.85f, 1.0f), 0.0f));
+		CHECK(Near(Surge::RedDepth(true, 0.85f, 0.85f, 1.0f), 0.35f) && Near(Surge::RedDepth(true, 1.0f, 0.85f, 1.0f), 1.0f));
+		CHECK(Near(Surge::RedDepth(true, 1.0f, 0.85f, 2.0f), 2.0f) && Near(Surge::RedDepth(true, 1.0f, 0.85f, 0.0f), 0.0f));
+		CHECK(Near(Surge::RedDepth(true, std::nanf(""), std::nanf(""), std::nanf("")), 0.0f));
 		// wild: calm with none; at its deepest it pulses, races, stalls and blinks out about one step in five, the hands apart
-		const auto still = Overload::WildAt(1.0f, 0.0f, 1u);
+		const auto still = Surge::WildAt(1.0f, 0.0f, 1u);
 		CHECK(Near(still.size, 1.0f) && Near(still.speed, 1.0f) && still.shows);
 		int out = 0, swells = 0, dips = 0, races = 0, stalls = 0, apart = 0;
 		for (int i = 0; i < 2400; ++i) {
 			const float t = static_cast<float>(i) / 12.0f;
-			const auto  w = Overload::WildAt(t, 2.0f, 7u);
+			const auto  w = Surge::WildAt(t, 2.0f, 7u);
 			CHECK(w.size >= 0.75f && w.size <= 1.61f && w.speed >= 0.15f && w.speed <= 3.41f);
 			out += w.shows ? 0 : 1;
 			swells += w.size > 1.05f ? 1 : 0;
 			dips += w.size < 0.98f ? 1 : 0;
 			races += w.speed > 1.2f ? 1 : 0;
 			stalls += w.speed < 0.8f ? 1 : 0;
-			apart += Overload::WildAt(t, 1.0f, 1u).size != Overload::WildAt(t, 1.0f, 2u).size ? 1 : 0;
+			apart += Surge::WildAt(t, 1.0f, 1u).size != Surge::WildAt(t, 1.0f, 2u).size ? 1 : 0;
 		}
 		CHECK(out > 300 && out < 660);
 		CHECK(swells > 400 && dips > 1100 && races > 800 && stalls > 700);
 		CHECK(apart > 2000);
-		const auto steady = Overload::WildAt(0.34f, 1.0f, 3u);  // one step holds for a twelfth of a second (0.333 to 0.417)
-		CHECK(Near(Overload::WildAt(0.41f, 1.0f, 3u).size, steady.size));
-		CHECK(Overload::WildAt(std::nanf(""), std::nanf(""), 3u).shows);
+		const auto steady = Surge::WildAt(0.34f, 1.0f, 3u);  // one step holds for a twelfth of a second (0.333 to 0.417)
+		CHECK(Near(Surge::WildAt(0.41f, 1.0f, 3u).size, steady.size));
+		CHECK(Surge::WildAt(std::nanf(""), std::nanf(""), 3u).shows);
+		// the hand light in the red zone: a flare with each swell, a dim ember while the spell blinks out
+		CHECK(Near(Surge::WildLight({ 1.3f, 1.0f, true }), 1.6f));
+		CHECK(Near(Surge::WildLight({ 0.9f, 1.0f, true }), 1.0f));
+		CHECK(Near(Surge::WildLight({ 1.3f, 1.0f, false }), 0.35f));
+		CHECK(Near(Surge::WildLight({ std::nanf(""), 1.0f, true }), 1.0f));
 		// the focus: drawn in to 0.6 at 0.2 s, swelled past it to 1.15 at 0.4 s, steady from 0.6 s
-		CHECK(Near(Overload::FocusPull(0.0f), 1.0f) && Near(Overload::FocusPull(0.2f), 0.6f) && Near(Overload::FocusPull(0.4f), 1.15f));
-		CHECK(Near(Overload::FocusPull(Overload::kFocusSeconds), 1.0f) && Near(Overload::FocusPull(5.0f), 1.0f) && Near(Overload::FocusPull(-1.0f), 1.0f));
-		CHECK(Overload::FocusPull(0.1f) < 1.0f && Overload::FocusPull(0.1f) > 0.6f && Overload::FocusPull(0.5f) > 1.0f);
-		CHECK(Near(Overload::FocusPull(std::nanf("")), 1.0f));
+		CHECK(Near(Surge::FocusPull(0.0f), 1.0f) && Near(Surge::FocusPull(0.2f), 0.6f) && Near(Surge::FocusPull(0.4f), 1.15f));
+		CHECK(Near(Surge::FocusPull(Surge::kFocusSeconds), 1.0f) && Near(Surge::FocusPull(5.0f), 1.0f) && Near(Surge::FocusPull(-1.0f), 1.0f));
+		CHECK(Surge::FocusPull(0.1f) < 1.0f && Surge::FocusPull(0.1f) > 0.6f && Surge::FocusPull(0.5f) > 1.0f);
+		CHECK(Near(Surge::FocusPull(std::nanf("")), 1.0f));
 		// a new speed keeps a controller's clock where it stood: frequency x time + phase is the same before and after,
 		// however long the controller has run (a held stream after minutes of play), through a run of red-zone steps
 		for (const float at : { 0.5f, 19.0f, 3600.0f }) {
 			float phase = 0.25f, freq = 1.0f;
 			for (const float next : { 2.2f, 0.15f, 1.6f, 1.0f }) {
 				const float before = freq * at + phase;
-				phase = Overload::RetimedPhase(phase, at, freq, next);
+				phase = Surge::RetimedPhase(phase, at, freq, next);
 				freq = next;
 				CHECK(std::abs(freq * at + phase - before) <= 1e-3f * std::max(1.0f, at));
 			}
 		}
-		CHECK(Near(Overload::RetimedPhase(0.5f, std::nanf(""), 1.0f, 2.0f), 0.5f));
+		CHECK(Near(Surge::RetimedPhase(0.5f, std::nanf(""), 1.0f, 2.0f), 0.5f));
 	}
 
 	// ------------------------------------------------------------------ the scorch and frost marks (Marks.h)
@@ -968,15 +1225,95 @@ namespace
 		Marks::Pool                pool;
 		std::vector<std::uint32_t> ended, ticked;
 
+		// MK3: a mark's next change is its next hurt, then its end; with none, the largest float
+		{
+			Marks::Pool timed;
+			CHECK(timed.SecondsToNext(r) == std::numeric_limits<float>::max());
+			timed.Add({ 0, 0, 0 }, 1, r);
+			CHECK(Near(timed.SecondsToNext(r), 0.5f));
+			std::vector<std::uint32_t> e, t;
+			timed.Advance(0.2f, r, e, t);
+			CHECK(Near(timed.SecondsToNext(r), 0.3f));
+			// a life of 7.75 s: its last hurt (7.5 s) does not fall on its end, where float rounding alone would decide it
+			Marks::Rules life = r;
+			life.life = 7.75f;
+			// one pool advanced every frame, one asleep between its changes (woken on the first frame past the wait, as the meters'
+			// timer does, the whole span then handed to AdvanceSpan): the same hurts, the same end - at 60 fps and at 7 fps
+			const auto run = [&](bool a_sleep, float a_frame, int& a_hurts, float& a_endedAt) {
+				Marks::Pool p;
+				p.Add({ 0, 0, 0 }, 1, life);
+				float clock = 0.0f, slept = 0.0f, wait = 0.0f;
+				int   wakes = 0;
+				while (!p.All().empty() && clock < 20.0f) {
+					clock += a_frame;
+					slept += a_frame;
+					if (a_sleep && slept < wait) {
+						continue;
+					}
+					std::vector<std::uint32_t> en, ti;
+					p.AdvanceSpan(slept, life, en, ti);
+					++wakes;
+					a_hurts += static_cast<int>(ti.size());
+					if (!en.empty()) {
+						a_endedAt = clock;
+					}
+					slept = 0.0f;
+					wait = p.SecondsToNext(life);
+				}
+				return wakes;
+			};
+			for (const float frame : { 1.0f / 60.0f, 1.0f / 7.0f }) {
+				int       hurtsEvery = 0, hurtsAsleep = 0;
+				float     endEvery = 0.0f, endAsleep = 0.0f;
+				const int every = run(false, frame, hurtsEvery, endEvery);
+				const int asleep = run(true, frame, hurtsAsleep, endAsleep);
+				CHECK(hurtsEvery == 15 && hurtsAsleep == 15);  // a hurt each 0.5 s, 0.5 to 7.5
+				// both runs saw the mark end, at its life (never the 20 s cap with no end at all)
+				CHECK(std::abs(endEvery - life.life) <= frame + 1e-4f && std::abs(endAsleep - life.life) <= frame + 1e-4f);
+				CHECK(std::abs(endAsleep - endEvery) <= frame + 1e-4f);
+				CHECK(frame > 0.1f || asleep * 4 < every);  // at 60 fps 7.75 s of a mark is 465 frames
+				std::printf("  a sleeping mark at %.0f fps: %d wakes over its 7.75 s (every frame: %d), hurts %d asleep / %d every frame\n", 1.0f / frame, asleep,
+					every, hurtsAsleep, hurtsEvery);
+			}
+			// a span holding two hurts ticks twice, one step at a time
+			Marks::Pool                twice;
+			std::vector<std::uint32_t> en, ti;
+			twice.Add({ 0, 0, 0 }, 1, r);
+			twice.AdvanceSpan(1.1f, r, en, ti);
+			CHECK(ti.size() == 2 && en.empty() && !twice.All().empty() && Near(twice.All()[0].age, 1.1f));
+		}
+
 		// a new mark, then an impact close by of the same element refreshes it; another element or far away is a new mark
 		const auto a = pool.Add({ 0, 0, 0 }, 1, r);
 		CHECK(a.fresh && a.id != 0 && a.ended == 0);
 		pool.Advance(0.2f, r, ended, ticked);
 		const auto again = pool.Add({ 30, 30, 0 }, 1, r);  // 42 away: refreshed
-		CHECK(!again.fresh && again.id == a.id && Near(pool.Find(a.id)->age, 0.0f));
+		CHECK(!again.fresh && again.id == a.id && pool.Find(a.id) && Near(pool.Find(a.id)->age, 0.0f));
 		CHECK(pool.Add({ 30, 30, 0 }, 2, r).fresh);  // frost beside fire: its own mark
 		CHECK(pool.Add({ 500, 0, 0 }, 1, r).fresh);
 		CHECK(pool.All().size() == 3);
+
+		// a mark as big as the spell that left it: its size held to 1 - 2, a refresh keeps the larger, its reach grows with it
+		Marks::Pool sized;
+		// a mark the pool lost reads NaN: the check fails, and nothing is read through a missing mark
+		const auto sizeOf = [&sized](auto a_id) {
+			const auto* m = sized.Find(a_id);
+			return m ? m->size : std::nanf("");
+		};
+		const auto reachOf = [&sized, &r](auto a_id) {
+			const auto* m = sized.Find(a_id);
+			return m ? Marks::Reach(*m, r) : std::nanf("");
+		};
+		const auto big = sized.Add({ 0, 0, 0 }, 1, r, 0, 1.75f);
+		CHECK(Near(sizeOf(big.id), 1.75f));
+		CHECK(Marks::Inside({ 0, 0, 0 }, { 130, 0, 0 }, reachOf(big.id)));
+		CHECK(sized.Find(big.id) && !Marks::Inside({ 0, 0, 0 }, { 150, 0, 0 }, reachOf(big.id)));  // 80 x 1.75 = 140
+		sized.Add({ 10, 0, 0 }, 1, r, 0, 1.2f);                                                    // a smaller spell refreshes it: it keeps its size
+		CHECK(Near(sizeOf(big.id), 1.75f));
+		CHECK(Near(sizeOf(sized.Add({ 900, 0, 0 }, 1, r, 0, 9.0f).id), 2.0f));
+		CHECK(Near(sizeOf(sized.Add({ 1900, 0, 0 }, 1, r, 0, std::nanf("")).id), 1.0f));
+		CHECK(Near(sizeOf(sized.Add({ 2900, 0, 0 }, 3, r).id), 1.0f));             // a shock mark, at the default size
+		CHECK(Near(reachOf(sized.Add({ 3900, 0, 0 }, 2, r, 0, 0.3f).id), 80.0f));  // never smaller than 1
 
 		// the cap: full, the OLDEST ends first
 		Marks::Pool                capped;
@@ -1052,7 +1389,7 @@ namespace
 		CHECK(!Marks::Inside({ 0, 0, 0 }, { std::nanf(""), 0, 0 }, 80.0f));
 		CHECK(!Marks::Inside({ 0, 0, 0 }, { 0, 0, 0 }, 0.0f));
 
-		// the hurt: per second x tick, x1.5 in Overdrive, less the resistance (capped at 85 %)
+		// the hurt: per second x tick, x1.5 in Surge, less the resistance (capped at 85 %)
 		CHECK(Near(Marks::Hurt(5.0f, 0.5f, false, 0.0f), 2.5f));
 		CHECK(Near(Marks::Hurt(5.0f, 0.5f, true, 0.0f), 3.75f));
 		CHECK(Near(Marks::Hurt(5.0f, 0.5f, false, 50.0f), 1.25f));
@@ -1069,20 +1406,184 @@ namespace
 		CHECK(Plugin::SettingsText::Apply(s, "MarkHurtPerSecond", -3) && Near(s.markHurtPerSecond, 0.0f));
 		CHECK(Plugin::SettingsText::Apply(s, "markhurt", 0) && !s.markHurt);
 	}
+
+	// Advance over a span lands where fine frame-by-frame ticks do: across Surge's end, the cooldown's, the grace and an automatic
+	// start (ME1: the bars read on demand)
+	void Advancing()
+	{
+		std::mt19937 rng(20261201);
+		const auto   u = [&rng](float a, float b) { return std::uniform_real_distribution<float>(a, b)(rng); };
+		int          worst = 0;
+		for (int trial = 0; trial < 300; ++trial) {
+			Tuning t;
+			t.mode = trial % 3 == 0 ? SurgeMode::kKey : SurgeMode::kAutomatic;
+			t.gate = trial % 2 == 0 ? Gate::kSweetSpot : Gate::kVent;
+			t.cool = u(0.05f, 1.0f);
+			t.drain = u(1.0f, 10.0f);
+			t.grace = u(0.0f, 5.0f);
+			t.burst = u(1.0f, 8.0f);
+			t.cooldown = u(0.0f, 12.0f);
+			Meter     a, b;
+			const int casts = trial % 7;
+			for (int i = 0; i < casts; ++i) {
+				const float cost = u(10.0f, 200.0f);
+				a.Cast(t, School::kDestruction, cost, 1);
+				b.Cast(t, School::kDestruction, cost, 1);
+			}
+			if (trial % 5 == 0) {
+				a.ForceStage(t, Stage::kSurge);
+				b.ForceStage(t, Stage::kSurge);
+			}
+			const float span = u(0.0f, 30.0f);
+			a.Advance(t, span);
+			for (float s = 0.0f; s < span; s += 0.001f) {
+				b.Tick(t, std::min(0.001f, span - s));
+			}
+			const bool same = a.Now() == b.Now() && Near(a.HeatNow(), b.HeatNow(), 0.05f) && Near(a.Charge(t), b.Charge(t), 0.05f) &&
+			                  Near(a.Timer(), b.Timer(), 0.01f);
+			CHECK(same);
+			worst += same ? 0 : 1;
+		}
+		std::printf("  Advance against 1 ms ticks: 300 spans, %d apart\n", worst);
+		// a sleeping pass (Meters.cpp, ME1): it wakes after SecondsToNextChange and Advances over it - the bars land where 1 ms
+		// ticks land, each sleep moves them at most about a point, and building always has a next change while anything is left
+		{
+			Tuning tt;
+			Meter  slept, ticked;
+			slept.Cast(tt, School::kDestruction, 120.0f, 1);
+			ticked.Cast(tt, School::kDestruction, 120.0f, 1);
+			int   wakes = 0, bigSteps = 0;
+			float clock = 0.0f;
+			while (!slept.Idle() && wakes < 5000) {
+				const float wait = slept.SecondsToNextChange(tt);
+				CHECK(wait > 0.0f && wait <= 1.0f);
+				const float c0 = slept.Charge(tt), h0 = slept.HeatNow();
+				slept.Advance(tt, wait);
+				bigSteps += (c0 - slept.Charge(tt) > 1.01f || h0 - slept.HeatNow() > 1.01f) ? 1 : 0;
+				for (float s = 0.0f; s < wait; s += 0.001f) {
+					ticked.Tick(tt, std::min(0.001f, wait - s));
+				}
+				clock += wait;
+				++wakes;
+			}
+			CHECK(slept.Idle());
+			CHECK(bigSteps == 0);
+			CHECK(Near(slept.HeatNow(), ticked.HeatNow(), 0.05f) && Near(slept.Charge(tt), ticked.Charge(tt), 0.05f));
+			std::printf("  a sleeping pass: one cast to rest in %d wakes over %.1f s (every frame at 60 fps: %d)\n", wakes, clock,
+				static_cast<int>(clock * 60.0f));
+			Meter od;
+			od.ForceStage(tt, Stage::kSurge);
+			CHECK(od.SecondsToNextChange(tt) == 0.0f);
+		}
+		// one call carries Surge's end into the cooldown (Tick alone stops at the boundary)
+		Tuning t;
+		t.cooldown = 10.0f;
+		t.burst = 6.0f;
+		Meter m;
+		m.ForceStage(t, Stage::kSurge);
+		m.Advance(t, 5.0f);
+		CHECK(m.Now() == Meter::State::kSurge && Near(m.Timer(), 1.0f, 0.01f));
+		m.Advance(t, 5.0f);
+		CHECK(m.Now() == Meter::State::kCooldown && Near(m.Timer(), 6.0f, 0.01f));
+		m.Advance(t, 60.0f);
+		CHECK(m.Now() == Meter::State::kBuilding && m.Idle());
+		m.Advance(t, std::nanf(""));
+		m.Advance(t, -3.0f);
+		CHECK(m.Idle());
+
+		// the grace ends inside a span (CodeRabbit 4914779386): Advance lands as 1 ms ticks do - the drain that began at the grace's
+		// end comes before a gate the cooling opens later (no Surge), and a gate the cooling opens before it lets Surge go
+		for (const auto& [heat, cool, surge] : { std::tuple{ 99.0f, 0.05f, false }, std::tuple{ 90.0f, 0.25f, true } }) {
+			Tuning g;
+			g.cool = cool;
+			g.grace = 3.0f;
+			Meter whole, fine;
+			for (auto* each : { &whole, &fine }) {
+				each->SetCharge(g, kFull);
+				each->SetHeat(heat);
+			}
+			whole.Advance(g, 3.1f);
+			for (float s = 0.0f; s < 3.1f; s += 0.001f) {
+				fine.Tick(g, std::min(0.001f, 3.1f - s));
+			}
+			CHECK(whole.Now() == fine.Now() && (whole.Now() == Meter::State::kSurge) == surge && Near(whole.Charge(g), fine.Charge(g), 0.05f));
+		}
+
+		// AU11: a pass woken after 0.8 s asleep - the bars cool through 0.8 s less this frame, a held spell gets this frame alone
+		const auto w = SplitWake(0.8f + kFrame, kFrame);
+		CHECK(Near(w.slept, 0.8f, 1e-5f) && Near(w.frame, kFrame, 1e-7f));
+		const auto bad = SplitWake(std::nanf(""), std::nanf(""));
+		CHECK(bad.slept == 0.0f && bad.frame == 0.0f);
+		CHECK(SplitWake(0.1f, 0.5f).slept == 0.0f && SplitWake(0.1f, 0.5f).frame == 0.25f);  // a hitch: the frame clamped, nothing slept
+		CHECK(SplitWake(1000.0f, kFrame).slept == 60.0f);
+
+		// AU56: the ward feed - the first read only marks, a later spend feeds the difference, a new ward's lower value only re-marks
+		CHECK(WardSpent(-1.0f, 30.0f).feed == 0.0f && WardSpent(-1.0f, 30.0f).mark == 30.0f);
+		CHECK(WardSpent(30.0f, 45.0f).feed == 15.0f && WardSpent(30.0f, 45.0f).mark == 45.0f);
+		CHECK(WardSpent(45.0f, 10.0f).feed == 0.0f && WardSpent(45.0f, 10.0f).mark == 10.0f);
+		CHECK(WardSpent(10.0f, -5.0f).feed == 0.0f && WardSpent(10.0f, -5.0f).mark == 0.0f);
+		CHECK(WardSpent(10.0f, std::nanf("")).feed == 0.0f && WardSpent(10.0f, std::nanf("")).mark == -1.0f);
+		CHECK(WardSpent(10.0f, std::numeric_limits<float>::infinity()).mark == -1.0f);
+		Meter held, frames;
+		held.Hold(t, School::kDestruction, 14.0f, SplitWake(0.8f + kFrame, kFrame).frame, 1);
+		frames.Hold(t, School::kDestruction, 14.0f, kFrame, 1);
+		CHECK(Near(held.ChargeOf(t, School::kDestruction), frames.ChargeOf(t, School::kDestruction), 1e-6f));
+		CHECK(Near(held.HeatNow(), frames.HeatNow(), 1e-6f));
+	}
+
+	// the clash light's and the afterglow's dimmer keys follow their curves within 5 % of the peak (CL1)
+	void LightKeys()
+	{
+		for (const float peak : { 0.5f, 2.2f, 4.0f }) {
+			const auto flash = LightCurve::FlashKeys(peak);
+			float      worst = 0.0f;
+			bool       finite = true;
+			for (float t = 0.0f; t <= LightCurve::kLife; t += 0.005f) {
+				const float off = std::fabs(LightCurve::At(flash, t) - peak * LightCurve::Flash(t));
+				finite = finite && std::isfinite(off);
+				worst = std::max(worst, off);
+			}
+			CHECK(finite);
+			CHECK(worst <= 0.05f * peak);
+			CHECK(Near(flash.front().value, 0.0f) && Near(flash.back().value, 0.0f) && Near(LightCurve::At(flash, 0.1f), peak));
+			for (const float life : { 0.8f, 2.5f, 10.0f }) {
+				const auto glow = LightCurve::GlowKeys(peak, life);
+				float      w = 0.0f;
+				bool       glowFinite = true;
+				for (float t = 0.0f; t <= life; t += life / 400.0f) {
+					const float off = std::fabs(LightCurve::At(glow, t) - peak * LightCurve::Glow(t, life));
+					glowFinite = glowFinite && std::isfinite(off);
+					w = std::max(w, off);
+				}
+				CHECK(glowFinite);
+				CHECK(w <= 0.05f * peak);
+				CHECK(Near(glow.front().value, peak) && Near(glow.back().value, 0.0f));
+			}
+		}
+		const auto keys = LightCurve::FlashKeys(1.0f);
+		for (std::size_t i = 1; i < LightCurve::kKeys; ++i) {
+			CHECK(keys[i].time > keys[i - 1].time);
+		}
+		CHECK(Near(LightCurve::FlashKeys(std::nanf("")).back().value, 0.0f) && Near(LightCurve::GlowKeys(1.0f, -2.0f).back().time, 1.0f));
+	}
 }
 
 int main(int argc, char** argv)
 {
-	// the two settings files the package ships, as the plugin writes them for the built-in defaults: test_heat --write-menu
-	// <file> / --write-advanced <file> (binary, so the line ends are the plugin's own on every system)
-	if (argc > 2 && (std::string_view(argv[1]) == "--write-menu" || std::string_view(argv[1]) == "--write-advanced")) {
+	// the menu's settings file the package ships, as the plugin writes it for the built-in defaults: test_heat --write-menu
+	// <file> (binary, so the line ends are the plugin's own on every system). The Advanced Settings file: the shared check
+	// writes it, with ADVANCED_DEFAULTS_WRITE set (AdvancedSettingsChecks::Shipped)
+	if (argc > 2 && std::string_view(argv[1]) == "--write-menu") {
 		std::ofstream out(argv[2], std::ios::binary | std::ios::trunc);
-		if (std::string_view(argv[1]) == "--write-menu") {
-			Plugin::SettingsText::WriteMenu(out, Plugin::Settings{});
-		} else {
-			Plugin::SettingsText::WriteAdvanced(out, Plugin::Settings{});
-		}
+		Plugin::SettingsText::WriteMenu(out, Plugin::Settings{});
+		// closed before it is judged: the last buffered bytes are written (and can fail) only at the close
+		out.close();
 		return out ? 0 : 1;
+	}
+	// the old way to write the Advanced Settings file is gone: refused, never run as the tests with the file left unwritten
+	if (argc > 1 && std::string_view(argv[1]) == "--write-advanced") {
+		std::fprintf(stderr, "--write-advanced is gone: run the tests with ADVANCED_DEFAULTS_WRITE=1 to write the Advanced Settings file\n");
+		return 2;
 	}
 	Gains();
 	HeatBar();
@@ -1090,15 +1591,27 @@ int main(int argc, char** argv)
 	Stages();
 	Drain();
 	SchoolSwitch();
-	Overdrive();
+	SurgeBar();
 	Bench();
 	Random();
+	Advancing();
+	LightKeys();
+	// a translation guessed to be plain text never brings a printf conversion, the space flag's included; a label shown as text
+	// keeps its literal percent
+	CHECK(!TranslationText::Usable("% d items", "% d und % d Dinge"));
+	CHECK(!TranslationText::Usable("Ready", "Bereit % d"));
+	CHECK(TranslationText::Usable("100% sure", "100 % sicher", TranslationText::Shown::kText));
+	CHECK(TranslationText::Usable("Ready", "Bereit"));
 	Counting();
 	SlowMagicka();
 	HandLights();
-	SettingsFile();
+	SettingsFiles();
 	Overcharge();
 	ScorchMarks();
+	FloorLightChecks::Run(Check);
+	Po3TweaksChecks::Run(Check);
+	SettingsFileChecks::Run(Check);  // the reader of Crossfire.ini and the clash files: a file there but unreadable is never "no file"
+	ShaderTextChecks::Run(Check);    // the lighting reader's shader, feature file and Community Shaders log readers
 	std::printf("%d passed, %d failed\n", gPassed, gFailed);
 	return gFailed == 0 ? 0 : 1;
 }

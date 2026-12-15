@@ -1,20 +1,22 @@
-// Arcane Overdrive - SKSE plugin: the clashes and spell struggles (Crossfire's code, brought home)
+// Crossfire - SKSE plugin: the clashes and spell struggles
 // Copyright (C) 2026 izzydoingit
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
-// Spell struggles, on the game's main thread, inside the pass (Clash.cpp). Two hostile streams - sprays, held beams,
+// Spell struggles, on the game's main thread, inside the pass (ClashPass.cpp). Two hostile streams - sprays, held beams,
 // breath - that meet lock together, and the stronger caster pushes the meeting point back until it breaks through.
 // Core decides everything that can be decided without the game (who may lock, how hard each side pushes, the contest
 // over time, where the meeting point is); this file reads the actors, feeds Core, and carries out what each step says:
-// particles past the meeting point are snuffed, a locked beam is cut short there, the loser pays magicka for being
+// a locked beam or spray is cut short at the meeting point (a spray's hits past it dropped), the loser pays magicka for being
 // pushed back, and a breakthrough breaks the loser's cast, staggers and hurts them.
 
 #include "ClashShared.h"
+#include "Plugin.h"
 #include "Translation.h"
 
 #include "CrossfireAPI.h"
 
 #include <cstdio>
+#include <cstring>
 #include <limits>
 
 namespace Crossfire
@@ -22,9 +24,6 @@ namespace Crossfire
 	namespace
 	{
 		using Core::Vec3;
-
-		[[nodiscard]] Vec3         V(const RE::NiPoint3& a_p) noexcept { return { a_p.x, a_p.y, a_p.z }; }
-		[[nodiscard]] RE::NiPoint3 N(Vec3 a_v) noexcept { return { a_v.x, a_v.y, a_v.z }; }
 
 		// one side of a struggle, as it was when the lock began (the class of actor, its name) and as it last streamed
 		struct SideRec
@@ -41,37 +40,41 @@ namespace Crossfire
 		struct Rec
 		{
 			SideRec a, b;
-			double  nextRumble{ 0.0 };
 		};
 
 		// a locked beam cut short: its own range, to give back when it is no longer locked
 		struct BeamHold
 		{
 			RE::ProjectileHandle handle;
-			float                range0{ 0.0f };
-			bool                 held{ false };  // this frame
+			RE::FormID           form{ 0 };       // a spray's key in gFlameCut
+			float                range0{ 0.0f };  // how far it reaches, for the cut: its own range, else its record's
+			float                kept{ 0.0f };    // its own range field as found, given back exactly (0 stays 0)
+			bool                 held{ false };   // this frame
 		};
 
 		Core::StruggleBook                          gBook;
 		std::unordered_map<std::uint64_t, Rec>      gRecs;
 		std::unordered_map<std::uint32_t, BeamHold> gBeams;
 		// a locked spray's reach and where the spray stood, both taken on the main thread - read by the FlameProjectile hit
-		// hook, which may run off it and so never reads the projectile itself
+		// hook, which may run off it: keyed by the projectile's form id, a field read there, never a handle made there
 		struct FlameCut
 		{
 			float      reach{ 0.0f };
 			Core::Vec3 from;
 		};
 		std::mutex                                                  gFlameCutLock;
-		std::unordered_map<std::uint32_t, FlameCut>                 gFlameCut;
-		std::unordered_set<std::uint64_t>                           gTried;  // pairs that may not lock this frame
-		std::unordered_map<std::uint32_t, std::vector<std::size_t>> gBy;     // shooter -> its streams this frame
+		std::unordered_map<RE::FormID, FlameCut>                    gFlameCut;
+		std::atomic<std::size_t>                                    gFlameCuts{ 0 };  // gFlameCut's size, read by the hooks first
+		std::unordered_set<std::uint64_t>                           gTried;           // pairs that may not lock this frame
+		std::unordered_map<std::uint32_t, std::vector<std::size_t>> gBy;              // shooter -> its streams this frame
 		std::span<const StreamRef>                                  gStreams;
 		std::uint64_t                                               gEngagements = 0;
 		std::uint32_t                                               gFrame = 0;
-		double                                                      gClock = 0.0;
+		Heat::Meter::State                                          gMyState{ Heat::Meter::State::kBuilding };  // the player's bar last frame
 		std::mutex                                                  gViewLock;
 		StruggleView                                                gView;
+		// gView.active for the render thread's cheap look (the struggle bar sleeps on it)
+		std::atomic<bool> gViewLive{ false };
 
 		[[nodiscard]] RE::NiPointer<RE::Actor> ActorOf(const RE::ObjectRefHandle& a_handle)
 		{
@@ -83,6 +86,26 @@ namespace Crossfire
 		[[nodiscard]] bool Alive(RE::Actor* a_actor)
 		{
 			return a_actor && !a_actor->IsDead() && !a_actor->IsDisabled() && a_actor->Is3DLoaded();
+		}
+
+		// a dragon, by the ActorTypeDragon keyword (Skyrim.esm 0x35D59) on its race or its own record: Actor::IsDragon asks the
+		// default-object table, which CommonLibSSE-NG reads at the wrong place on AE (the plugin framework, section 2)
+		[[nodiscard]] bool IsDragon(RE::Actor* a_actor)
+		{
+			static auto* const kDragon = RE::TESForm::LookupByID<RE::BGSKeyword>(0x35D59);
+			if (!a_actor || !kDragon) {
+				return false;
+			}
+			const auto* race = a_actor->GetRace();
+			const auto* base = a_actor->GetActorBase();
+			return (race && race->HasKeyword(kDragon)) || (base && base->HasKeyword(kDragon));
+		}
+
+		// a shooter's streams this frame, or null
+		[[nodiscard]] const std::vector<std::size_t>* StreamsOf(std::uint32_t a_shooter)
+		{
+			const auto it = gBy.find(a_shooter);
+			return it != gBy.end() ? &it->second : nullptr;
 		}
 
 		[[nodiscard]] float AV(RE::Actor* a_actor, RE::ActorValue a_av)
@@ -149,7 +172,9 @@ namespace Crossfire
 		[[nodiscard]] float ReachOf(const StreamRef& a_s)
 		{
 			if (a_s.info->stream == Core::Stream::kBeam) {
-				const float r = a_s.projectile->GetProjectileRuntimeData().range;
+				// a locked beam's range is the cut Enforce wrote at the front: its reach is the range it had before
+				const auto  held = gBeams.find(a_s.native);
+				const float r = held != gBeams.end() ? held->second.range0 : a_s.projectile->GetProjectileRuntimeData().range;
 				return Core::StreamReach(std::isfinite(r) && r > 0.0f ? r : a_s.base->data.range, 0.0f, 0.0f);
 			}
 			return Core::StreamReach(a_s.base->data.range, a_s.base->data.speed, a_s.base->data.lifetime);
@@ -218,6 +243,17 @@ namespace Crossfire
 			const StreamRef* leading{ nullptr };
 		};
 
+		// a stream of one side comes at the other: a beam aims at it; a spray or breath sits at the hand, so the corridor alone held a
+		// lock for a caster who had turned away - it is in the corridor AND aims at the other side
+		[[nodiscard]] bool Aims(const StreamRef& a_s, Vec3 a_from, Vec3 a_to)
+		{
+			if (a_s.info->stream == Core::Stream::kBeam) {
+				return Core::BeamAims(a_s.now, a_s.dir, a_to, a_s.radius);
+			}
+			return Core::InCorridor(Core::Project(a_s.now, a_from, a_to), Core::Length(a_to - a_from), a_s.radius) &&
+			       Core::BeamAims(a_s.now, a_s.dir, a_to, a_s.radius);
+		}
+
 		[[nodiscard]] Seen Look(std::uint32_t a_shooter, Vec3 a_from, Vec3 a_to)
 		{
 			Seen       out;
@@ -226,17 +262,10 @@ namespace Crossfire
 				return out;
 			}
 			out.streaming = !it->second.empty();
-			const float D = Core::Length(a_to - a_from);
-			bool        sources[4]{};
+			bool sources[4]{};
 			for (const auto i : it->second) {
 				const auto& s = gStreams[i];
-				bool        ok = false;
-				if (s.info->stream == Core::Stream::kBeam) {
-					ok = Core::BeamAims(s.now, s.dir, a_to, s.radius);
-				} else {
-					ok = Core::InCorridor(Core::Project(s.now, a_from, a_to), D, s.radius);
-				}
-				if (!ok) {
+				if (!Aims(s, a_from, a_to)) {
 					continue;
 				}
 				out.seen = true;
@@ -247,7 +276,7 @@ namespace Crossfire
 					out.leading = &s;
 				}
 			}
-			out.twoHands = (sources[0] ? 1 : 0) + (sources[1] ? 1 : 0) + (sources[2] ? 1 : 0) >= 2;
+			out.twoHands = sources[0] && sources[1];  // the left and the right hand; the voice is no hand
 			return out;
 		}
 
@@ -276,19 +305,22 @@ namespace Crossfire
 			return best;
 		}
 
-		void BurstFor(std::uint32_t a_first, std::uint32_t a_second, Vec3 a_at, std::uint64_t a_key, const Core::Config& a_cfg)
+		// a_grind: a spark between two pulses, which shows no design; a pulse, a lock's start, shove and end show theirs
+		void BurstFor(std::uint32_t a_first, std::uint32_t a_second, Vec3 a_at, std::uint64_t a_key, const Core::Config& a_cfg, bool a_grind = false)
 		{
 			if (!a_cfg.struggle.lockBursts) {
 				return;
 			}
 			// BOTH spells burst where they meet - fire against frost shows the fire burst AND the frost burst; each side keeps
-			// its own rate limit
-			std::uint64_t key = a_key;
-			for (const auto who : { a_first, a_second }) {
-				if (const auto* s = AnyStream(who)) {
-					BurstAt(s->entry, a_at, key, a_cfg);
-				}
-				key ^= 0x9E3779B97F4A7C15ull;
+			// its own rate limit. The clash design shows once for the pair (each look once, one light), and only on the lock's
+			// pulse (Core::kKnotBeat): one a side every spark stacked eight Fire designs and their lights and washed the frame white
+			const auto* first = AnyStream(a_first);
+			const auto* second = AnyStream(a_second);
+			const bool  design = !a_grind;
+			// the second side carries the pair's design when the first side's burst was held back
+			const bool shown = first && BurstAt(first->entry, a_at, a_key, a_cfg, second ? second->info : nullptr, design);
+			if (second) {
+				BurstAt(second->entry, a_at, a_key ^ 0x9E3779B97F4A7C15ull, a_cfg, first && !shown ? first->info : nullptr, design && !shown);
 			}
 		}
 
@@ -342,7 +374,7 @@ namespace Crossfire
 					num = a_r.b.player ? 1.0f : (a_r.a.player ? -1.0f : 0.0f);
 				}
 				auto*                  sender = a_winner == 2 ? rb.get() : ra.get();
-				SKSE::ModCallbackEvent event{ "ArcaneOverdrive_Struggle",
+				SKSE::ModCallbackEvent event{ "Crossfire_Struggle",
 					std::format("{},{},{}", kNames[std::min<std::size_t>(a_event, 4)], Core::ElementName(a_r.a.leading.element),
 						Core::ElementName(a_r.b.leading.element)),
 					num, sender };
@@ -356,7 +388,7 @@ namespace Crossfire
 			if (!sc.stagger || (a_player && !sc.staggerPlayer) || !a_actor) {
 				return false;
 			}
-			return !a_actor->IsDead() && !a_actor->IsInKillMove() && !a_actor->IsOnMount() && !a_actor->IsInRagdollState() && !a_actor->IsDragon();
+			return !a_actor->IsDead() && !a_actor->IsInKillMove() && !a_actor->IsOnMount() && !a_actor->IsInRagdollState() && !IsDragon(a_actor);
 		}
 
 		void Stagger(RE::Actor* a_actor, float a_magnitude)
@@ -464,9 +496,9 @@ namespace Crossfire
 				gs.lost.fetch_add(1, std::memory_order_relaxed);
 			}
 			if (W.player) {  // 9
-				Message(Translation::Fill(Translation::T("You overwhelm {}."), L.name), a_cfg);
+				Message(Translation::Fill(Translation::T("{} is overwhelmed."), L.name), a_cfg);
 			} else if (L.player) {
-				Message(Translation::Fill(Translation::T("{} overwhelms you."), W.name), a_cfg);
+				Message(Translation::Fill(Translation::T("Overwhelmed by {}."), W.name), a_cfg);
 			}
 			const Vec3 at = a_front.valid ? a_front.point : Core::Lerp(a_s.muzzleA, a_s.muzzleB, 0.5f);  // 10
 			Shake(1.0f, at, 0.6f, a_cfg);
@@ -516,7 +548,7 @@ namespace Crossfire
 						BreakCast(actor, *side, a_cfg);
 					}
 					if (a_r.a.player || a_r.b.player) {
-						Message(Translation::T("The spells burst between you."), a_cfg);
+						Message(Translation::T("The spells burst between the casters."), a_cfg);
 					}
 					Tell(3, a_s, a_r, at, 0, a_cfg);
 					break;
@@ -536,7 +568,7 @@ namespace Crossfire
 			}
 		}
 
-		// snuff each side's particles past the front, and cut its beams there
+		// cut each side's beams and sprays at the front
 		void Enforce(const Core::Struggle& a_s, const Core::Front& a_front, const Core::Config& a_cfg)
 		{
 			if (!a_front.valid) {
@@ -549,38 +581,40 @@ namespace Crossfire
 				}
 				for (const auto i : it->second) {
 					const auto& s = gStreams[i];
-					// a spray (Flames, Frostbite, a breath) is ONE long-lived FlameProjectile at the hand that reaches out to
-					// its range, so the particle test below never found it past the front and the foe's spray still burned
-					// through a lock. It is cut at the front like a beam.
-					if (s.info->stream == Core::Stream::kBeam || s.projectile->GetFormType() == RE::FormType::ProjectileFlame) {
-						if (!a_cfg.struggle.beamsStop) {
-							continue;
-						}
-						auto& rd = s.projectile->GetProjectileRuntimeData();
-						auto [h, fresh] = gBeams.try_emplace(s.native);
-						if (fresh) {
-							h->second.handle = s.handle;
-							h->second.range0 = std::isfinite(rd.range) && rd.range > 0.0f ? rd.range : s.base->data.range;
-						}
-						const float cut = Core::BeamCut(a_front, s.now, s.dir, h->second.range0);
-						if (std::isfinite(cut) && cut > 0.0f) {
-							rd.range = cut;
-							// measured with two AI mages locked 9.9 s: both kept losing health through the whole lock - a
-							// FlameProjectile does not honour a range written after launch.
-							// Its hits are dropped past the cut instead (FlameAddImpact, main.cpp's hook)
-							if (s.projectile->GetFormType() == RE::FormType::ProjectileFlame) {
-								std::scoped_lock lock(gFlameCutLock);
-								gFlameCut.insert_or_assign(s.native, FlameCut{ cut, s.now });
-							}
-						}
-						h->second.held = true;
+					// only a stream that comes at the other side is part of the lock (Look's test): one aimed elsewhere - the other hand's
+					// spray at another foe - is never cut, and one that turned away is let go (RestoreBeams gives its range back)
+					if (!Aims(s, sideA ? a_s.muzzleA : a_s.muzzleB, sideA ? a_s.muzzleB : a_s.muzzleA)) {
 						continue;
 					}
-					// a particle measured from its own side's muzzle: A's past the front, B's short of it
-					const Core::Front& f = a_front;
-					if (Core::PastFront(f, sideA, s.now, s.radius)) {
-						Snuff(s.entry);
+					// every stream that locks is a beam or a spray, and a spray (Flames, Frostbite, a breath) is ONE long-lived
+					// FlameProjectile at the hand that reaches out to its range (ClashClassify: ProjectileFlame -> kStream), so
+					// both are cut at the front
+					const bool flame = s.projectile->GetFormType() == RE::FormType::ProjectileFlame;
+					// BeamsStop is about beams only; a spray is always stopped at the front
+					if (!flame && !a_cfg.struggle.beamsStop) {
+						continue;
 					}
+					auto& rd = s.projectile->GetProjectileRuntimeData();
+					auto [h, fresh] = gBeams.try_emplace(s.native);
+					if (fresh) {
+						h->second.handle = s.handle;
+						h->second.form = s.projectile->GetFormID();
+						h->second.range0 = std::isfinite(rd.range) && rd.range > 0.0f ? rd.range : s.base->data.range;
+						h->second.kept = rd.range;
+					}
+					const float cut = Core::BeamCut(a_front, s.now, s.dir, h->second.range0);
+					if (std::isfinite(cut) && cut > 0.0f) {
+						rd.range = cut;
+						// measured with two AI mages locked 9.9 s: both kept losing health through the whole lock - a
+						// FlameProjectile does not honour a range written after launch.
+						// Its hits are dropped past the cut instead (FlameAddImpact, main.cpp's hook)
+						if (flame) {
+							std::scoped_lock lock(gFlameCutLock);
+							gFlameCut.insert_or_assign(h->second.form, FlameCut{ cut, s.now });
+							gFlameCuts = gFlameCut.size();
+						}
+					}
+					h->second.held = true;
 				}
 			}
 		}
@@ -594,11 +628,12 @@ namespace Crossfire
 					continue;
 				}
 				if (auto ref = it->second.handle.get()) {
-					ref->GetProjectileRuntimeData().range = it->second.range0;
+					ref->GetProjectileRuntimeData().range = it->second.kept;
 				}
 				{
 					std::scoped_lock lock(gFlameCutLock);
-					gFlameCut.erase(it->first);
+					gFlameCut.erase(it->second.form);
+					gFlameCuts = gFlameCut.size();
 				}
 				it = gBeams.erase(it);
 			}
@@ -631,6 +666,10 @@ namespace Crossfire
 				v.balance = meA ? s.balance : -s.balance;  // + : pushing toward them (A pushes toward +1)
 				v.lead = meA ? s.lead : -s.lead;
 				v.seconds = s.age;
+				v.shoveAge = s.shoveAge;
+				v.shoveOnBeat = s.shoveOnBeat;
+				v.myColor = mine.leading.light.value_or(Core::LookTint(mine.leading.look));
+				v.theirColor = theirs.leading.light.value_or(Core::LookTint(theirs.leading.look));
 				v.mine = static_cast<std::uint8_t>(mine.leading.element);
 				v.theirs = static_cast<std::uint8_t>(theirs.leading.element);
 				v.myBreath = mine.breath;
@@ -651,9 +690,22 @@ namespace Crossfire
 				v.theirSkill = skillOf(actorThem.get(), theirs);
 				std::snprintf(v.school, sizeof(v.school), "%s", mine.breath ? "Thu'um" : SchoolName(SchoolIndex(mine.leading.skill)));
 				std::snprintf(v.theirSchool, sizeof(v.theirSchool), "%s", theirs.breath ? "Thu'um" : SchoolName(SchoolIndex(theirs.leading.skill)));
-				std::snprintf(v.foe, sizeof(v.foe), "%s", theirs.name.c_str());
+				// a name cut to its buffer ends before a letter it cannot hold whole (UTF-8), so the bar never draws half a letter
+				const auto copyName = [](char* a_to, std::size_t a_size, std::string_view a_name) {
+					std::size_t n = (std::min)(a_name.size(), a_size - 1);
+					if (n < a_name.size()) {
+						while (n > 0 && (static_cast<unsigned char>(a_name[n]) & 0xC0) == 0x80) {
+							--n;
+						}
+					}
+					std::memcpy(a_to, a_name.data(), n);
+					a_to[n] = '\0';
+				};
+				copyName(v.foe, sizeof(v.foe), theirs.name);
+				copyName(v.me, sizeof(v.me), mine.name);
 				break;
 			}
+			gViewLive.store(v.active, std::memory_order_relaxed);
 			std::scoped_lock lock(gViewLock);
 			gView = v;
 		}
@@ -667,26 +719,28 @@ namespace Crossfire
 
 		bool Active() { return gBook.Size() != 0 || !gBeams.empty(); }
 
+		bool Cutting() noexcept { return gFlameCuts.load(std::memory_order_relaxed) != 0; }
+
 		bool FlameLocked(RE::Projectile* a_flame)
 		{
-			if (!a_flame) {
+			if (!a_flame || gFlameCuts.load() == 0) {
 				return false;
 			}
-			const auto       native = RE::ProjectileHandle(a_flame).native_handle();
+			const auto       form = a_flame->GetFormID();
 			std::scoped_lock lock(gFlameCutLock);
-			return gFlameCut.contains(native);
+			return gFlameCut.contains(form);
 		}
 
 		bool FlameHitPastFront(RE::Projectile* a_flame, const RE::NiPoint3& a_at)
 		{
-			if (!a_flame) {
+			if (!a_flame || gFlameCuts.load() == 0) {
 				return false;
 			}
-			const auto native = RE::ProjectileHandle(a_flame).native_handle();
+			const auto form = a_flame->GetFormID();
 			FlameCut   cut;
 			{
 				std::scoped_lock lock(gFlameCutLock);
-				const auto       it = gFlameCut.find(native);
+				const auto       it = gFlameCut.find(form);
 				if (it == gFlameCut.end()) {
 					return false;
 				}
@@ -704,12 +758,14 @@ namespace Crossfire
 			{
 				std::scoped_lock lock(gFlameCutLock);
 				gFlameCut.clear();
+				gFlameCuts = 0;
 			}
 			gBook.Clear();
 			gRecs.clear();
 			gTried.clear();
 			gBy.clear();
 			gStreams = {};
+			gViewLive.store(false, std::memory_order_relaxed);
 			std::scoped_lock lock(gViewLock);
 			gView = {};
 		}
@@ -725,7 +781,8 @@ namespace Crossfire
 			}
 			gStreams = a_streams;
 			gFrame = a_frame;
-			gClock += static_cast<double>(a_delta);
+			// a shooter seen last frame keeps its list for reuse; one not seen is forgotten, so the map never grows
+			std::erase_if(gBy, [](const auto& a_entry) { return a_entry.second.empty(); });
 			for (auto& [who, list] : gBy) {
 				list.clear();
 			}
@@ -734,14 +791,21 @@ namespace Crossfire
 				gBy[a_streams[i].shooter].push_back(i);
 			}
 
-			auto*                      player = RE::PlayerCharacter::GetSingleton();
-			const Vec3                 me = player ? V(player->GetPosition()) : Vec3{};
-			const float                maxDistance = a_cfg.maxDistance;
-			std::vector<std::uint64_t> gone;
+			auto*       player = RE::PlayerCharacter::GetSingleton();
+			const Vec3  me = player ? V(player->GetPosition()) : Vec3{};
+			const auto  meHandle = player ? player->GetHandle().native_handle() : 0;
+			const float maxDistance = a_cfg.maxDistance;
+			// kept from frame to frame so a frame allocates nothing (main thread only)
+			static std::vector<std::uint64_t> gone;
+			gone.clear();
+			// Surge Breakpoint: the player's Surge released this frame (the meters ran just before this pass)
+			const auto mine = Plugin::PlayerView();
+			const bool released = mine.state == Heat::Meter::State::kSurge && gMyState != Heat::Meter::State::kSurge;
+			gMyState = mine.state;
 			for (auto& [key, s] : gBook) {
 				auto rit = gRecs.find(key);
 				if (rit == gRecs.end()) {
-					s.phase = Core::Phase::kCooldown;  // cannot happen; let it run out
+					gone.push_back(key);  // cannot happen; forget it
 					continue;
 				}
 				Rec&         r = rit->second;
@@ -762,9 +826,8 @@ namespace Crossfire
 					}
 					if (valid) {
 						// b. the muzzles, and how far each stream reaches
-						const auto ia = gBy.find(s.a), ib = gBy.find(s.b);
-						const Vec3 ma = MuzzleOf(actorA.get(), r.a.source, ia != gBy.end() ? &ia->second : nullptr);
-						const Vec3 mb = MuzzleOf(actorB.get(), r.b.source, ib != gBy.end() ? &ib->second : nullptr);
+						const Vec3 ma = MuzzleOf(actorA.get(), r.a.source, StreamsOf(s.a));
+						const Vec3 mb = MuzzleOf(actorB.get(), r.b.source, StreamsOf(s.b));
 						float      reachA = s.reachA, reachB = s.reachB;
 						if (const auto* la = AnyStream(s.a)) {
 							reachA = ReachOf(*la);
@@ -777,6 +840,21 @@ namespace Crossfire
 						valid = D >= Core::KeepGap(sc) && Core::InReach(D, s.reachA, s.reachB);
 					}
 					sight.valid = valid;
+					// Surge Breakpoint: only a lock that may go on, its streams placed where they are now, so the burst lands at this front
+					if (valid && released && meHandle && (s.a == meHandle || s.b == meHandle)) {
+						// the Surge left after this frame, plus the step this frame's Advance takes off the raised push: both end together
+						if (const float shove = Core::Breakpoint(s, s.a == meHandle, mine.timer + Core::StepOf(a_delta), sc); shove > 0.0f) {
+							Plugin::PlayCue(Plugin::Cue::kShove);
+							if (const auto f = Core::FrontOf(s); f.valid) {
+								BurstFor(s.a, s.b, f.point, key, a_cfg);
+								Shake(0.4f + shove, me, 0.4f, a_cfg);
+							}
+							StruggleEvent(s.shoveOnBeat ? "breakpoint on the beat" : "breakpoint", r.a.name, r.b.name, s.balance, s.age);
+							if (a_cfg.debugLog) {
+								SKSE::log::info("Surge Breakpoint: the lock shoved {:.2f}{} at {:.1f} s", shove, s.shoveOnBeat ? " (on the beat)" : "", s.age);
+							}
+						}
+					}
 					if (valid) {
 						// c. seen
 						const Seen sa = Look(s.a, s.muzzleA, s.muzzleB);
@@ -794,9 +872,10 @@ namespace Crossfire
 						cb = CasterOf(actorB.get(), r.b, sb.twoHands, r.a.player, a_cfg);
 					}
 				} else if (s.phase == Core::Phase::kDeclined) {
-					const auto ia = gBy.find(s.a), ib = gBy.find(s.b);
-					sight.seenA = ia != gBy.end() && !ia->second.empty();
-					sight.seenB = ib != gBy.end() && !ib->second.empty();
+					const auto* ia = StreamsOf(s.a);
+					const auto* ib = StreamsOf(s.b);
+					sight.seenA = ia && !ia->empty();
+					sight.seenB = ib && !ib->empty();
 				}
 
 				// e. one step
@@ -805,23 +884,19 @@ namespace Crossfire
 					front = Core::FrontOf(s);
 				}
 				// f. carry it out
-				if (step.drainA > 0.0f && actorA) {
-					const float cur = AV(actorA.get(), RE::ActorValue::kMagicka);
+				const auto drain = [](RE::Actor* a_actor, float a_amount) {
+					const float cur = a_actor && a_amount > 0.0f ? AV(a_actor, RE::ActorValue::kMagicka) : 0.0f;
 					if (cur > 0.0f) {
-						actorA->AsActorValueOwner()->DamageActorValue(RE::ActorValue::kMagicka, std::min(step.drainA, cur));
+						a_actor->AsActorValueOwner()->DamageActorValue(RE::ActorValue::kMagicka, std::min(a_amount, cur));
 					}
-				}
-				if (step.drainB > 0.0f && actorB) {
-					const float cur = AV(actorB.get(), RE::ActorValue::kMagicka);
-					if (cur > 0.0f) {
-						actorB->AsActorValueOwner()->DamageActorValue(RE::ActorValue::kMagicka, std::min(step.drainB, cur));
-					}
-				}
+				};
+				drain(actorA.get(), step.drainA);
+				drain(actorB.get(), step.drainB);
 				if (step.spark && front.valid) {
-					BurstFor(s.a, s.b, front.point, key, a_cfg);
+					BurstFor(s.a, s.b, front.point, key, a_cfg, !step.beat);
 				}
-				if (s.phase == Core::Phase::kLocked && (r.a.player || r.b.player) && gClock >= r.nextRumble && front.valid) {
-					r.nextRumble = gClock + 0.5;
+				// the lock thumps on its pulse, the beat Surge Breakpoint is timed to
+				if (step.beat && s.phase == Core::Phase::kLocked && (r.a.player || r.b.player) && front.valid) {
 					const float towardMe = std::max(0.0f, r.a.player ? -s.balance : s.balance);
 					Shake(0.15f * (0.5f + towardMe), me, 0.3f, a_cfg);
 				}
@@ -873,7 +948,7 @@ namespace Crossfire
 				l.alive = Alive(s.actor);
 				l.player = s.player;
 				l.npc = s.actor->IsHumanoid();
-				l.dragon = s.actor->IsDragon();
+				l.dragon = IsDragon(s.actor);
 				return l;
 			};
 			const auto la = side(a), lb = side(b);
@@ -882,9 +957,8 @@ namespace Crossfire
 				gTried.insert(key);
 				return false;
 			}
-			const auto ia = gBy.find(a.shooter), ib = gBy.find(b.shooter);
-			const Vec3 ma = MuzzleOf(a.actor, a.source, ia != gBy.end() ? &ia->second : nullptr);
-			const Vec3 mb = MuzzleOf(b.actor, b.source, ib != gBy.end() ? &ib->second : nullptr);
+			const Vec3 ma = MuzzleOf(a.actor, a.source, StreamsOf(a.shooter));
+			const Vec3 mb = MuzzleOf(b.actor, b.source, StreamsOf(b.shooter));
 			if (!Core::Facing(ma, a.dir, mb, b.dir, sc.minGap)) {
 				gTried.insert(key);
 				return false;
@@ -904,10 +978,10 @@ namespace Crossfire
 				rec->ref = sref->shooterHandle;
 				rec->player = sref->player;
 				rec->npc = sref->actor->IsHumanoid();
-				rec->dragon = sref->actor->IsDragon();
+				rec->dragon = IsDragon(sref->actor);
 				rec->creature = !rec->player && !rec->npc && !rec->dragon;
 				const char* name = sref->actor->GetDisplayFullName();
-				rec->name = name && *name ? name : "Someone";
+				rec->name = name && *name ? name : Translation::T("Someone");
 				Take(*rec, *sref);
 			}
 			auto& put = gBook.Put(s);
@@ -944,4 +1018,6 @@ namespace Crossfire
 		std::scoped_lock lock(gViewLock);
 		return gView;
 	}
+
+	bool StruggleLive() noexcept { return gViewLive.load(std::memory_order_relaxed); }
 }

@@ -1,4 +1,4 @@
-// Spell Mastery Heat - SKSE plugin
+// Crossfire - SKSE plugin
 // Copyright (C) 2026 izzydoingit
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
@@ -15,24 +15,24 @@
 
 namespace Plugin
 {
-	namespace
+	const RE::EffectSetting* MainEffect(const RE::MagicItem* a_item)
 	{
-		const RE::EffectSetting* MainEffect(const RE::MagicItem* a_item)
-		{
-			if (!a_item) {
-				return nullptr;
-			}
-			if (const auto* e = a_item->GetCostliestEffectItem(); e && e->baseEffect) {
-				return e->baseEffect;
-			}
-			for (const auto* e : a_item->effects) {
-				if (e && e->baseEffect) {
-					return e->baseEffect;
-				}
-			}
+		if (!a_item) {
 			return nullptr;
 		}
+		if (const auto* e = a_item->GetCostliestEffectItem(); e && e->baseEffect) {
+			return e->baseEffect;
+		}
+		for (const auto* e : a_item->effects) {
+			if (e && e->baseEffect) {
+				return e->baseEffect;
+			}
+		}
+		return nullptr;
+	}
 
+	namespace
+	{
 		Heat::School SchoolOf(const RE::EffectSetting* a_effect)
 		{
 			switch (a_effect ? a_effect->GetMagickSkill() : RE::ActorValue::kNone) {
@@ -51,9 +51,29 @@ namespace Plugin
 			}
 		}
 
-		bool Has(const RE::EffectSetting* a_effect, std::string_view a_keyword)
+		// the five keywords a spell is read by, looked up once (the game keeps every keyword's editor id): asked by pointer, so a
+		// read compares no strings; one the game does not have is asked by its name
+		struct Words
 		{
-			return a_effect && a_effect->HasKeywordString(a_keyword);
+			const RE::BGSKeyword* fire{ nullptr };
+			const RE::BGSKeyword* frost{ nullptr };
+			const RE::BGSKeyword* shock{ nullptr };
+			const RE::BGSKeyword* heal{ nullptr };
+			const RE::BGSKeyword* ward{ nullptr };
+		};
+
+		// first asked in a game, after the data loaded (a spell is read only then)
+		const Words& WordsNow()
+		{
+			static const Words words{ RE::TESForm::LookupByEditorID<RE::BGSKeyword>("MagicDamageFire"),
+				RE::TESForm::LookupByEditorID<RE::BGSKeyword>("MagicDamageFrost"), RE::TESForm::LookupByEditorID<RE::BGSKeyword>("MagicDamageShock"),
+				RE::TESForm::LookupByEditorID<RE::BGSKeyword>("MagicRestoreHealth"), RE::TESForm::LookupByEditorID<RE::BGSKeyword>("MagicWard") };
+			return words;
+		}
+
+		bool Has(const RE::EffectSetting* a_effect, const RE::BGSKeyword* a_word, std::string_view a_keyword)
+		{
+			return a_effect && (a_word ? a_effect->HasKeyword(a_word) : a_effect->HasKeywordString(a_keyword));
 		}
 
 		bool ChangesValue(const RE::EffectSetting* a_effect)
@@ -81,13 +101,14 @@ namespace Plugin
 			if (!a_effect) {
 				return 0;
 			}
-			if (Has(a_effect, "MagicDamageFire")) {
+			const auto& w = WordsNow();
+			if (Has(a_effect, w.fire, "MagicDamageFire")) {
 				return 1;
 			}
-			if (Has(a_effect, "MagicDamageFrost")) {
+			if (Has(a_effect, w.frost, "MagicDamageFrost")) {
 				return 2;
 			}
-			if (Has(a_effect, "MagicDamageShock")) {
+			if (Has(a_effect, w.shock, "MagicDamageShock")) {
 				return 3;
 			}
 			switch (a_effect->data.resistVariable) {
@@ -132,8 +153,8 @@ namespace Plugin
 				break;
 			}
 			const bool harmful = effect->IsHostile() || effect->IsDetrimental();
-			const bool healing = !harmful && ((ChangesValue(effect) && OnHealth(effect)) || Has(effect, "MagicRestoreHealth"));
-			const bool ward = effect->data.primaryAV == RE::ActorValue::kWardPower || Has(effect, "MagicWard");
+			const bool healing = !harmful && ((ChangesValue(effect) && OnHealth(effect)) || Has(effect, WordsNow().heal, "MagicRestoreHealth"));
+			const bool ward = effect->data.primaryAV == RE::ActorValue::kWardPower || Has(effect, WordsNow().ward, "MagicWard");
 			info.facts.healingOrWard = healing || ward;
 			info.school = SchoolOf(effect);
 			info.held = a_item->GetCastingType() == RE::MagicSystem::CastingType::kConcentration;
@@ -148,8 +169,6 @@ namespace Plugin
 	}
 
 	void NewReadFrame() { gReadFrame.fetch_add(1, std::memory_order_relaxed); }
-
-	std::uint32_t ReadFrameNow() { return gReadFrame.load(std::memory_order_relaxed); }
 
 	SpellInfo Read(const RE::MagicItem* a_item)
 	{

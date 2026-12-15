@@ -1,4 +1,4 @@
-// Arcane Overdrive - SKSE plugin: auto lock - bolts aimed at the foe, and steered into oncoming spells
+// Crossfire - SKSE plugin: auto lock - bolts aimed at the foe, and steered into oncoming spells
 // Copyright (C) 2026 izzydoingit
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
@@ -39,8 +39,6 @@ namespace Crossfire
 	{
 		using Core::Vec3;
 
-		Vec3 V(const RE::NiPoint3& a) { return { a.x, a.y, a.z }; }
-
 		constexpr float kRadians = 0.017453292f;
 		constexpr float kLaunchReach = 300.0f;     // units a bolt may have flown and still count as just launched
 		constexpr float kAimedAlready = 0.99996f;  // cos 0.5 degrees: a beam already pointing this close is not turned again
@@ -57,7 +55,8 @@ namespace Crossfire
 			if (!root) {
 				return std::nullopt;
 			}
-			if (auto* chest = root->GetObjectByName("NPC Spine2 [Spn2]")) {
+			static const RE::BSFixedString kChest{ "NPC Spine2 [Spn2]" };
+			if (auto* chest = root->GetObjectByName(kChest)) {
 				return V(chest->world.translate);
 			}
 			return V(a_target->GetPosition()) + Vec3{ 0.0f, 0.0f, 0.7f * a_target->GetHeight() };
@@ -70,18 +69,22 @@ namespace Crossfire
 		}
 
 		// the player's target: the hostile actor nearest the bolt's way, inside the lock cone and range
-		[[nodiscard]] RE::Actor* PlayerTarget(RE::PlayerCharacter* a_player, Vec3 a_from, Vec3 a_dir, const Core::Config& a_cfg)
+		[[nodiscard]] RE::NiPointer<RE::Actor> PlayerTarget(RE::PlayerCharacter* a_player, Vec3 a_from, Vec3 a_dir, const Core::Config& a_cfg)
 		{
 			auto* lists = RE::ProcessLists::GetSingleton();
 			if (!lists) {
 				return nullptr;
 			}
-			RE::Actor* best = nullptr;
-			float      bestDot = std::cos(a_cfg.lockCone * kRadians);
+			RE::NiPointer<RE::Actor> best;
+			float                    bestDot = std::cos(a_cfg.lockCone * kRadians);
+			const Vec3               dir = Core::UnitOf(a_dir);
 			for (const auto& h : lists->highActorHandles) {
 				auto  ref = h.get();
 				auto* a = ref.get();
-				if (!a || a == a_player || a->IsDead() || a->IsDisabled() || !a->IsHostileToActor(a_player)) {
+				// never a follower or one she commands (her summons, her thralls), even one a frenzy turned: no bolt of hers is ever
+				// aimed at her own side - the marks' rule (Marks.cpp Hurtable); a bystander fails the hostility test below
+				if (!a || a == a_player || a->IsDead() || a->IsDisabled() || a->IsPlayerTeammate() ||
+					(a->IsCommandedActor() && a->GetCommandingActor().get() == a_player)) {
 					continue;
 				}
 				// chest height off the position: the skeleton is searched only for the one picked (LockAtLaunch)
@@ -90,17 +93,18 @@ namespace Crossfire
 				if (!(d > 1.0f) || d > a_cfg.lockRange) {
 					continue;
 				}
-				const float dot = Core::Dot(Core::UnitOf(a_dir), to * (1.0f / d));
-				if (dot > bestDot) {
+				// hostility last: the costly test, asked only of one that would beat the best so far
+				const float dot = Core::Dot(dir, to * (1.0f / d));
+				if (dot > bestDot && a->IsHostileToActor(a_player)) {
 					bestDot = dot;
-					best = a;
+					best = ref;
 				}
 			}
 			return best;
 		}
 
 		// whom this shooter's bolts lock onto: nullptr = nobody (the switch is off, or no target)
-		[[nodiscard]] RE::Actor* TargetFor(RE::Actor* a_shooter, Vec3 a_from, Vec3 a_dir, const Core::Config& a_cfg)
+		[[nodiscard]] RE::NiPointer<RE::Actor> TargetFor(RE::Actor* a_shooter, Vec3 a_from, Vec3 a_dir, const Core::Config& a_cfg)
 		{
 			if (!a_shooter) {
 				return nullptr;
@@ -116,9 +120,8 @@ namespace Crossfire
 			if (!a_cfg.lockOthers) {
 				return nullptr;
 			}
-			auto  target = a_shooter->GetActorRuntimeData().currentCombatTarget.get();
-			auto* t = target.get();
-			return t && !t->IsDead() ? t : nullptr;
+			auto target = a_shooter->GetActorRuntimeData().currentCombatTarget.get();
+			return target && !target->IsDead() ? target : RE::NiPointer<RE::Actor>();
 		}
 
 		[[nodiscard]] bool Lockable(const Info& a_info, const RE::Projectile* a_p, const Core::Config& a_cfg)
@@ -134,7 +137,7 @@ namespace Crossfire
 	{
 		gMainThread = std::this_thread::get_id();  // called at kPostLoad, on the main thread
 		gTdm = static_cast<TDM_API::IVTDM1*>(TDM_API::RequestPluginAPI(TDM_API::InterfaceVersion::V1));
-		SKSE::log::info("auto lock: True Directional Movement {}", gTdm ? "found - its locked target aims your bolts" : "not loaded");
+		SKSE::log::info("auto lock: True Directional Movement {}", gTdm ? "found - its locked target aims the player's bolts" : "not loaded");
 	}
 
 	void TurnProjectile(RE::Projectile* a_p, Vec3 a_dir)
@@ -175,8 +178,8 @@ namespace Crossfire
 		}
 		const Vec3 from = V(a_p->GetPosition());
 		const Vec3 dir = Core::UnitOf(V(rd.linearVelocity));
-		auto*      target = TargetFor(a_shooter, from, dir, a_cfg);
-		const auto aim = AimPointOf(target);
+		const auto target = TargetFor(a_shooter, from, dir, a_cfg);
+		const auto aim = AimPointOf(target.get());
 		if (!aim) {
 			return false;
 		}
@@ -189,9 +192,32 @@ namespace Crossfire
 		return true;
 	}
 
+	bool OnMainThread() { return std::this_thread::get_id() == gMainThread; }
+
+	namespace
+	{
+		std::atomic_bool gInPass{ false };  // shared by two threads, so a global atomic: the main thread round our pass, a task
+	}
+
+	void InPass(bool a_in) noexcept { gInPass.store(a_in, std::memory_order_release); }
+
+	// SKSE 1.6.1170 drains its task queue in Main::Update (36564 +0xB9C) and in a job run through a table (39092 +0xBA, by
+	// 36588): a task of ours may run on that job's thread. One that does while our pass runs is counted apart
+	void NoteTask() noexcept
+	{
+		if (OnMainThread()) {
+			return;
+		}
+		auto& c = Counters();
+		c.tasksOffThread.fetch_add(1, std::memory_order_relaxed);
+		if (gInPass.load(std::memory_order_acquire)) {
+			c.tasksInPass.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+
 	void LockBeam(RE::Projectile* a_p)
 	{
-		if (std::this_thread::get_id() != gMainThread) {
+		if (!OnMainThread()) {
 			if (!gToldOffThread.exchange(true)) {
 				SKSE::log::info("auto lock: a lightning bolt picked its target off the main thread - such bolts are not aimed");
 			}
@@ -213,7 +239,8 @@ namespace Crossfire
 		auto*      shooter = shooterRef ? shooterRef->As<RE::Actor>() : nullptr;
 		const Vec3 from = V(a_p->GetPosition());
 		const Vec3 dir = Core::DirectionFromAngles(a_p->data.angle.x, a_p->data.angle.z);
-		const auto aim = AimPointOf(TargetFor(shooter, from, dir, cfg));
+		const auto target = TargetFor(shooter, from, dir, cfg);
+		const auto aim = AimPointOf(target.get());
 		const auto way = aim ? Core::LockDirection(from, dir, *aim, cfg.lockCone * kRadians, cfg.lockRange) : std::nullopt;
 		if (!way || Core::Dot(Core::UnitOf(dir), *way) > kAimedAlready) {
 			return;  // nothing to lock onto, or already aimed by an earlier pick of the same bolt

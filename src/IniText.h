@@ -8,9 +8,9 @@
 //
 // The file is read the way people edit it: a byte order mark (Notepad's), any case in section and key names, spaces,
 // Windows line ends, and ; or # comments, on their own line or after a value. Every value is a whole number. A key is
-// taken in any section (a line moved to the wrong section still counts, and an older one-section file still reads). A
-// line that is not a whole number, or names no setting, keeps the default and is reported; a retired key is skipped
-// quietly, and so is anything in a section the table does not use.
+// taken in [Settings] or in any section the table names (in any of them, so a line moved between those still counts).
+// A line there that is not a whole number, or names no setting, keeps the default and is reported; a retired key is
+// skipped quietly, and so is everything in any other section.
 
 #pragma once
 
@@ -35,9 +35,9 @@ namespace IniText
 	template <class S>
 	struct Key
 	{
-		const char* name;
-		int (*get)(const S&);
-		void (*set)(S&, int);
+		const char* name{};
+		int (*get)(const S&){};
+		void (*set)(S&, int){};
 		const char* section{ "Settings" };
 		const char* note{ nullptr };
 	};
@@ -98,7 +98,7 @@ namespace IniText
 	{
 		int                      taken{ 0 };
 		std::vector<std::string> problems;  // "Key=value: why", for the log
-		std::vector<const char*> names;     // the table's own name of every key taken
+		std::vector<const char*> names;     // the table's own name of every key the file has, a bad value's too
 	};
 
 	// reads the lines of the table's sections into a_s; a line that cannot be used keeps the default and is reported
@@ -141,12 +141,14 @@ namespace IniText
 			const auto* found = Find(a_keys, key);
 			if (!found) {
 				r.problems.push_back(std::string(key) + ": not a setting");
-			} else if (!ReadInt(val, v)) {
+				continue;
+			}
+			r.names.push_back(found->name);
+			if (!ReadInt(val, v)) {
 				r.problems.push_back(std::string(key) + "=" + std::string(val) + ": not a whole number; the default stays");
 			} else {
 				Apply(a_keys, a_s, key, v);
 				++r.taken;
-				r.names.push_back(found->name);
 			}
 		}
 		return r;
