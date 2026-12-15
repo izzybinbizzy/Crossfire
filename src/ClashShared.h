@@ -102,8 +102,10 @@ namespace Crossfire
 		// spray hits the game reported off the main thread: the impact lists the pass walks on the main thread could change
 		// under it then (0 = never seen)
 		std::atomic<std::uint64_t> impactsOffThread{ 0 };
-		// our own SKSE tasks that ran off the main thread, and those of them that ran while the player's update ran our pass
-		// (0 = never seen; DevBench reads them, nothing acts on them)
+		// Crossfire's own SKSE tasks that ran off the main thread, and those of them that ran while the player's update ran our
+		// pass (0 = never seen; DevBench reads them, nothing acts on them). tasksInPass is the pass's window only: any task off
+		// the main thread can still meet the other main-thread readers (the impact hooks, the key). The shared Translation.h and
+		// DevBenchGlue.h tasks are not counted
 		std::atomic<std::uint64_t> tasksOffThread{ 0 }, tasksInPass{ 0 };
 	};
 	[[nodiscard]] Stats& Counters();

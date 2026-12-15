@@ -196,7 +196,7 @@ namespace Crossfire
 
 	namespace
 	{
-		std::atomic_bool gInPass{ false };  // written by the main thread round our pass, read by a task
+		std::atomic_bool gInPass{ false };  // shared by two threads, so a global atomic: the main thread round our pass, a task
 	}
 
 	void InPass(bool a_in) noexcept { gInPass.store(a_in, std::memory_order_release); }
