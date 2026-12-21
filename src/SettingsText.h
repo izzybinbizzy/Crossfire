@@ -91,6 +91,7 @@ namespace Plugin
 		int           markMax{ 6 };               // marks alive at once
 		float         markSeconds{ 8.0f };        // how long a mark lasts
 		float         markHurtPerSecond{ 5.0f };  // health a second at Overheating, x1.5 in Surge
+		bool          markKillCredit{ false };    // a mark's kill is the player's, not nobody's
 		Heat::Counts  counts{};
 		bool          enemies{ false };
 		bool          enemySpellsGrow{ false };  // with Enemies on, their spells grow with their own Surge bar (his roadmap's NPC parity)
@@ -246,6 +247,7 @@ namespace Plugin
 			{ "MarkMax", [](const Settings& s) { return s.markMax; }, [](Settings& s, int v) { s.markMax = std::clamp(v, 1, 20); } },
 			{ "MarkSeconds", [](const Settings& s) { return Whole(s.markSeconds); }, [](Settings& s, int v) { s.markSeconds = Within(v, 2, 30); } },
 			{ "MarkHurtPerSecond", [](const Settings& s) { return Whole(s.markHurtPerSecond); }, [](Settings& s, int v) { s.markHurtPerSecond = Within(v, 0, 50); } },
+			{ "MarkKillCredit", [](const Settings& s) { return On(s.markKillCredit); }, [](Settings& s, int v) { s.markKillCredit = v != 0; } },
 
 			{ "PerformanceSpellGrowth", PerfGet<0>, PerfSet<0> },
 			{ "PerformanceImpactsGrow", PerfGet<1>, PerfSet<1> },
@@ -311,7 +313,7 @@ namespace Plugin
 		// One knob per kAdvancedKeys entry, by its key: every value a whole number as the file shows it (percent, seconds, ...),
 		// its default and range those of the key's own setter (tests/test_heat.cpp holds the two tables to each other)
 		using Knob = AdvancedSettings::Knob;
-		inline constexpr std::array<Knob, 59> kAdvancedKnobs{ {
+		inline constexpr std::array<Knob, 60> kAdvancedKnobs{ {
 			{ "Surge", "ChargeSpeed", "How fast casting fills the Surge bar, in percent. The Difficulty preset sets it unless a file changes it.", 100, 25, 300,
 				true, true },
 			{ "Surge", "HeldGain", "How much a held spell such as Flames fills the bar against a cast one, in percent.", 60, 10, 200, true, false },
@@ -363,10 +365,12 @@ namespace Plugin
 			{ "Spell Growth", "ImpactGrowth", "The share of that growth explosions, hazards and hit effects take when made, in percent.", 75, 0, 100, true, false },
 			{ "Spell Growth", "Wildness", "How wild spells act while Heat is in the red outside Surge, in percent: 100 is as designed.", 100, 0, 200, true, false },
 
-			{ "Scorch and Frost Marks", "MarkMax", "How many scorch, frost and shock marks can lie on the ground at once.", 6, 1, 20, true, true },
-			{ "Scorch and Frost Marks", "MarkSeconds", "How many seconds a mark lasts.", 8, 2, 30, true, false },
-			{ "Scorch and Frost Marks", "MarkHurtPerSecond", "With marks hurting on: health lost each second standing in one, half again in Surge.", 5, 0, 50, true,
+			{ "Scorch, Frost and Shock Marks", "MarkMax", "How many scorch, frost and shock marks can lie on the ground at once.", 6, 1, 20, true, true },
+			{ "Scorch, Frost and Shock Marks", "MarkSeconds", "How many seconds a mark lasts.", 8, 2, 30, true, false },
+			{ "Scorch, Frost and Shock Marks", "MarkHurtPerSecond", "With marks hurting on: health lost each second standing in one, half again in Surge.", 5, 0, 50, true,
 				false },
+			{ "Scorch, Frost and Shock Marks", "MarkKillCredit", "Whose kill it is when a mark kills: 0 is nobody's, 1 is the player's, with the experience and the blame.", 0, 0,
+				1, true, false },
 
 			{ "Performance Preset", "PerformanceSpellGrowth", "1: the Performance preset turns off the spells' growth with the Surge bar.", 0, 0, 1, true, false },
 			{ "Performance Preset", "PerformanceImpactsGrow", "1: it turns off the growth of explosions, hazards and hit effects.", 1, 0, 1, true, false },

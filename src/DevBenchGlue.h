@@ -1,6 +1,6 @@
 #pragma once
-// DevBenchGlue.h - ONE identical copy in every plugin of ours that offers itself to DevBench (master: Dynamic Wards'
-// src\DevBenchGlue.h; `PC Runner\devbench glue check.py` fails a copy that differs). GPL-3.0-or-later like the plugin.
+// DevBenchGlue.h - ONE identical copy in every plugin of ours that offers itself to DevBench (master: Tools\Shared Plugin Code).
+// GPL-3.0-or-later like the plugin.
 //
 // How our plugins meet DevBench (devbench's "Use devbench from your mod" guide):
 //   inspect kind=<mod>  a READ of what the plugin holds now (RegisterToolExtension: "inspect" already means "read state").
@@ -152,9 +152,16 @@ namespace DevBenchGlue
 	}
 
 	// what a tool replies when the main thread did not run its work within the wait
-	// a_readWith: the read that shows this work's result (none: inspect)
-	inline json NotRunYet(const char* a_readWith = nullptr)
+	// a_readWith: the read that shows this work's result (none: inspect). a_noRead: nothing reads it back (a test window): said so, as the
+	// same call made again would be a new order
+	inline json NotRunYet(const char* a_readWith = nullptr, bool a_noRead = false)
 	{
+		if (a_noRead) {
+			return json{ { "ok", true }, { "queued", true },
+				{ "note",
+					"the game has not finished it yet (loading or paused): it was not cancelled and runs on the main thread. Nothing reads it "
+					"back; the same call again is a new order, not a look" } };
+		}
 		return json{ { "ok", true }, { "queued", true },
 			{ "note", std::string("the game has not finished it yet (loading or paused): it was not cancelled and runs on the main thread - "
 								  "read ") +

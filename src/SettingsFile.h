@@ -3,8 +3,8 @@
 //
 // A settings file read whole, or said to be unreadable - never taken for "no file". A file that is there but locked or cut short
 // used to read as no settings at all, and the next save wrote the defaults over the player's file (the plugin framework, section 3).
-// A file saved as UTF-16 (Notepad's "Unicode") is text like any other: it is turned into UTF-8 and read, and the next save writes
-// it as UTF-8 with every value kept; so is one in the old 8-bit Windows text (Notepad's "ANSI", read as Windows-1252). A file marked
+// A file saved as UTF-16 (Notepad's "Unicode", which marks it) is text like any other: it is turned into UTF-8 and read, and the next save
+// writes it as UTF-8 with every value kept; so is one in the old 8-bit Windows text (Notepad's "ANSI", read as Windows-1252). A file marked
 // as UTF-8 with bytes that are not UTF-8 (a Windows quote pasted into a note) is damaged: read, each such byte as U+FFFD, so its
 // values hold, and never written over that session. A file of up to 16 MB is read (one larger is no settings file: unreadable, left
 // as it is); when the memory for it cannot be had, that is the reason given. Every write goes through WriteText, which names the
@@ -25,6 +25,7 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -32,6 +33,7 @@
 #include <utility>
 #ifdef _WIN32
 #	include <process.h>
+#	include <share.h>
 #else
 #	include <unistd.h>
 #endif
@@ -66,9 +68,8 @@ namespace SettingsFile
 			kBig
 		};
 
-		// UTF-16 by its mark; with no mark, by where its zero bytes fall: a settings file is mostly ASCII, so in UTF-16 at least half
-		// of its units carry a zero byte, nearly all on the same side (a letter such as U+0100 puts one on the other side). A stray
-		// zero in UTF-8 text is not that, and the file is no text
+		// UTF-16 by its mark; with no mark only when every letter is one the 8-bit text has: each unit with its zero byte on the same side and
+		// none on the other. A stray zero in plain text, or two files joined, never lie so, and nothing else is guessed
 		[[nodiscard]] inline Order WideOrder(std::string_view a_bytes) noexcept
 		{
 			if (a_bytes.starts_with("\xFF\xFE")) {
@@ -77,41 +78,17 @@ namespace SettingsFile
 			if (a_bytes.starts_with("\xFE\xFF")) {
 				return Order::kBig;
 			}
-			if (a_bytes.find('\0') == std::string_view::npos || a_bytes.size() % 2 != 0) {
+			// one unit alone may as well be a letter and a stray zero
+			if (a_bytes.size() < 4 || a_bytes.size() % 2 != 0) {
 				return Order::kNone;
 			}
-			std::size_t evenZero = 0, oddZero = 0;
-			for (std::size_t i = 0; i < a_bytes.size(); ++i) {
-				if (a_bytes[i] == '\0') {
-					++(i % 2 == 0 ? evenZero : oddZero);
-				}
+			bool little = true, big = true;
+			for (std::size_t i = 0; i < a_bytes.size(); i += 2) {
+				const bool first = a_bytes[i] == '\0', second = a_bytes[i + 1] == '\0';
+				little = little && !first && second;
+				big = big && first && !second;
 			}
-			// half of the units, and never fewer than four zeros: a short file with a stray zero byte is no UTF-16 text
-			const std::size_t half = (std::max)(a_bytes.size() / 4, std::size_t{ 4 });
-			// the other side's zeros at most a quarter of this side's: a few such letters, never a byte stream's even spread
-			if (oddZero >= half && evenZero * 4 <= oddZero) {
-				return Order::kLittle;
-			}
-			if (evenZero >= half && oddZero * 4 <= evenZero) {
-				return Order::kBig;
-			}
-			// a short file whose long note is in letters past ASCII (a Chinese comment) has fewer zeros than half its units: every zero
-			// on one side and an = sign as a whole unit on that side still say UTF-16 - a byte stream's stray zeros never pair so
-			const auto unitAt = [a_bytes](char a_first, char a_second) {
-				for (std::size_t i = 0; i + 1 < a_bytes.size(); i += 2) {
-					if (a_bytes[i] == a_first && a_bytes[i + 1] == a_second) {
-						return true;
-					}
-				}
-				return false;
-			};
-			if (evenZero == 0 && oddZero >= 4 && unitAt('=', '\0')) {
-				return Order::kLittle;
-			}
-			if (oddZero == 0 && evenZero >= 4 && unitAt('\0', '=')) {
-				return Order::kBig;
-			}
-			return Order::kNone;
+			return little ? Order::kLittle : (big ? Order::kBig : Order::kNone);
 		}
 
 		inline void PutUtf8(std::string& a_out, char32_t a_c)
@@ -287,7 +264,7 @@ namespace SettingsFile
 					return { State::kUnreadable, {}, "it holds bytes that are not text" };
 				}
 			} else if (a_text.find('\0') != std::string::npos) {
-				return { State::kUnreadable, {}, "it holds bytes that are not text" };
+				return { State::kUnreadable, {}, "it holds bytes that are not text, or it is UTF-16 (\"Unicode\") without the mark that says so: save it as UTF-8" };
 			} else if (Detail::IsUtf8(a_text)) {
 				text = std::move(a_text);
 			} else {
@@ -309,6 +286,36 @@ namespace SettingsFile
 		} catch (const std::length_error&) {
 			return { State::kUnreadable, {}, "there was not enough memory to read it" };
 		}
+	}
+
+	// held while a file's text is read into what the menu saves: a read that throws part way leaves a_unread set, so the part it read is
+	// never saved over the whole file
+	class Reading
+	{
+	public:
+		explicit Reading(std::atomic_bool& a_unread) noexcept : unread(a_unread) {}
+		Reading(const Reading&) = delete;
+		Reading& operator=(const Reading&) = delete;
+		~Reading()
+		{
+			if (!done) {
+				unread.store(true, std::memory_order_relaxed);
+			}
+		}
+		void Done() noexcept { done = true; }
+
+	private:
+		std::atomic_bool& unread;
+		bool              done{ false };
+	};
+
+	// a text to read line by line whose failures throw: getline keeps a lack of memory to itself and answers as at the text's end, and a
+	// part read so would be saved back as the whole file
+	[[nodiscard]] inline std::istringstream Lines(const std::string& a_text)
+	{
+		std::istringstream in(a_text);
+		in.exceptions(std::ios::badbit);
+		return in;
 	}
 
 	inline constexpr std::uintmax_t kMostBytes = std::uintmax_t{ 16 } << 20;
@@ -340,7 +347,9 @@ namespace SettingsFile
 		// the C runtime's own file: ferror tells a read error from the file's end, where a stream's eof answers both alike
 		std::FILE* opened = nullptr;
 #ifdef _WIN32
-		const bool openFailed = _wfopen_s(&opened, a_path.c_str(), L"rb") != 0 || !opened;
+		// shared with a program that still writes it, as a stream opens a file: _wfopen_s refuses one an editor holds open for writing
+		opened = _wfsopen(a_path.c_str(), L"rb", _SH_DENYNO);
+		const bool openFailed = !opened;
 #else
 		opened = std::fopen(a_path.c_str(), "rb");
 		const bool openFailed = !opened;
@@ -416,7 +425,10 @@ namespace SettingsFile
 			if (::link(a_from.c_str(), a_to.c_str()) != 0) {
 				return errno != 0 ? errno : EIO;
 			}
-			::unlink(a_from.c_str());
+			if (::unlink(a_from.c_str()) != 0) {
+				// the new file is in place: only its staging name is left over, so this is no failed write
+				std::fprintf(stderr, "the staging file %s could not be removed\n", a_from.c_str());
+			}
 #endif
 			return 0;
 		}
@@ -454,7 +466,8 @@ namespace SettingsFile
 			opened = Detail::OpenNew(file, temp, a_lineEnds);
 		}
 		if (opened != 0 || !file) {
-			return opened != 0 ? opened : EIO;
+			// EEXIST says a_path itself is there: every staging name taken is another cause
+			return opened == EEXIST ? EBUSY : (opened != 0 ? opened : EIO);
 		}
 		errno = 0;
 		const bool whole = std::fwrite(a_text.data(), 1, a_text.size(), file) == a_text.size();
@@ -478,6 +491,24 @@ namespace SettingsFile
 			std::filesystem::remove(temp, ec);
 		}
 		return cause;
+	}
+
+	// a menu's save of a settings file. a_fresh: this session's read found no file there (a first start), so one there by now was made by
+	// someone else since and was never read: it is kept, and the save refused with EEXIST. The first save that lands ends that
+	[[nodiscard]] inline int Save(const std::filesystem::path& a_path, std::string_view a_text, std::atomic_bool& a_fresh)
+	{
+		const int cause = WriteText(a_path, a_text, true, !a_fresh.load(std::memory_order_relaxed));
+		if (cause == 0) {
+			a_fresh.store(false, std::memory_order_relaxed);
+		}
+		return cause;
+	}
+
+	// the same from the stream the text was written into: one that ran out of memory keeps that to itself and holds only a part, and a part is
+	// never saved as the whole file
+	[[nodiscard]] inline int Save(const std::filesystem::path& a_path, const std::ostringstream& a_text, std::atomic_bool& a_fresh)
+	{
+		return a_text ? Save(a_path, a_text.view(), a_fresh) : ENOMEM;
 	}
 
 	// a cause WriteText gave, in words for the log

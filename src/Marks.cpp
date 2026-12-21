@@ -12,8 +12,8 @@
 //     Shock has no hazard model in the game: its mark crackles with our own shock sparks, played again every half second
 //     where it lies (PlaySparksAt). Nothing new is made - no form, no plugin file.
 //   - THE HURT ("Marks hurt", on by default): every tick each mark hurts every actor in its reach who is hostile to the player,
-//     not the player's teammate or summon and not dead - as the player's damage (the kill and the hit are the player's), its
-//     fire, frost or shock resistance taken off.
+//     not the player's teammate or summon and not dead, its fire, frost or shock resistance taken off. The kill is nobody's, or the
+//     player's with MarkKillCredit in the Advanced Settings file.
 
 #include "ClashShared.h"
 #include "Marks.h"
@@ -278,8 +278,12 @@ namespace Plugin
 					}
 					const float hurt = Marks::Hurt(a_s.markHurtPerSecond, a_r.tick, a_surge, av->GetActorValue(resistAv));
 					if (hurt > 0.0f) {
-						// the player as the attacker: the kill and the hit are hers; the tuned numbers kept (no difficulty scaling)
-						a->DoDamage(hurt, a_player, true);
+						if (a_s.markKillCredit) {
+							// the player as the attacker, the tuned numbers kept (no difficulty scaling)
+							a->DoDamage(hurt, a_player, true);
+						} else {
+							av->DamageActorValue(RE::ActorValue::kHealth, hurt);
+						}
 						++gHurt;
 						// asked again before another mark hurts it: this hurt may have killed it
 						hurtable[i] = -1;

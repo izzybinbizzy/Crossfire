@@ -306,7 +306,7 @@ namespace Crossfire
 				if (a_savedAt && gSavedRev != *a_savedAt) {
 					return false;
 				}
-				// two reloads' tasks may run out of the order their files were read in: the older read is dropped
+				// two reloads may be handed over out of the order their files were read in: the older read is dropped
 				if (a_seq < gTakenSeq) {
 					return false;
 				}
@@ -373,13 +373,9 @@ namespace Crossfire
 		// both the file and the live copy take a change only when it is newer than the one they hold
 		void Hand(Core::Config a_config, bool a_save, std::uint64_t a_gen)
 		{
-			auto* tasks = SKSE::GetTaskInterface();
-			if (!tasks) {
-				return;
-			}
 			// the file is written here, on the thread that changed it: the menu's copy holds every value the main thread takes
 			// (TakeSettings keeps only the rules, which the file's own rule sections carry over), so no disk work is done in the
-			// main thread's task
+			// main thread's pass
 			// the caller holds gSaving when a_save
 			if (a_save) {
 				static std::uint64_t saved = 0;
@@ -388,9 +384,8 @@ namespace Crossfire
 					saved = a_gen;
 				}
 			}
-			tasks->AddTask([config = std::move(a_config), a_gen]() {
+			NextPass([config = std::move(a_config), a_gen]() {
 				Safe::Guarded("the clash settings taken", [&] {
-					NoteTask();
 					if (a_gen < gLiveGen) {
 						return;
 					}
@@ -399,7 +394,6 @@ namespace Crossfire
 					TakeSettings(gLive, config);
 					Publish();
 					ClearInfo();  // a breath shout's spray is priced from ShoutStrength when first seen
-					Wake();
 					if (wasOn != gLive.enabled) {
 						SKSE::log::info("turned {}", gLive.enabled ? "on" : "off");
 					}
@@ -499,10 +493,6 @@ namespace Crossfire
 
 	void ReloadSoon()
 	{
-		auto* tasks = SKSE::GetTaskInterface();
-		if (!tasks) {
-			return;
-		}
 		// the disk work here, on the menu's or DevBench's thread; the main thread only takes what was read - unless a menu change was
 		// made after the read, which the reload would otherwise throw away
 		std::uint64_t         at = 0;
@@ -522,14 +512,12 @@ namespace Crossfire
 		if (!loaded) {
 			return;
 		}
-		tasks->AddTask([loaded = std::move(*loaded), at, seq, savedAt]() mutable {
+		NextPass([loaded = std::move(*loaded), at, seq, savedAt]() mutable {
 			Safe::Guarded("the clash settings reloaded", [&] {
-				NoteTask();
 				if (!Take(std::move(loaded), at, seq, savedAt)) {
 					SKSE::log::info("settings reload skipped: a menu change, a save or a newer read came after it was read");
 					return;
 				}
-				Wake();
 				SKSE::log::info("settings reloaded from the menu");
 			});
 		});

@@ -8,7 +8,6 @@
 #include "HandFactor.h"
 #include "SettingsText.h"
 #include "AdvancedSettingsChecks.h"
-#include "FloorLightChecks.h"
 #include "Po3TweaksChecks.h"
 #include "SettingsFileChecks.h"
 #include "ShaderTextChecks.h"
@@ -1404,6 +1403,7 @@ namespace
 		CHECK(Plugin::SettingsText::Apply(s, "MarkMax", 99) && s.markMax == 20);
 		CHECK(Plugin::SettingsText::Apply(s, "MarkSeconds", 1) && Near(s.markSeconds, 2.0f));
 		CHECK(Plugin::SettingsText::Apply(s, "MarkHurtPerSecond", -3) && Near(s.markHurtPerSecond, 0.0f));
+		CHECK(!Plugin::Settings{}.markKillCredit && Plugin::SettingsText::Apply(s, "MarkKillCredit", 1) && s.markKillCredit);
 		CHECK(Plugin::SettingsText::Apply(s, "markhurt", 0) && !s.markHurt);
 	}
 
@@ -1608,7 +1608,6 @@ int main(int argc, char** argv)
 	SettingsFiles();
 	Overcharge();
 	ScorchMarks();
-	FloorLightChecks::Run(Check);
 	Po3TweaksChecks::Run(Check);
 	SettingsFileChecks::Run(Check);  // the reader of Crossfire.ini and the clash files: a file there but unreadable is never "no file"
 	ShaderTextChecks::Run(Check);    // the lighting reader's shader, feature file and Community Shaders log readers

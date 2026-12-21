@@ -57,7 +57,7 @@ namespace AdvancedLayout
 		{ "Damage Bonus", "The damage bonus Heat and Surge give spells." },
 		{ "Hand and Hit Lights", "How the hand lights grow and how bright a hit's afterglow is." },
 		{ "Spell Growth", "How much spells grow with the Surge bar and act wild when hot." },
-		{ "Scorch and Frost Marks", "The marks Overheating fire and frost spells leave on the ground." },
+		{ "Scorch, Frost and Shock Marks", "The marks Overheating fire, frost and shock spells leave on the ground." },
 		{ "Performance Preset", "Which effects the menu's Performance visual preset turns off: 1 off." },
 	} };
 
@@ -134,12 +134,13 @@ namespace AdvancedLayout
 		const std::string  bar = "; " + std::string(kWidth - 2, '=');
 		const std::string  rule = "; " + std::string(kWidth - 2, '-');
 		std::ostringstream t;
+		t.exceptions(std::ios::badbit);  // a lack of memory throws, never a part of the file taken for the whole
 		t << bar << "\n"
 		  << ";  " << a_mod << " - Advanced Settings (file version " << a_version << ")\n"
 		  << bar << "\n";
 		if (a_liveReload) {
 			t << ";  Fine values the in-game menu does not show. The game reads this file by\n"
-			  << ";  itself when it starts; the menu can read it again while you play.\n";
+			  << ";  itself when it starts; the menu can read it again during play.\n";
 		} else {
 			t << ";  Fine values the in-game menu does not show. The game reads this file once,\n"
 			  << ";  when it starts.\n";
@@ -155,7 +156,11 @@ namespace AdvancedLayout
 		  << ";  there too.\n";
 		for (std::string_view note = a_resetNote; !note.empty();) {
 			const auto cut = note.find('\n');
-			t << ";  " << note.substr(0, cut) << "\n";
+			auto       line = note.substr(0, cut);
+			if (cut != std::string_view::npos && line.ends_with('\r')) {
+				line.remove_suffix(1);  // a line end written as CR LF is one line end
+			}
+			t << ";  " << line << "\n";
 			note = cut == std::string_view::npos ? std::string_view{} : note.substr(cut + 1);
 		}
 		t << ";\n"

@@ -712,6 +712,21 @@ namespace Crossfire
 
 	void Wake() noexcept { Plugin::gArmed.fetch_or(Plugin::kClashesWoken, std::memory_order_relaxed); }
 
+	namespace
+	{
+		std::mutex                         gNextLock;
+		std::vector<std::function<void()>> gNext;  // gNextLock
+	}
+
+	void NextPass(std::function<void()> a_work)
+	{
+		{
+			std::scoped_lock lock(gNextLock);
+			gNext.push_back(std::move(a_work));
+		}
+		Wake();
+	}
+
 	void NoteGroundHit(RE::Projectile* a_projectile, const RE::Projectile::ImpactData* a_impact)
 	{
 		// null: the game added no impact; the player's spells only (her handle as the pass last read it - a projectile of hers
@@ -747,6 +762,14 @@ namespace Crossfire
 		if ((Plugin::gArmed.fetch_and(~std::uint32_t{ Plugin::kClashesWoken }, std::memory_order_relaxed) & Plugin::kClashesWoken) != 0) {
 			gQuietFor = 0.0f;
 			gLightsOnly = false;
+			std::vector<std::function<void()>> handed;
+			{
+				std::scoped_lock lock(gNextLock);
+				handed.swap(gNext);
+			}
+			for (const auto& work : handed) {
+				work();
+			}
 		}
 		gPassFrames.fetch_add(1, std::memory_order_relaxed);
 		gFlying = false;
@@ -1254,7 +1277,6 @@ namespace Crossfire
 				look = static_cast<Core::Look>(l);
 			}
 		}
-		auto* tasks = SKSE::GetTaskInterface();
 		// the art is looked up at data load: until then (and for a look or pair with no mesh) there is nothing to show
 		const float size = std::isfinite(a_size) && a_size > 0.0f ? std::clamp(a_size, 0.25f, 4.0f) : 1.0f;
 		if (!look) {
@@ -1263,16 +1285,15 @@ namespace Crossfire
 		if (!ClashArtReady()) {
 			return "the designs are not looked up yet (they are at data load)";
 		}
-		if (!tasks || !std::isfinite(a_ahead) || !std::isfinite(a_up)) {
-			return "no task interface, or ahead / up is not a number";
+		if (!std::isfinite(a_ahead) || !std::isfinite(a_up)) {
+			return "ahead / up is not a number";
 		}
 		if (!(a_pair.empty() ? ClashArt(*look) : PairArtFor(*look, a_pair, a_pair == "Resonance"))) {
 			return a_pair.empty() ? "no design mesh for the look '" + std::string(a_look) + "'" :
 			                        "no design mesh for the pair '" + std::string(a_pair) + "' of '" + std::string(a_look) + "'";
 		}
-		tasks->AddTask([look = *look, pair = std::string(a_pair), a_color, a_ahead, a_up, size]() {
+		NextPass([look = *look, pair = std::string(a_pair), a_color, a_ahead, a_up, size]() {
 			Safe::Guarded("a design shown for DevBench", [&] {
-				NoteTask();
 				auto* player = RE::PlayerCharacter::GetSingleton();
 				if (!player) {
 					return;

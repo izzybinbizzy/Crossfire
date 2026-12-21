@@ -16,7 +16,7 @@ namespace ShaderTextChecks
 	using Check = void (*)(bool a_ok, const char* a_what, int a_line);
 
 	// the checks one Run makes (raise it when checks are added)
-	inline constexpr int kCount = 50;
+	inline constexpr int kCount = 74;
 
 #define SHADERTEXT_CHECK(...) a_check((__VA_ARGS__), #__VA_ARGS__, __LINE__)
 
@@ -45,6 +45,9 @@ namespace ShaderTextChecks
 		SHADERTEXT_CHECK(Holds("// note \\\n#if 0\nInverseSquare\n#endif\n", kWord));
 		SHADERTEXT_CHECK(Holds("// note \\\r\n#if 0\r\nInverseSquare\r\n#endif\r\n", kWord));
 		SHADERTEXT_CHECK(Holds("#if 0 \\\n|| 1\nInverseSquare\n#endif\n", kWord));
+		// brackets round a number, however many, are the number; two bracketed numbers are an expression
+		SHADERTEXT_CHECK(!Holds("#if ((0))\nInverseSquare\n#endif\n", kWord) && !Holds("#if ( (0) )\nInverseSquare\n#endif\n", kWord));
+		SHADERTEXT_CHECK(Holds("#if (0) || (1)\nInverseSquare\n#endif\n", kWord) && Holds("#if ((1))\nInverseSquare\n#endif\n", kWord));
 		// a UTF-8 byte order mark before the first line leaves its #if a directive
 		SHADERTEXT_CHECK(!Holds("\xEF\xBB\xBF#if 0\nInverseSquare\n#endif\n", kWord));
 		// a // inside a quoted literal opens no comment
@@ -62,6 +65,11 @@ namespace ShaderTextChecks
 		SHADERTEXT_CHECK(!Holds("#if 0X00u\nInverseSquare\n#endif\n", kWord));
 		SHADERTEXT_CHECK(!Holds("#if 0x1\nx\n#else\nInverseSquare\n#endif\n", kWord));
 		SHADERTEXT_CHECK(Holds("#if 0x\nInverseSquare\n#endif\n", kWord));
+		// brackets: round the number in any depth, apart, or not as many on both sides
+		SHADERTEXT_CHECK(!Holds("#if ( ( 0 ) )\nInverseSquare\n#endif\n", kWord));
+		SHADERTEXT_CHECK(Holds("#if (0) || (1)\nInverseSquare\n#endif\n", kWord));
+		SHADERTEXT_CHECK(Holds("#if ((0)\nInverseSquare\n#endif\n", kWord) && Holds("#if ()\nInverseSquare\n#endif\n", kWord));
+		SHADERTEXT_CHECK(!Holds("#if " + std::string(200000, '(') + "0" + std::string(200000, ')') + "\nInverseSquare\n#endif\n", kWord));
 		SHADERTEXT_CHECK(Holds("#if 1L\nInverseSquare\n#endif\n", kWord));
 		// an #include names a file, not the code's identifiers; the code beside it still counts
 		SHADERTEXT_CHECK(!Holds("#include <InverseSquare.hlsli>\n", kWord));
@@ -78,6 +86,7 @@ namespace ShaderTextChecks
 		// an add-on that only pulls its code in has code; a guard-only stub, an #undef and comments have none; an #undef names nothing
 		using ShaderText::HasCode;
 		SHADERTEXT_CHECK(HasCode("#include \"InverseSquareLighting/Implementation.hlsli\"\n"));
+		SHADERTEXT_CHECK(!HasCode("#include_disabled \"InverseSquareLighting/Implementation.hlsli\"\n"));
 		SHADERTEXT_CHECK(!HasCode("#ifndef ISL_H\n#define ISL_H\n#endif\n"));
 		SHADERTEXT_CHECK(!HasCode("// nothing here\n#undef InverseSquare\n"));
 		SHADERTEXT_CHECK(HasCode("float a = 1;\n"));
@@ -93,6 +102,7 @@ namespace ShaderTextChecks
 		SHADERTEXT_CHECK(!ShaderText::FeatureIniLoads("") && !ShaderText::FeatureIniLoads("[Info]\nVersion =\n") &&
 						 !ShaderText::FeatureIniLoads("[Other]\nVersion = 1-1\n") && !ShaderText::FeatureIniLoads("[Info]\n; Version = 1-1\n"));
 		SHADERTEXT_CHECK(ShaderText::FeatureIniLoads("[Other]\nVersion = 1\n[Info]\nName = x\nVersion = 3-1\n"));
+		SHADERTEXT_CHECK(ShaderText::FeatureIniLoads("[Info]\rVersion=1-1-0\r") && !ShaderText::FeatureIniLoads("[Info]\rVersion=1-0-0\r"));
 		// a Version given twice: the last one is read, as SimpleIni keeps it - in one [Info] or across two
 		SHADERTEXT_CHECK(ShaderText::FeatureIniLoads("[Info]\nVersion = 1-0-0\nVersion = 1-1-0\n") &&
 						 !ShaderText::FeatureIniLoads("[Info]\nVersion = 1-1-0\n[Other]\nx = 1\n[Info]\nVersion = 1-0-0\n"));
@@ -106,6 +116,36 @@ namespace ShaderTextChecks
 		SHADERTEXT_CHECK(ShaderText::AddOnLoadedPerLog("[info] InverseSquareLighting.ini failed to load, feature disabled\n") == std::optional<bool>(false));
 		SHADERTEXT_CHECK(ShaderText::AddOnLoadedPerLog("[info] Loading Feature: 'LightLimitFix'\n[info] LightLimitFix.ini 1-0 successfully loaded\n") ==
 						 std::optional<bool>(false));
+		// the same lines in a log cut at its start settle nothing: the add-on's line may come later
+		SHADERTEXT_CHECK(!ShaderText::AddOnLoadedPerLog("[info] Loading Feature: 'LightLimitFix'\n", true).has_value() &&
+						 ShaderText::AddOnLoadedPerLog("[info] InverseSquareLighting.ini 1-1-0 successfully loaded\n", true) == std::optional<bool>(true));
+		// a plain number behind a ! is its opposite, in brackets too; a name behind one, or more than the number, stays a maybe
+		SHADERTEXT_CHECK(!Holds("#if !1\nInverseSquare\n#endif\n", kWord) && !Holds("#if !(1)\nInverseSquare\n#endif\n", kWord) &&
+						 !Holds("#if (!1)\nInverseSquare\n#endif\n", kWord));
+		SHADERTEXT_CHECK(Holds("#if !0\nInverseSquare\n#else\ny\n#endif\n", kWord) && !Holds("#if !0\ny\n#else\nInverseSquare\n#endif\n", kWord));
+		SHADERTEXT_CHECK(Holds("#if !1 || defined(X)\nInverseSquare\n#endif\n", kWord) && Holds("#if (!1) || (1)\nInverseSquare\n#endif\n", kWord) &&
+						 Holds("#if !VR\nInverseSquare\n#endif\n", kWord));
+		// ... however many of them stand there
+		SHADERTEXT_CHECK(!Holds("#if !!!1\nInverseSquare\n#endif\n", kWord) && Holds("#if !(!(1))\nInverseSquare\n#endif\n", kWord));
+		SHADERTEXT_CHECK(!Holds("#if " + std::string(200000, '!') + "0\nInverseSquare\n#endif\n", kWord));
+		// a macro's own parameter is none of its names; the name in its body is
+		SHADERTEXT_CHECK(!Holds("#define TEST(InverseSquare) InverseSquare\nfloat a = TEST(1);\n", kWord) &&
+						 !Holds("#define TEST(a, InverseSquare) (a * InverseSquare)\n", kWord));
+		SHADERTEXT_CHECK(Holds("#define TEST(flags) (flags & LightFlags::InverseSquare)\n", kWord) && Holds("#define TEST LightFlags::InverseSquare\n", kWord));
+		// the log's own refusal of a feature, and only that
+		SHADERTEXT_CHECK(ShaderText::RefusedPerLog("[warn] LightLimitFix 0-0-0 is too old, major version incompatibility detected\n", "LightLimitFix") &&
+						 ShaderText::RefusedPerLog("[info] LightLimitFix.ini failed to load, feature disabled\n", "LightLimitFix"));
+		SHADERTEXT_CHECK(ShaderText::RefusedPerLog("[warn] The LightLimitFix.ini file is missing. This feature is not installed!\n", "LightLimitFix"));
+		SHADERTEXT_CHECK(!ShaderText::RefusedPerLog("[info] LightLimitFix.ini 3-0-0 successfully loaded\n", "LightLimitFix") &&
+						 !ShaderText::RefusedPerLog("[info] Loading Feature: 'LightLimitFix'\n", "LightLimitFix"));
+		SHADERTEXT_CHECK(!ShaderText::RefusedPerLog("[warn] InverseSquareLighting 1-0-0 is too old\n", "LightLimitFix") && !ShaderText::RefusedPerLog("", "LightLimitFix"));
+		// a longer name is another feature, on either side, refused or loaded; the name itself still counts behind it
+		SHADERTEXT_CHECK(!ShaderText::RefusedPerLog("[info] LightLimitFixFoo.ini failed to load\n[warn] MyLightLimitFix 0-0-0 is too old\n", "LightLimitFix"));
+		SHADERTEXT_CHECK(ShaderText::RefusedPerLog("[info] LightLimitFixFoo.ini 1-0-0 successfully loaded\n[info] LightLimitFixFoo: LightLimitFix.ini failed to load\n", "LightLimitFix"));
+		SHADERTEXT_CHECK(!ShaderText::AddOnLoadedPerLog("[info] MyInverseSquareLighting.ini 1-1-0 successfully loaded\n").has_value());
+		// another feature's own line
+		SHADERTEXT_CHECK(ShaderText::AddOnLoadedPerLog("[info] LightLimitFix.ini 3-0-0 successfully loaded\n", false, "LightLimitFix") == std::optional<bool>(true) &&
+						 ShaderText::AddOnLoadedPerLog("[info] InverseSquareLighting.ini 1-1-0 successfully loaded\n", false, "LightLimitFix") != std::optional<bool>(true));
 		SHADERTEXT_CHECK(!ShaderText::AddOnLoadedPerLog("").has_value() && !ShaderText::AddOnLoadedPerLog("[warn] something else\n").has_value());
 	}
 

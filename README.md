@@ -31,8 +31,8 @@ both destroyed, sender the first's shooter) and `Crossfire_Struggle` (strArg "be
 
 ## Requires
 SKSE, Address Library for SKSE Plugins and powerofthree's Tweaks (the record names the clash designs read); SKSE Menu
-Framework for the menu. TrueHUD (the bar) and Reticle Arcs (the arcs) are optional. It carries the Floor Light Fix
-(`src/FloorLight*`): a light leaving the scene no longer stays on the floors it lit.
+Framework for the menu. TrueHUD (the bar) and Reticle Arcs (the arcs) are optional. Engine Fixes NG 7.17.0 or newer is
+recommended: it takes a light that leaves the scene off the floors it lit.
 
 ## Settings
 SKSE Menu Framework > Crossfire (every part on or off, the preset), saved to

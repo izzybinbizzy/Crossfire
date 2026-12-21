@@ -4,7 +4,7 @@
 //
 // Two pages in Crossfire's section of SKSE Menu Framework: Clashes and Spell struggles - switches, and a slider where
 // a player tunes by feel; every other number lives in Crossfire Clashes.ini, which the menu writes whole. The menu
-// draws off the game's main thread, so it works on a copy of the settings (MenuCopy) and hands each change over as a task on
+// draws off the game's main thread, so it works on a copy of the settings (MenuCopy) and hands each change over to the next pass on
 // the main thread (Submit). The reaction table is shown, not edited: it lives in Crossfire Clash Rules.ini, which a
 // patch can add to.
 

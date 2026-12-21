@@ -7,7 +7,7 @@
 // Light Limit Fix reads the first two words of every light's runtime data as its flags and cutoff whatever shader files lie
 // in the folder, so the words are written whenever CommunityShaders.dll is loaded (Bottled Shaders keeps the name) and never
 // otherwise - its shader files alone are a leftover, and those words on a Vanilla / ENB light land in its ambient color.
-// Inverse square is drawn only where a shader carries it: without one every light is linear, and the words say Initialised alone.
+// Inverse square is drawn only where a shader carries it: without one the words leave it out.
 
 #pragma once
 
@@ -22,6 +22,9 @@ namespace LightWords
 	inline constexpr const char* kClash = "CrossfireClashLight";  // ClashLights.cpp's: the clash designs' and the afterglows'
 
 	inline constexpr std::uint32_t kInverseSquare = 1u << 10, kInitialised = 1u << 8;
+	// the light's color is what it is drawn at, as Light Placer marks its own (LIGHT_FLAGS::Linear, powerof3): without it Open Shaders'
+	// Linear Lighting takes the color for a gamma one and deepens it
+	inline constexpr std::uint32_t kLinear = 1u << 11;
 	inline constexpr float         kK = HandFactor::kIslK;  // cutoff = 4 K fade / (reach^2 + K/2 size^2): HandFactor::CutoffFor
 	inline constexpr float         kSize = 1.414f;          // the light's size, carried in its radius' z
 
@@ -41,7 +44,7 @@ namespace LightWords
 	{
 		const float                        cutoff = HandFactor::CutoffFor(a_fade, a_reach, kSize);
 		const bool                         drawn = InverseSquareDrawn();
-		const std::array<std::uint32_t, 2> words{ drawn ? kInverseSquare | kInitialised : kInitialised, drawn ? std::bit_cast<std::uint32_t>(cutoff) : 0u };
+		const std::array<std::uint32_t, 2> words{ kInitialised | kLinear | (drawn ? kInverseSquare : 0u), drawn ? std::bit_cast<std::uint32_t>(cutoff) : 0u };
 		std::memcpy(reinterpret_cast<std::byte*>(&a_light->GetLightRuntimeData()), words.data(), sizeof(words));
 		a_light->GetLightRuntimeData().ambient.blue = 0.0f;
 	}

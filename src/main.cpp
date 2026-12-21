@@ -49,14 +49,13 @@
 //   SHARED WORD FOR WORD with our other plugins (Tools\Shared Plugin Code\shared.json lists them; each header names its master):
 //                   MenuStyle.h, Translation.h / TranslationText.h, RuntimeGuard.h, FrameCost.h, SceneTakeOff.h, GameLighting.h,
 //                   SettingsFile.h, AdvancedSettings.h / AdvancedSettingsChecks.h / AdvancedLayout.h, Po3Tweaks*.h, DevBenchGlue.h
-//   FloorLight*     the Floor Light Fix (shared): a light leaving the scene is taken off the floors it lit first; the first of
-//                   the author's mods to load puts it in, the rest stand down
+//                   EngineFixesCheck.h (a log line on Engine Fixes NG, which takes a removed light off the floors it lit)
 //   DevBenchAPI.*, SKSEMenuFramework.h, TrueDirectionalMovementAPI.h, TrueHUDAPI.h, ReticleArcsAPI.h  other authors'
 //                   headers, copied unchanged (their licenses beside them; TDM's and TrueHUD's are GPL-3.0, as this plugin)
 
 #include "Plugin.h"
 #include "ClashShared.h"
-#include "FloorLightFix.h"
+#include "EngineFixesCheck.h"
 #include "Guarded.h"
 #include "Po3Tweaks.h"
 #include "RuntimeGuard.h"
@@ -84,7 +83,6 @@ namespace
 				return;
 			}
 			const auto start = std::chrono::steady_clock::now();
-			Crossfire::InPass(true);
 			if (meters) {
 				Guarded("the meters", [&] { Plugin::Frame(a_delta); });
 			}
@@ -94,7 +92,6 @@ namespace
 				const ::FrameCost::Scope cost{ 5, "the clashes and spell struggles" };
 				Guarded("the clashes", [&] { Crossfire::Update(a_delta); });
 			}
-			Crossfire::InPass(false);
 			Plugin::NoteFrameCost(std::chrono::duration<float, std::micro>(std::chrono::steady_clock::now() - start).count());
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -271,15 +268,12 @@ namespace
 		{
 			Guarded("a loading screen", [&] {
 				if (a_event && !a_event->opening && std::string_view(a_event->menuName.c_str()) == RE::LoadingMenu::MENU_NAME) {
-					if (auto* tasks = SKSE::GetTaskInterface()) {
-						tasks->AddTask([]() {
-							Guarded("a loading screen ended", [] {
-								Crossfire::NoteTask();
-								Plugin::RenewHandGlow();
-								Crossfire::ClearLights();
-							});
+					Crossfire::NextPass([] {
+						Guarded("a loading screen ended", [] {
+							Plugin::RenewHandGlow();
+							Crossfire::ClearLights();
 						});
-					}
+					});
 				}
 			});
 			return RE::BSEventNotifyControl::kContinue;
@@ -476,10 +470,12 @@ namespace
 				}
 				return;
 			}
-			// a press in a pausing menu (the console, the map) would fire Surge as the menu closes
-			auto*      ui = RE::UI::GetSingleton();
-			const auto s = Plugin::Config();
-			if (!ui || ui->GameIsPaused() || !s.enabled || s.tuning.mode != Heat::SurgeMode::kKey || code != s.surgeKey) {
+			// a press in a pausing menu (the console, the map) would fire Surge as the menu closes, and one in a text box is typing
+			auto*       ui = RE::UI::GetSingleton();
+			const auto* controls = RE::ControlMap::GetSingleton();
+			const auto  s = Plugin::Config();
+			if (!ui || ui->GameIsPaused() || (controls && controls->GetRuntimeData().textEntryCount > 0) || !s.enabled ||
+				s.tuning.mode != Heat::SurgeMode::kKey || code != s.surgeKey) {
 				return;
 			}
 			held = code;
@@ -673,21 +669,12 @@ namespace Plugin
 
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
-	// the trampoline holds only the shared Floor Light Fix's call hooks (every hook of ours is a vtable slot): AE 2 x 14, 1.5.97 its
-	// drain call alone, VR none; a new call hook adds its own 14 bytes here (trampoline check.py counts them)
-	SKSE::InitInfo info{};
-	const bool     vr = REL::Module::IsVR();
-	const bool     ae = REL::Module::IsAE();
-	info.trampoline = !vr;
-	info.trampolineSize = vr ? 0 : ae ? FloorLightFix::kTrampolineBytes :
-	                                    FloorLightFix::kTrampolineBytesSE;
-	SKSE::Init(a_skse, info);
+	// no trampoline: every hook is a vtable slot; a call hook would ask SKSE for its 14 bytes here (trampoline check.py counts them)
+	SKSE::Init(a_skse);
 	// the wrong game: loaded but idle - a false here makes SKSE add its own "exit game?" box over the guard's
 	if (!RuntimeGuard::RightGame("Crossfire", "Crossfire", "Crossfire - VR")) {
 		return true;
 	}
-	// a light leaving the scene no longer stays on the floors it lit; the first of the author's mods to load hooks it, the rest stand down
-	FloorLightFix::Install();
 	SKSE::log::info("Crossfire {} loading", SKSE::PluginDeclaration::GetSingleton()->GetVersion().string());
 	SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
 		if (!a_msg) {
@@ -696,6 +683,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 		Guarded("SKSE's message", [&] {
 			switch (a_msg->type) {
 			case SKSE::MessagingInterface::kPostLoad:
+				EngineFixesCheck::Judge("Crossfire");
 				Crossfire::FindTdm();
 				Plugin::FindTrueHud();
 				Plugin::RegisterArcBar();  // Reticle Arcs takes add-on bars now or never

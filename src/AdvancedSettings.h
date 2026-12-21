@@ -13,6 +13,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cerrno>
 #include <array>
 #include <limits>
 #include <cctype>
@@ -95,6 +96,20 @@ namespace AdvancedSettings
 			return out;
 		}
 
+		// a float as the number the file writes it as: 0.1f is 0.1, not 0.10000000149; a whole one is written in full
+		[[nodiscard]] inline double AsWritten(float a_v, bool a_whole) noexcept
+		{
+			if (a_whole) {
+				return std::round(static_cast<double>(a_v));
+			}
+			char   text[64]{};
+			double out = a_v;
+			if (const auto made = std::to_chars(text, text + sizeof(text), a_v); made.ec == std::errc{}) {
+				static_cast<void>(std::from_chars(text, made.ptr, out));
+			}
+			return out;
+		}
+
 		// a number as a warning shows it: the file's own way (AdvancedLayout::Number)
 		[[nodiscard]] inline std::string Shown(float a_v, bool a_whole) { return AdvancedLayout::Number(a_v, a_whole); }
 
@@ -118,8 +133,6 @@ namespace AdvancedSettings
 			return row.back();
 		}
 
-		// a key that is no setting, named; with the setting it is most likely a misspelling of (a few letters off, the nearer section first)
-		// when exactly one is nearest
 		// a text quoted from the file, cut to kMostQuoted bytes at the end of a whole UTF-8 letter (never inside one)
 		[[nodiscard]] inline std::string Quoted(std::string_view a_text)
 		{
@@ -172,6 +185,28 @@ namespace AdvancedSettings
 			return -kTenCap;
 		}
 
+		// a number that reads as a limit, as it was written against that limit: below 0 under it, 0 the limit itself, above 0 over it (a limit
+		// other than 0, so both have the same sign)
+		[[nodiscard]] inline int AgainstLimit(std::string_view a_number, float a_limit, bool a_whole = false)
+		{
+			const std::string limit = AdvancedLayout::Number(a_limit, a_whole);
+			const auto        digits = [](std::string_view a_n) {
+				std::string out;
+				for (const char c : a_n.substr(0, a_n.find_first_of("eE"))) {
+					if (c >= '0' && c <= '9' && !(out.empty() && c == '0')) {
+						out += c;
+					}
+				}
+				out.erase(out.find_last_not_of('0') + 1);
+				return out;
+			};
+			const auto power = TenPower(a_number), limitPower = TenPower(limit);
+			const int  size = power != limitPower ? (power < limitPower ? -1 : 1) : digits(a_number).compare(digits(limit));
+			return a_limit < 0.0f ? -size : size;
+		}
+
+		// a key that is no setting, named; with the setting it is most likely a misspelling of (a few letters off, the nearer section first)
+		// when exactly one is nearest
 		[[nodiscard]] inline std::string NoSetting(std::string_view a_shownSection, std::string_view a_section, std::string_view a_key,
 			std::span<const Knob> a_knobs)
 		{
@@ -254,6 +289,7 @@ namespace AdvancedSettings
 			r.damaged = true;
 		}
 		std::vector<bool> seen(a_knobs.size(), false);
+		std::vector<bool> taken(a_knobs.size(), false);  // a number was read: a later line of the same key changes nothing
 		std::string       section, shownSection;
 		// past kMostWarnings lines one more says the rest are not named, so a file of nonsense cannot grow the list without end; once
 		// full, no warning is even made (room)
@@ -326,7 +362,7 @@ namespace AdvancedSettings
 				continue;
 			}
 			const auto& k = a_knobs[i];
-			if (seen[i]) {
+			if (taken[i]) {
 				if (room()) {
 					warn(std::format("[{}] {} is written twice; the first stays", k.section, k.key));
 				}
@@ -339,39 +375,55 @@ namespace AdvancedSettings
 			if (number.size() > 1 && number.front() == '+' && (std::isdigit(static_cast<unsigned char>(number[1])) != 0 || number[1] == '.')) {
 				number.remove_prefix(1);
 			}
-			float v = 0.0f;
-			auto [end, ec] = std::from_chars(number.data(), number.data() + number.size(), v);
-			// a number past the float range is held at the nearest limit, a tiny one is 0 (the file's notes: out of range is clamped);
+			// read in double, so the range is judged on the number as written: in float 32.000001 is 32
+			double wide = 0.0;
+			bool   underZero = false;  // a negative number too small for a double: 0 here, and still below a range that starts at 0
+			bool   overZero = false;   // ... a positive one, and a range that ends at 0
+			auto [end, ec] = std::from_chars(number.data(), number.data() + number.size(), wide);
+			// a number past the range is held at the nearest limit, a tiny one is 0 (the file's notes: out of range is clamped);
 			// which of the two it is comes from the whole number - its first digit's place and its exponent together
 			if (ec == std::errc::result_out_of_range && end == number.data() + number.size()) {
-				const bool      tiny = Detail::TenPower(number) < 0;
-				const bool      below = !number.empty() && number.front() == '-';
-				constexpr float kMost = std::numeric_limits<float>::max();
-				v = tiny ? 0.0f : (below ? -kMost : kMost);
+				const bool       tiny = Detail::TenPower(number) < 0;
+				const bool       below = !number.empty() && number.front() == '-';
+				constexpr double kMost = std::numeric_limits<double>::max();
+				wide = tiny ? 0.0 : (below ? -kMost : kMost);
+				underZero = tiny && below;
+				overZero = tiny && !below;
 				ec = std::errc{};
 			}
-			if (number.empty() || ec != std::errc{} || end != number.data() + number.size() || !std::isfinite(v)) {
+			if (number.empty() || ec != std::errc{} || end != number.data() + number.size() || !std::isfinite(wide)) {
 				if (room()) {
 					warn(std::format("[{}] {}={} is not a number; {} stays", k.section, k.key, Detail::Quoted(value), Detail::Shown(r.values[i], k.whole)));
 				}
+				r.complete = false;
 				continue;
 			}
 			// the range is judged on the value as written: one a whole knob would round back inside it (-0.25 for 0 to 2) is still clamped,
-			// and still the player's own line
-			const bool outside = v < k.lo || v > k.hi;
-			if (k.whole) {
-				v = std::round(v);
+			// and still the player's own line. A limit with no exact float (0.1) is taken as it is written
+			const double lo = Detail::AsWritten(k.lo, k.whole), hi = Detail::AsWritten(k.hi, k.whole);
+			const bool   outside = wide < lo || wide > hi || (underZero && lo >= 0.0) || (overZero && hi <= 0.0) || (wide == lo && lo != 0.0 && Detail::AgainstLimit(number, k.lo, k.whole) < 0) ||
+			                       (wide == hi && hi != 0.0 && Detail::AgainstLimit(number, k.hi, k.whole) > 0);
+			// rounded before it becomes a float, which could lift a value just under a half onto it
+			const double kept = std::clamp(wide, lo, hi);
+			double       rounded = k.whole ? std::round(kept) : kept;
+			// a number written a hair nearer to zero than a half reads as the half itself in double: the number as written decides
+			if (const auto half = static_cast<float>(kept); k.whole && kept == wide && static_cast<double>(half) == kept && std::abs(kept - std::trunc(kept)) == 0.5) {
+				const int side = Detail::AgainstLimit(number, half);
+				if (kept > 0.0 ? side < 0 : side > 0) {
+					rounded = std::trunc(kept);
+				}
 			}
-			if (outside || v < k.lo || v > k.hi) {
+			const float v = static_cast<float>(rounded);
+			if (outside) {
 				if (room()) {
 					warn(std::format("[{}] {}={} is outside {} to {}; clamped", k.section, k.key, Detail::Quoted(value), Detail::Shown(k.lo, k.whole),
 						Detail::Shown(k.hi, k.whole)));
 				}
-				v = std::clamp(v, k.lo, k.hi);
 				r.clamped.resize(a_knobs.size(), false);
 				r.clamped[i] = true;
 			}
 			r.values[i] = v;
+			taken[i] = true;
 			++r.read;
 		}
 		for (std::size_t i = 0; i < seen.size(); ++i) {
@@ -449,7 +501,14 @@ namespace AdvancedSettings
 		if (!a_in.eof() || a_in.bad()) {
 			return fail("could not be read to its end");
 		}
-		return ReadBytes(std::move(bytes), a_knobs, a_base);
+		// the judging and the parsing take memory of their own: a lack of it there fails the file the same way
+		try {
+			return ReadBytes(std::move(bytes), a_knobs, a_base);
+		} catch (const std::bad_alloc&) {
+			return fail("could not be read: there was not enough memory");
+		} catch (const std::length_error&) {
+			return fail("could not be read: there was not enough memory");
+		}
 	}
 
 	[[nodiscard]] inline Result Read(std::istream& a_in, std::span<const Knob> a_knobs)
@@ -552,7 +611,7 @@ namespace AdvancedSettings
 			if (a_path == main && !got.failed) {
 				for (const auto i : got.absent) {
 					const auto& k = a_knobs[i];
-					got.warnings.push_back(std::format("[{}] {} is not in the file; its default {} is used", k.section, k.key, Detail::Shown(k.def, k.whole)));
+					got.warnings.push_back(std::format("[{}] {} is not in the file; its default {} is used unless the Custom file sets it", k.section, k.key, Detail::Shown(k.def, k.whole)));
 				}
 			}
 			for (auto& w : got.warnings) {
@@ -583,8 +642,12 @@ namespace AdvancedSettings
 		if (!mainThere && !r.failed) {
 			std::error_code ec;
 			std::filesystem::create_directories(a_folder, ec);
-			if (const int cause = SettingsFile::WriteText(main, Text(a_title, a_knobs, r.values, a_resetNote, a_liveReload), false, false); cause != 0) {
-				r.warnings.push_back(std::format("{} could not be written ({})", main.string(), SettingsFile::Cause(cause)));
+			const int cause = SettingsFile::WriteText(main, Text(a_title, a_knobs, r.values, a_resetNote, a_liveReload), false, false);
+			if (cause != 0) {
+				readFile(main, r);  // one that appeared since the look counts this session too, whatever stopped ours
+				if (!mainThere && !r.failed) {
+					r.warnings.push_back(std::format("{} could not be written ({})", main.string(), SettingsFile::Cause(cause)));
+				}
 			} else {
 				a_wrote = true;
 			}
@@ -618,10 +681,14 @@ namespace AdvancedSettings
 			std::error_code ec;
 			const auto      main = MainPath(a_folder, a_title);
 			const auto      custom = CustomPath(a_folder, a_title);
-			if (!a_wrote && std::filesystem::exists(main, ec)) {
+			// there as readFile judges it: a link whose target is gone and a file that cannot be looked at count
+			const auto there = [&ec](const std::filesystem::path& a_path) {
+				return std::filesystem::exists(a_path, ec) || ec || std::filesystem::is_symlink(std::filesystem::symlink_status(a_path, ec));
+			};
+			if (!a_wrote && there(main)) {
 				r.unread.push_back(main.filename().string());
 			}
-			if (std::filesystem::exists(custom, ec)) {
+			if (there(custom)) {
 				r.unread.push_back(custom.filename().string());
 			}
 		} catch (...) {

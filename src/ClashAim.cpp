@@ -194,27 +194,6 @@ namespace Crossfire
 
 	bool OnMainThread() { return std::this_thread::get_id() == gMainThread; }
 
-	namespace
-	{
-		std::atomic_bool gInPass{ false };  // shared by two threads, so a global atomic: the main thread round our pass, a task
-	}
-
-	void InPass(bool a_in) noexcept { gInPass.store(a_in, std::memory_order_release); }
-
-	// SKSE 1.6.1170 drains its task queue in Main::Update (36564 +0xB9C) and in a job run through a table (39092 +0xBA, by
-	// 36588): a task of ours may run on that job's thread. One that does while our pass runs is counted apart
-	void NoteTask() noexcept
-	{
-		if (OnMainThread()) {
-			return;
-		}
-		auto& c = Counters();
-		c.tasksOffThread.fetch_add(1, std::memory_order_relaxed);
-		if (gInPass.load(std::memory_order_acquire)) {
-			c.tasksInPass.fetch_add(1, std::memory_order_relaxed);
-		}
-	}
-
 	void LockBeam(RE::Projectile* a_p)
 	{
 		if (!OnMainThread()) {

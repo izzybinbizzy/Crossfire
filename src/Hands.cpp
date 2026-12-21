@@ -417,20 +417,13 @@ namespace Plugin
 		struct HandLightMod
 		{
 			const wchar_t* dll;
-			const char*    file;
 			const char*    name;
 		};
-		static constexpr HandLightMod kMods[]{ { L"Illuminated.dll", "Illuminated.dll", "Illuminated" },
-			{ L"RELightSpellLightingNG.dll", "RELightSpellLightingNG.dll", "RELight" } };
+		static constexpr HandLightMod kMods[]{ { L"Illuminated.dll", "Illuminated" }, { L"RELightSpellLightingNG.dll", "RELight" } };
 		gOwnerCount = 0;
-		for (const auto& [dll, file, name] : kMods) {
+		for (const auto& [dll, name] : kMods) {
 			const auto module = ::GetModuleHandleW(dll);
 			if (!module) {
-				continue;
-			}
-			// the Illuminated Core Framework keeps the file name Illuminated.dll: a module with the Core's export is the Core, never the mod
-			if (::GetProcAddress(module, "IlluminatedCore_RequestPluginAPI")) {
-				SKSE::log::info("{} is the Illuminated Core Framework, not the {} mod: its hand lights are none of the mod's", file, name);
 				continue;
 			}
 			const auto setFactor = reinterpret_cast<SetFactorFn>(::GetProcAddress(module, "SetHandLightFactor"));
