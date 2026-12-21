@@ -241,21 +241,26 @@ namespace Plugin
 
 	void ClashFileSaved()
 	{
+		// the line could not be taken off the disk (Crossfire.ini held): any save of that file drops it, and each one of the clashes'
+		// tries again - left there, it would put the preset back over a later change at the next start
+		static std::atomic<bool> left{ false };
 		{
 			std::lock_guard lock(gLock);
-			if (gSettings.visualsToFinish == 0) {
+			if (gSettings.visualsToFinish == 0 && !left) {
 				return;
 			}
 			gSettings.visualsToFinish = 0;
 			gGen.fetch_add(1, std::memory_order_release);
 		}
 		SaveSettings();
+		left = SaveFailed();
 	}
 
 	void FinishVisualPreset()
 	{
 		const auto s = Config();
-		if (s.visualsToFinish == 0) {
+		// (a menu file no save may write over keeps its line: finished then, it would be finished again at every start)
+		if (s.visualsToFinish == 0 || MenuFileUnread()) {
 			return;
 		}
 		SKSE::log::info("settings: the Visual preset {} was saved in one of its two files only: the clashes' half follows", s.visualsToFinish == 2 ? "Performance" : "Full");
