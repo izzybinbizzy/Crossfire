@@ -235,11 +235,11 @@ namespace Plugin
 				static const char* const kNames[] = { TR_MARK("Full (the default)"), TR_MARK("Performance"), TR_MARK("Custom") };
 				int                      pick = now ? *now : 2;
 				if (Pick("Visual preset", &pick, kNames, 3) && pick < 2) {
-					// one operation with DevBench's (ApplyVisualPreset): the key loop below is skipped this frame, as for a preset
+					// one operation with DevBench's (ApplyVisualPreset, which saves both files): the key loop below is skipped this frame,
+					// as for a preset
 					ApplyVisualPreset(pick == 1, true);
 					s = Config();
 					presetTaken = true;
-					save = true;
 				}
 				Tip("Performance turns the costliest effects off together; the advanced settings file picks which.");
 			}

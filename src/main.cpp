@@ -641,6 +641,7 @@ namespace
 		SKSE::log::info("hooked the player update, each effect as it lands, each explosion / hazard as it is made, each art effect as it starts, each art model as it is copied, each projectile as it loads and hits; listening for spell casts, the player's hits, leaving combat, deaths, the player's 3D rebuilt and the Surge key");
 		// the clashes and spell struggles
 		Crossfire::LoadSettings();
+		Plugin::FinishVisualPreset();
 		Crossfire::Survey();
 		Crossfire::FindFearSpell();
 		Crossfire::FindStandInBursts();

@@ -225,11 +225,41 @@ namespace Plugin
 		{
 			std::lock_guard lock(gLock);
 			SettingsText::ApplyVisuals(gSettings, a_performance);
+			if (a_save) {
+				gSettings.visualsToFinish = a_performance ? 2 : 1;
+			}
 			gGen.fetch_add(1, std::memory_order_release);
 			clash = SettingsText::ClashVisuals(gSettings, a_performance);
 		}
 		WakeMeters();
-		Crossfire::SetVisuals(clash, a_save);
+		// this file first, saying the other is still to come; not saved, the other keeps what it held too: never half a preset on the disk
+		if (a_save) {
+			SaveSettings();
+		}
+		Crossfire::SetVisuals(clash, a_save && !SaveFailed() && !MenuFileUnread());
+	}
+
+	void ClashFileSaved()
+	{
+		{
+			std::lock_guard lock(gLock);
+			if (gSettings.visualsToFinish == 0) {
+				return;
+			}
+			gSettings.visualsToFinish = 0;
+			gGen.fetch_add(1, std::memory_order_release);
+		}
+		SaveSettings();
+	}
+
+	void FinishVisualPreset()
+	{
+		const auto s = Config();
+		if (s.visualsToFinish == 0) {
+			return;
+		}
+		SKSE::log::info("settings: the Visual preset {} was saved in one of its two files only: the clashes' half follows", s.visualsToFinish == 2 ? "Performance" : "Full");
+		Crossfire::SetVisuals(SettingsText::ClashVisuals(s, s.visualsToFinish == 2), true);
 	}
 
 	void LoadSettings()

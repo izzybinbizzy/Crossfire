@@ -392,6 +392,7 @@ namespace Crossfire
 				// marked saved only once written: a save refused while the file was held is tried again by the next hand-over
 				if (a_gen > saved && Safe::Guarded("the clash settings saved", false, [&a_config] { return Save(a_config); })) {
 					saved = a_gen;
+					Plugin::ClashFileSaved();
 				}
 			}
 			std::scoped_lock lock(gHandLock);

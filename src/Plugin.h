@@ -31,8 +31,10 @@ namespace Plugin
 	bool                        ApplySetting(std::string_view a_key, int a_value);
 	void                        ApplyPreset(std::size_t a_preset);  // SettingsText::kPresets
 	// Full or Performance (kVisuals) and the clashes' six, as one operation (a pick on the menu and one on DevBench never interleave);
-	// a_save: the clashes' file saved too (the menu's pick; DevBench's is not)
+	// a_save: both files saved (the menu's pick; DevBench's is not), Crossfire.ini first with a line saying the clashes' file is to follow
 	void ApplyVisualPreset(bool a_performance, bool a_save = false);
+	void ClashFileSaved();      // any thread: Crossfire Clashes.ini was written - that line goes again
+	void FinishVisualPreset();  // main thread, at data load after both loads: a pick a stop cut in half is finished
 	void LoadSettings();
 	bool ReloadAdvanced();  // the Advanced Settings file and the Custom file read again (a hand edit while the game runs)
 	void SaveSettings();

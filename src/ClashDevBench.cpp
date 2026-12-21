@@ -102,7 +102,7 @@ namespace Crossfire
 				if (const auto why = ShowDesign(look, pair, color, ahead, up, size); !why.empty()) {
 					return DevBenchGlue::Refusal(why);
 				}
-				return json{ { "ok", true }, { "look", look }, { "pair", pair }, { "queued", true }, { "note", "queued for the main thread; models (and tinted, when tinted) rising proves it played" } };
+				return json{ { "ok", true }, { "look", look }, { "pair", pair }, { "queued", true }, { "note", "queued for the main thread; models and tinted count every design shown, other clashes' too: only with nothing else playing is their rise this one" } };
 			}
 			if (action == "bar") {
 				if (!RequestBarPreview()) {

@@ -877,6 +877,17 @@ namespace
 		CHECK(r.taken == static_cast<int>(std::size(SettingsText::kMenuKeys)));
 		CHECK(menu.str().find("ChargeSpeed") == std::string::npos && menu.str().find("[Settings]\nEnabled=0\nPreset=2\n") != std::string::npos);
 		CHECK(advanced.find("Enabled") == std::string::npos && advanced.find("\n[Heat]\n") != std::string::npos);
+		// a Visual preset whose other file is still to be saved: one line more, read back, and none when there is nothing to finish
+		{
+			auto half = s;
+			half.visualsToFinish = 2;
+			std::stringstream out;
+			SettingsText::WriteMenu(out, half);
+			CHECK(out.str() == menu.str() + "VisualPresetToFinish=2\n");
+			Settings   again;
+			const auto read = SettingsText::Read(out, again);
+			CHECK(again.visualsToFinish == 2 && read.problems.empty() && !SettingsText::Apply(again, "VisualPresetToFinish", 1));
+		}
 		CHECK(advanced.find("; How fast Heat climbs, in percent. The Difficulty preset sets it unless a file changes it.\nHeatUp ") != std::string::npos);
 		CHECK(advanced.find("HeatUp          = 130   ; default 100 - range 25 to 300\n") != std::string::npos);  // each line explained
 		Settings           fromAdvanced;                                                                         // the advanced file's text through the menu's reader: nothing taken, nothing reported

@@ -107,6 +107,9 @@ namespace Plugin
 		// the Difficulty preset picked in the menu (0 Milk Drinker, 1 Dragonborn, 2 Aedra): its numbers go over the shipped
 		// defaults at every start, under the player's own lines
 		int preset{ 1 };
+		// a Visual preset picked and saved here (1 Full, 2 Performance) while the clashes' half of it, in Crossfire Clashes.ini, is not
+		// saved yet; 0 for none. A start that finds one finishes it, so a stop between the two files never leaves half a preset
+		int visualsToFinish{ 0 };
 
 		bool operator==(const Settings&) const = default;
 	};
@@ -189,6 +192,11 @@ namespace Plugin
 			{ "SoundShove", [](const Settings& s) { return On(s.soundShove); }, [](Settings& s, int v) { s.soundShove = v != 0; } },
 			// the Debug page's switch
 			{ "DebugLog", [](const Settings& s) { return On(s.debugLog); }, [](Settings& s, int v) { s.debugLog = v != 0; } },
+		};
+
+		// in the menu's file only while there is one to finish (WriteMenu)
+		inline constexpr Key kFinishKey[]{
+			{ "VisualPresetToFinish", [](const Settings& s) { return s.visualsToFinish; }, [](Settings& s, int v) { s.visualsToFinish = std::clamp(v, 0, 2); } },
 		};
 
 		template <std::uint32_t B>
@@ -283,6 +291,7 @@ namespace Plugin
 			return all;
 		}
 		inline constexpr auto kKeys = Joined(kMenuKeys, kAdvancedKeys);
+		inline constexpr auto kFileKeys = Joined(kMenuKeys, kFinishKey);  // every key the menu's file may hold
 
 		[[nodiscard]] inline std::span<const Key> Keys() noexcept { return kKeys; }
 
@@ -292,7 +301,7 @@ namespace Plugin
 		// the menu's file: its [Settings] lines, the menu's keys only. A number put there is reported with the file it belongs in
 		inline IniText::ReadResult Read(std::istream& a_in, Settings& a_s)
 		{
-			auto r = IniText::Read(a_in, a_s, std::span<const Key>(kMenuKeys));
+			auto r = IniText::Read(a_in, a_s, std::span<const Key>(kFileKeys));
 			for (auto& p : r.problems) {
 				const auto key = std::string_view(p).substr(0, p.find(':'));
 				if (p.ends_with(": not a setting") && IniText::Find(std::span<const Key>(kAdvancedKeys), key)) {
@@ -307,6 +316,9 @@ namespace Plugin
 			IniText::Write(a_out, a_s, std::span<const Key>(kMenuKeys),
 				"; Crossfire - written by its menu (SKSE Menu Framework). Every number but the first-person spell size is in\n"
 				"; Crossfire - Advanced Settings.ini.\n");
+			if (a_s.visualsToFinish != 0) {
+				a_out << kFinishKey[0].name << '=' << a_s.visualsToFinish << '\n';
+			}
 		}
 
 		// ------------------------------------------------------------------ the Advanced Settings file (AdvancedSettings.h)
