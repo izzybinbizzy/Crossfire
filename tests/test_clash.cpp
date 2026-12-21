@@ -1687,6 +1687,7 @@ namespace
 		// ... even against a stronger caster whose push that step would move the front back off the hands
 		StruggleConfig weak = k;
 		weak.breakpointPower = 1.0f;
+		weak.skillAlwaysWins = false;
 		Struggle d2 = Locked(weak);
 		d2.age = 1.0f;
 		d2.balance = 0.95f;
@@ -1694,6 +1695,36 @@ namespace
 		CHECK(d2.balance == 1.0f);
 		const StruggleStep held = Advance(d2, Mage(10), Mage(100), kBoth, 0.2f, weak);
 		CHECK(held.event == StruggleEvent::kOverwhelmed && held.aWon);
+		// ... but never the less skilled caster's where skill always wins, however far the shove is set to go: the lock goes on and the
+		// more skilled one wins it, from either side; the more skilled one's own shove breaks through
+		StruggleConfig whole = k;
+		whole.breakpointShove = 1.0f;
+		for (const bool sideA : { true, false }) {
+			const auto  less = Mage(20), more = Mage(60);
+			const auto &casterA = sideA ? less : more, &casterB = sideA ? more : less;
+			Struggle    s = Locked(whole);
+			s.age = 1.0f;
+			(void)Breakpoint(s, sideA, 6.0f, whole);
+			CHECK(std::abs(s.balance) == 1.0f);
+			StruggleStep step = Advance(s, casterA, casterB, kBoth, 0.05f, whole);
+			CHECK(step.event == StruggleEvent::kNone && s.phase == Phase::kLocked && std::abs(s.balance) < kShoveHolds + 1e-6f);
+			for (int i = 0; i < 4000 && step.event == StruggleEvent::kNone; ++i) {
+				step = Advance(s, casterA, casterB, kBoth, 0.05f, whole);
+			}
+			CHECK(step.event == StruggleEvent::kOverwhelmed && step.aWon == !sideA);
+			Struggle t = Locked(whole);
+			t.age = 1.0f;
+			(void)Breakpoint(t, !sideA, 6.0f, whole);
+			const StruggleStep won = Advance(t, casterA, casterB, kBoth, 0.05f, whole);
+			CHECK(won.event == StruggleEvent::kOverwhelmed && won.aWon == !sideA);
+			// ahead by a shove as the time runs out: a draw
+			StruggleConfig brief = whole;
+			brief.maxTime = 1.0f;
+			Struggle u = Locked(brief);
+			u.age = 0.99f;
+			(void)Breakpoint(u, sideA, 6.0f, brief);
+			CHECK(Advance(u, casterA, casterB, kBoth, 0.05f, brief).event == StruggleEvent::kDraw);
+		}
 		// switched off, or not locked: nothing moves
 		StruggleConfig off;
 		off.breakpoint = false;

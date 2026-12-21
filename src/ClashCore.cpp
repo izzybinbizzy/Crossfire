@@ -1374,6 +1374,12 @@ namespace Crossfire::Core
 		return p + std::log(mult);
 	}
 
+	float SkillSide(const Caster& a, const Caster& b, const StruggleConfig& a_config) noexcept
+	{
+		const float by = a_config.skillAlwaysWins && a.school && b.school ? SkillOf(a) - SkillOf(b) : 0.0f;
+		return std::abs(by) >= 1.0f ? (by > 0.0f ? 1.0f : -1.0f) : 0.0f;
+	}
+
 	float Advantage(const Caster& a, const Caster& b, const StruggleConfig& a_config, bool a_rallyA, bool a_rallyB, bool a_overA, bool a_overB) noexcept
 	{
 		const float rally = std::log(Clamped(a_config.rallyPower, kStruggleDefaults.rallyPower, 1.0f, 3.0f));
@@ -1383,12 +1389,8 @@ namespace Crossfire::Core
 		// tanh(d / 2) is (Pa - Pb) / (Pa + Pb); taken on |d| so B over A is exactly the negative, whatever the maths library
 		float lead = std::isnan(d) ? 0.0f : d >= 0.0f ? std::tanh(0.5f * d) :
 		                                                -std::tanh(-0.5f * d);
-		if (a_config.skillAlwaysWins && a.school && b.school) {
-			const float sa = SkillOf(a), sb = SkillOf(b);
-			if (std::abs(sa - sb) >= 1.0f) {
-				const float s = sa > sb ? 1.0f : -1.0f;
-				lead = s * std::max(s * lead, kMinLead);
-			}
+		if (const float s = SkillSide(a, b, a_config); s != 0.0f) {
+			lead = s * std::max(s * lead, kMinLead);
 		}
 		return std::clamp(lead, -1.0f, 1.0f);
 	}
@@ -1525,7 +1527,11 @@ namespace Crossfire::Core
 			return step;
 		}
 		// a Breakpoint shove that reached the hands breaks through now, before this step's push can move the front back (a step
-		// that pushes there itself ends below, the same step)
+		// that pushes there itself ends below, the same step) - never the less skilled caster's where skill always wins: that one
+		// holds just short of the hands, and the other pushes it back from there
+		if (const float s = SkillSide(a, b, a_config); s * a_s.balance <= -1.0f) {
+			a_s.balance = -s * kShoveHolds;
+		}
 		if (std::abs(a_s.balance) >= 1.0f) {
 			End(a_s, step, StruggleEvent::kOverwhelmed, a_s.balance > 0.0f, a_config);
 			return step;
@@ -1585,7 +1591,8 @@ namespace Crossfire::Core
 		} else if (a_s.quietB >= kGrace) {
 			End(a_s, step, a_s.balance >= kOutlast ? StruggleEvent::kOverwhelmed : StruggleEvent::kGaveWay, true, a_config);
 		} else if (maxTime > 0.0f && a_s.age >= maxTime) {
-			if (std::abs(a_s.balance) > kDrawBand) {
+			// the less skilled caster ahead by a shove as the time runs out: a draw where skill always wins
+			if (std::abs(a_s.balance) > kDrawBand && SkillSide(a, b, a_config) * a_s.balance >= 0.0f) {
 				End(a_s, step, StruggleEvent::kOverwhelmed, a_s.balance > 0.0f, a_config);
 			} else {
 				End(a_s, step, StruggleEvent::kDraw, false, a_config);

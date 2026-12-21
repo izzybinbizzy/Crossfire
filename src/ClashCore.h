@@ -473,6 +473,7 @@ namespace Crossfire::Core
 	inline constexpr float kKeepShare = 0.8f;    // of MinDistance: casters closer than this call a lock off
 	inline constexpr float kFacingCos = 0.643f;  // cos 50 degrees
 	inline constexpr float kMinLead = 0.15f;     // the least lead of the more skilled caster when skill always wins
+	inline constexpr float kShoveHolds = 0.95f;  // the furthest the less skilled caster's Breakpoint shove brings the lock then
 	inline constexpr float kSkillPoint = 0.02f;  // a point of skill over the other is 2% more push (at weight 1)
 	inline constexpr float kLevelPoint = 0.02f;  // and a level, 2%
 	// seconds between the lock's pulses: its flash, its thump and the bar's diamond
@@ -505,6 +506,9 @@ namespace Crossfire::Core
 	// How hard a side pushes, as a logarithm, so two compare by their difference: skill, level, the spell's cost, the
 	// magicka left, dual casting and the multiplier, each by its weight. Always finite; |result| < 100.
 	[[nodiscard]] float LogPower(const Caster& a_caster, const StruggleConfig& a_config) noexcept;
+	// who wins by skill alone, whatever else there is: 1 for A, -1 for B; 0 where SkillAlwaysWins is off, one of them casts from
+	// no school or they are less than a point apart
+	[[nodiscard]] float SkillSide(const Caster& a, const Caster& b, const StruggleConfig& a_config) noexcept;
 	// How much A outpushes B, -1..1: (Pa - Pb) / (Pa + Pb), so a caster twice as strong leads by 1/3. Exactly the negative
 	// of B's over A. With SkillAlwaysWins, when both cast from a school and one has at least a point more skill, that
 	// one leads by at least kMinLead whatever else there is: the rest only changes how fast. a_rally*: rallying now.
