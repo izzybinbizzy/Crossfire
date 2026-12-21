@@ -704,9 +704,16 @@ namespace Plugin
 
 		// main thread, before the hands are grown: a sized copy a hand holds now is taken as grown, with the size the game made it at
 		// as its base, so the pass never grows it twice; one inside a hand's art (or holding it), or never attached, is put back
-		void TakeCopies(RE::NiAVObject* a_left, RE::NiAVObject* a_right, std::uint32_t a_frame,
+		// a_leftCaster, a_rightCaster: hers
+		void TakeCopies(const RE::ActorMagicCaster* a_leftCaster, const RE::ActorMagicCaster* a_rightCaster, std::uint32_t a_frame,
 			std::unordered_map<RE::NiAVObject*, Grown>& a_nodes)
 		{
+			const auto attached = [](const RE::ActorMagicCaster* a_caster) -> RE::NiAVObject* { return a_caster ? a_caster->castingArtData.attachedArt.get() : nullptr; };
+			// a hand still waiting for its art's copy: with none waiting, a copy no hand holds is another caster's of the same art
+			const auto waits = [&attached](const RE::ActorMagicCaster* a_caster) { return a_caster && a_caster->castingArt && !attached(a_caster); };
+			auto*      left = attached(a_leftCaster);
+			auto*      right = attached(a_rightCaster);
+			const bool waiting = waits(a_leftCaster) || waits(a_rightCaster);
 			if (gCopiesWaiting.exchange(false, std::memory_order_acq_rel)) {
 				std::scoped_lock lock(gCopyLock);
 				std::ranges::move(gCopies, std::back_inserter(gUnattached));
@@ -714,7 +721,7 @@ namespace Plugin
 			}
 			std::erase_if(gUnattached, [&](Copied& a_c) {
 				auto* node = a_c.node.get();
-				if (node && (node == a_left || node == a_right)) {
+				if (node && (node == left || node == right)) {
 					if (auto [it, added] = a_nodes.try_emplace(node); added) {
 						it->second.node = a_c.node;
 						it->second.base = a_c.base;
@@ -723,7 +730,7 @@ namespace Plugin
 					}
 					return true;
 				}
-				if (!node || Related(node, a_left) || Related(node, a_right) || ++a_c.waited > kCopyWait) {
+				if (!node || Related(node, left) || Related(node, right) || !waiting || ++a_c.waited > kCopyWait) {
 					PutCopyBack(a_c);
 					return true;
 				}
@@ -946,7 +953,7 @@ namespace Plugin
 		// the game passes NO reference with a hand's casting art (A6 2026-12-01, read in game): a copy is hers when its art is the
 		// one a hand of hers holds now AND that hand still awaits its copy, read off her casters on the main thread (the caster's own
 		// update) - the copy can come in the same frame the art is set. Another caster's copy of the same art at that moment is put back
-		// by the pass (TakeCopies: never seen in her hand within 30 pass frames)
+		// by the pass (TakeCopies: as soon as no hand of hers waits for one)
 		bool  hers = false;
 		auto* player = RE::PlayerCharacter::GetSingleton();
 		for (std::size_t hand = 0; player && hand < 2 && !hers; ++hand) {
@@ -1103,9 +1110,8 @@ namespace Plugin
 		const bool  firstPerson = camera && camera->IsInFirstPerson();
 		if (player && a_s.enabled) {
 			{
-				auto* leftHand = player->GetActorRuntimeData().magicCasters[0];
-				auto* rightHand = player->GetActorRuntimeData().magicCasters[1];
-				TakeCopies(leftHand ? leftHand->castingArtData.attachedArt.get() : nullptr, rightHand ? rightHand->castingArtData.attachedArt.get() : nullptr, gFrame, gNodes);
+				const auto& casters = player->GetActorRuntimeData().magicCasters;
+				TakeCopies(casters[0], casters[1], gFrame, gNodes);
 			}
 			for (std::size_t hand = 0; hand < 2; ++hand) {
 				const auto seed = static_cast<std::uint32_t>(0x51ED + hand * 0x9E37);

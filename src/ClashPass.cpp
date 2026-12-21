@@ -375,10 +375,16 @@ namespace Crossfire
 		void Arrive(RE::BSTempEffectParticle* a_shown, std::optional<Core::Rgb> a_light, float a_ground, float a_scale, bool a_casts,
 			float a_dim = 1.0f)
 		{
-			if (a_shown && gArrivals.size() < 64) {
-				gArrivals.push_back({ RE::NiPointer<RE::BSTempEffect>(a_shown), a_light, a_ground, Scale(a_scale), a_casts, 0, false, a_dim });
-				Wake();
+			if (!a_shown) {
+				return;
 			}
+			// past the limit it is not shown at all: left as spawned it would play white, off the ground and with its light carriers on
+			if (gArrivals.size() >= 64) {
+				a_shown->lifetime = a_shown->age;  // ends on the game's next update of it
+				return;
+			}
+			gArrivals.push_back({ RE::NiPointer<RE::BSTempEffect>(a_shown), a_light, a_ground, Scale(a_scale), a_casts, 0, false, a_dim });
+			Wake();
 		}
 
 		// a ground clash's surface answer: as Arrive, its blocks of matter taking the surface's own color (Core::Matter)

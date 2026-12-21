@@ -87,7 +87,7 @@ namespace Crossfire
 					for (std::size_t i = 0; i < c.size() && good; ++i) {
 						const auto [next, err] = std::from_chars(at, end, c[i]);
 						good = err == std::errc{} && (i + 1 < c.size() ? next < end && *next == ',' : next == end);
-						at = next + (i + 1 < c.size() ? 1 : 0);
+						at = next + (good && i + 1 < c.size() ? 1 : 0);  // past a comma that is there
 					}
 					if (!good || std::ranges::any_of(c, [](int v) { return v < 0 || v > 255; })) {
 						return DevBenchGlue::Refusal("color is three whole numbers 0-255: \"r,g,b\"");

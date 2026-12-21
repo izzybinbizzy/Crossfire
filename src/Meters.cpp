@@ -638,7 +638,24 @@ namespace Plugin
 					}
 				}
 			}
-			if (gKey.exchange(false)) {
+			// the key's and DevBench's values, each once - one taken under settings a switch-off has since overtaken was put in after that
+			// switch-off's own clear, and never counts (as a cast's, above)
+			bool  keyDown = false;
+			int   benchStage = -1;
+			float benchCharge = -1.0f, benchHeat = -1.0f;
+			{
+				std::lock_guard lock(gInLock);
+				keyDown = gKey.exchange(false) && gKeyAt > gOffGen;
+				benchStage = gBenchStageAt > gOffGen ? gBenchStage.load() : -1;
+				benchCharge = gBenchChargeAt > gOffGen ? gBenchCharge.load() : -1.0f;
+				benchHeat = gBenchHeatAt > gOffGen ? gBenchHeat.load() : -1.0f;
+				gBenchStage = -1;
+				gBenchCharge = gBenchHeat = -1.0f;
+				if (gBenchHoldAt <= gOffGen) {
+					gBenchHold = false;
+				}
+			}
+			if (keyDown) {
 				auto* ui = RE::UI::GetSingleton();
 				if (ui && !ui->GameIsPaused()) {
 					const auto r = gPlayer.meter.PressKey(t);
@@ -653,14 +670,14 @@ namespace Plugin
 					}
 				}
 			}
-			if (const int st = gBenchStage.exchange(-1); st >= 0) {
-				gPlayer.meter.ForceStage(t, static_cast<Heat::Stage>(std::clamp(st, 0, 4)));
+			if (benchStage >= 0) {
+				gPlayer.meter.ForceStage(t, static_cast<Heat::Stage>(std::clamp(benchStage, 0, 4)));
 			}
-			if (const float charge = gBenchCharge.exchange(-1.0f); charge >= 0.0f) {
-				gPlayer.meter.SetCharge(t, charge);
+			if (benchCharge >= 0.0f) {
+				gPlayer.meter.SetCharge(t, benchCharge);
 			}
-			if (const float heat = gBenchHeat.exchange(-1.0f); heat >= 0.0f) {
-				gPlayer.meter.SetHeat(heat);
+			if (benchHeat >= 0.0f) {
+				gPlayer.meter.SetHeat(benchHeat);
 			}
 
 			Held(player, gPlayer, t, s, dt);
@@ -722,7 +739,8 @@ namespace Plugin
 				gWardWindow = 0.5f;
 			}
 			gWardWindow = wardHeld ? (std::max)(gWardWindow - dt, 0.0f) : 0.0f;
-			atRest = gEnemies.empty() && gPlayer.meter.Idle() && gMisfire <= 0.0f && gWardWindow <= 0.0f;
+			// ... never while a hand holds a spell that counts: it goes on through a cooldown's end with no new cast to wake the pass
+			atRest = gEnemies.empty() && gPlayer.meter.Idle() && gMisfire <= 0.0f && gWardWindow <= 0.0f && !HoldingNow(player, s);
 			// the bars alone move, by whole points: an enemy meter, a hand casting or focusing, a misfire flash move every frame
 			quietBars = gEnemies.empty() && gMisfire <= 0.0f && !focusing && !HandBusy(player);
 

@@ -100,8 +100,9 @@ namespace Crossfire
 			if (!light) {
 				return std::nullopt;
 			}
+			// a black light lights nothing: the spell has none, and its design's own color stands for it everywhere
 			const auto& c = light->data.color;
-			return Core::Rgb{ c.red, c.green, c.blue };
+			return c.red || c.green || c.blue ? std::optional(Core::Rgb{ c.red, c.green, c.blue }) : std::nullopt;
 		}
 
 		// a record's editor ID through the shared helper (powerofthree's Tweaks is required: the game keeps few for spells, effects
@@ -292,8 +293,7 @@ namespace Crossfire
 		info.light = LightOf(effect);
 		SpellLook sl;
 		sl.look = LookFor(effect, a_spell, effect->data.projectileBase, info);
-		const bool lit = info.light && (info.light->r > 0 || info.light->g > 0 || info.light->b > 0);
-		sl.color = lit ? *info.light : Core::LookTint(sl.look);
+		sl.color = info.light.value_or(Core::LookTint(sl.look));
 		if (gSpellLooks.size() > 4096) {
 			gSpellLooks.clear();  // cannot happen in a real game; a bound all the same
 		}

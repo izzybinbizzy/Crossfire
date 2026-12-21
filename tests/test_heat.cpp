@@ -1156,6 +1156,15 @@ namespace
 			Meter m;
 			m.Absorb(per, 20.0f);
 			CHECK(Near(m.ChargeOf(per, School::kRestoration), 10.0f) && Near(m.Charge(per), 10.0f));
+			// blocking is no cast: the first cast after it gets no same-school bonus and loses nothing to a switch
+			for (const auto school : { School::kRestoration, School::kDestruction }) {
+				Tuning one;
+				Meter  fed, cast;
+				fed.Absorb(one, 20.0f);
+				fed.Cast(one, school, 50.0f);
+				cast.Cast(one, school, 50.0f);
+				CHECK(Near(fed.Charge(one), 10.0f + cast.Charge(one)) && Near(fed.HeatNow(), cast.HeatNow()));
+			}
 		}
 		// the presets' size tiers: Subtle, Balanced (the default, Dragonborn's), Intense - each preset's spells at a full bar
 		{
@@ -1602,6 +1611,8 @@ int main(int argc, char** argv)
 	CHECK(!TranslationText::Usable("Ready", "Bereit % d"));
 	CHECK(TranslationText::Usable("100% sure", "100 % sicher", TranslationText::Shown::kText));
 	CHECK(TranslationText::Usable("Ready", "Bereit"));
+	// a menu name stays one level whatever slashes and backslashes its translation brings
+	CHECK(TranslationText::MenuName("Clashes", "A/B") == "A\\/B" && TranslationText::MenuName("Clashes", "A\\/B") == "A\\\\\\/B");
 	Counting();
 	SlowMagicka();
 	HandLights();

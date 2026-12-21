@@ -369,6 +369,16 @@ namespace Crossfire
 		// a file that change has not reached yet
 		std::mutex gSaving;
 
+		// the menu's newest change waiting for the next pass: one place, so a slider dragged while the game is paused (no pass runs then)
+		// leaves one change waiting, never one a frame
+		struct Handed
+		{
+			Core::Config  config;
+			std::uint64_t gen{ 0 };
+		};
+		std::mutex            gHandLock;
+		std::optional<Handed> gHanded;  // gHandLock
+
 		// the menu's copy, as it stands after change a_gen, goes to the main thread. Two threads may hand over in either order, so
 		// both the file and the live copy take a change only when it is newer than the one they hold
 		void Hand(Core::Config a_config, bool a_save, std::uint64_t a_gen)
@@ -384,21 +394,33 @@ namespace Crossfire
 					saved = a_gen;
 				}
 			}
-			NextPass([config = std::move(a_config), a_gen]() {
-				Safe::Guarded("the clash settings taken", [&] {
-					if (a_gen < gLiveGen) {
-						return;
-					}
-					gLiveGen = a_gen;
-					const bool wasOn = gLive.enabled;
-					TakeSettings(gLive, config);
-					Publish();
-					ClearInfo();  // a breath shout's spray is priced from ShoutStrength when first seen
-					if (wasOn != gLive.enabled) {
-						SKSE::log::info("turned {}", gLive.enabled ? "on" : "off");
-					}
+			std::scoped_lock lock(gHandLock);
+			if (!gHanded) {
+				// asked for first: with no memory for it nothing is left waiting that no pass would take
+				NextPass([] {
+					Safe::Guarded("the clash settings taken", [] {
+						std::optional<Handed> handed;
+						{
+							std::scoped_lock taking(gHandLock);
+							handed = std::exchange(gHanded, std::nullopt);
+						}
+						if (!handed || handed->gen < gLiveGen) {
+							return;
+						}
+						gLiveGen = handed->gen;
+						const bool wasOn = gLive.enabled;
+						TakeSettings(gLive, handed->config);
+						Publish();
+						ClearInfo();  // a breath shout's spray is priced from ShoutStrength when first seen
+						if (wasOn != gLive.enabled) {
+							SKSE::log::info("turned {}", gLive.enabled ? "on" : "off");
+						}
+					});
 				});
-			});
+			} else if (a_gen <= gHanded->gen) {
+				return;
+			}
+			gHanded = Handed{ std::move(a_config), a_gen };
 		}
 	}
 

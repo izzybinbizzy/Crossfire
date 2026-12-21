@@ -299,10 +299,10 @@ namespace Heat
 			if (gain <= 0.0f) {
 				return;
 			}
-			// before any cast the ward feeds its own school's bar (Restoration), so a per-school bar keeps what it fed
+			// before any cast the ward feeds its own school's bar (Restoration), so a per-school bar keeps what it fed; blocking is no cast,
+			// so the first cast after it is the first: no same-school bonus and no switch loss
 			if (!_started) {
 				_last = School::kRestoration;
-				_started = true;
 			}
 			auto& c = _charge[Index(a_t, _last)];
 			c = std::min(c + gain, kFull);
