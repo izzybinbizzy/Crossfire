@@ -1,14 +1,18 @@
-// Arcane Overdrive - tests for the clashes' and spell struggles' game-free core (src/ClashCore.*, Crossfire's). Built by
+// Crossfire - tests for the clashes' and spell struggles' game-free core (src/ClashCore.*, Crossfire's). Built by
 // plugin build.py (xmake target test_clash) and by clang check.py under its sanitizers - one file, so the core is compiled in.
 // GPL-3.0-or-later; see LICENSE.txt.
 
 #include "ClashCore.cpp"
 
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
+#include <limits>
+#include <numbers>
 #include <random>
 #include <set>
 #include <string>
@@ -19,6 +23,9 @@ using namespace Crossfire::Core;
 namespace
 {
 	int gChecks = 0, gFailed = 0;
+	int gShare = 1;  // test_clash <share>: only that part of every long loop, for the memory checker
+
+	int Rounds(int a_n) { return a_n / gShare; }
 
 	void Check(bool a_ok, const char* a_what, const char* a_file, int a_line)
 	{
@@ -32,6 +39,15 @@ namespace
 #define NEAR(a, b, eps) Check(std::abs(static_cast<double>(a) - static_cast<double>(b)) <= (eps), #a " ~= " #b, __FILE__, __LINE__)
 
 	constexpr float kPi = 3.14159265358979f;
+
+	// a config as the two files give it back: the clash pages' sections of the menu's file, and the advanced file's numbers
+	Config Stored(const Config& a_config, std::vector<std::string>& a_said)
+	{
+		Config out;
+		CHECK(ReadMenu(WriteMenu(a_config), out, a_said));
+		SetNumbers(out, NumbersOf(a_config));
+		return out;
+	}
 
 	Body Sphere(std::uint32_t id, Vec3 from, Vec3 to, float r, Element e = Element::kFire, float s = 10.0f, std::uint32_t shooter = 0)
 	{
@@ -126,9 +142,6 @@ namespace
 		NEAR(t.point.y, u.point.y, 1e-2);
 	}
 
-	// two bolts flying at each other along lines 60 apart (one aimed hand to chest, the other the other way) miss with radii
-	// 22 + 22; with a head-on reach of 40 each they meet; the reach never counts for bolts crossing at a right angle, flying
-	// the same way, or one without reach
 	Look LookFrom(std::string_view a_words, Element a_element = Element::kArcane, std::vector<std::string_view> a_tags = {},
 		std::optional<Rgb> a_light = std::nullopt)
 	{
@@ -145,6 +158,14 @@ namespace
 		CHECK(LookName(Look::kFire) == "Fire");
 		CHECK(LookName(Look::kForce) == "Force");
 		CHECK(LookName(Look::kTotal) == "?");
+		// every design has a color of its own, bright enough to light (a spell with no light takes it)
+		for (std::size_t l = 0; l < kLooks; ++l) {
+			const auto t = LookTint(static_cast<Look>(l));
+			CHECK((std::max)({ t.r, t.g, t.b }) >= 100);
+		}
+		CHECK(LookTint(Look::kFire).r == 251 && LookTint(Look::kFire).b == 96);
+		CHECK(LookTint(Look::kPhysical).r == 220 && LookTint(Look::kForce).b == 210);
+		CHECK(LookTint(Look::kTotal).g == 255);
 		// the game's tags come first, before any word
 		CHECK(LookFrom("Lightning Bolt", Element::kShock, { "MagicDamageFire" }) == Look::kFire);
 		CHECK(LookFrom("Frost Wave", Element::kArcane, { "NaturaDestructionWaterKW" }) == Look::kWater);
@@ -223,13 +244,73 @@ namespace
 		CHECK(PairOf(Look::kFrost, Look::kShock, false) == "ShatterStorm");
 		CHECK(PairOf(Look::kShadow, Look::kSun, false) == "Eclipse");
 		CHECK(PairOf(Look::kFire, Look::kFire, true) == "Resonance");
-		CHECK(PairOf(Look::kFire, Look::kFire, false).empty());
-		CHECK(PairOf(Look::kWater, Look::kEarth, false).empty());
+		// every two looks have a design of their own, two different spells of one look too
+		CHECK(PairOf(Look::kFire, Look::kFire, false) == "Conflagration");
+		CHECK(PairOf(Look::kWater, Look::kEarth, false) == "Mire");
+		for (std::size_t x = 0; x < kLooks; ++x) {
+			for (std::size_t y = 0; y < kLooks; ++y) {
+				CHECK(!PairOf(static_cast<Look>(x), static_cast<Look>(y), false).empty());
+				CHECK(PairOf(static_cast<Look>(x), static_cast<Look>(y), false) == PairOf(static_cast<Look>(y), static_cast<Look>(x), false));
+			}
+		}
+		CHECK(PairDesigns().size() == 136);
+		// Pair Designs Lead is off unless the player turns it on, and the settings file carries it
+		{
+			CHECK(!Config{}.pairsLead);
+			Config                   lead;
+			std::vector<std::string> warned;
+			(void)ReadMenu("[Clashes]\nPairsLead = 1\n", lead, warned);
+			CHECK(lead.pairsLead && warned.empty());
+			CHECK(WriteMenu(lead).find("\nPairsLead=1\n") != std::string::npos);
+			// what is written reads back on
+			const Config back = Stored(lead, warned);
+			CHECK(back.pairsLead && warned.empty());
+		}
+		// the absorbing caster is the design's second look: a fire bolt's design keeps its turn, the absorb bolt's turns round
+		CHECK(PairFromFirst(Look::kFire, Look::kAbsorb));
+		CHECK(!PairFromFirst(Look::kAbsorb, Look::kFire));
+		// fire meeting water has its own design now (a steam explosion), frost with water freezes it
+		CHECK(PairOf(Look::kFire, Look::kWater, false) == "Scald");
+		CHECK(PairOf(Look::kWater, Look::kFire, false) == "Scald");
+		CHECK(PairOf(Look::kFrost, Look::kWater, false) == "FlashFreeze");
+		// the four hand-effect shapes every look wears (one look for every effect of a spell)
+		for (std::size_t l = 0; l < kLooks; ++l) {
+			CHECK(HandShape(static_cast<Look>(l)) <= 3);
+		}
+		CHECK(HandShape(Look::kFire) == 1 && HandShape(Look::kSun) == 1);
+		CHECK(HandShape(Look::kFrost) == 2 && HandShape(Look::kWater) == 2 && HandShape(Look::kWind) == 2);
+		CHECK(HandShape(Look::kShock) == 3);
+		CHECK(HandShape(Look::kPoison) == 0 && HandShape(Look::kShadow) == 0 && HandShape(Look::kArcane) == 0 && HandShape(Look::kPhysical) == 0);
+		static_assert(HandShape(Look::kFire) == 1);
+		// a clash's design as big as the stronger spell: a Firebolt 1, a Fireball a third bigger, held between 0.7 and 1.4
+		NEAR(DesignSize(41.0f), 1.0f, 0.001);
+		NEAR(DesignSize(133.0f), 1.34f, 0.01);
+		NEAR(DesignSize(5.0f), 0.7f, 0.001);
+		NEAR(DesignSize(1e9f), 1.4f, 0.001);
+		CHECK(DesignSize(0.0f) == 1.0f && DesignSize(-1.0f) == 1.0f && DesignSize(std::nanf("")) == 1.0f);
 		// the tint contract with the mesh builder
 		CHECK(TintModeOf("Fireball", 1.0f, 1.0f, 1.0f) == TintMode::kColor);
 		CHECK(TintModeOf("EmbersHot", 0.4f, 0.4f, 0.4f) == TintMode::kHot);
 		CHECK(TintModeOf("mistpale", 1.0f, 1.0f, 1.0f) == TintMode::kPale);
 		CHECK(TintModeOf("Smoke", 0.42f, 0.4f, 0.38f) == TintMode::kKeep);
+		CHECK(TintModeOf("FlamePuffOwn", 1.0f, 1.0f, 1.0f) == TintMode::kKeep);
+		CHECK(TintModeOf("Crown", 1.0f, 1.0f, 1.0f) == TintMode::kColor);  // a shipped block: "own" in its name is no keep
+		CHECK(TintModeOf("Crown", 0.5f, 0.5f, 0.5f) == TintMode::kKeep);
+
+		// the ground clash: the game's material ids sorted into the four surfaces that answer, the rest plain
+		CHECK(SurfaceOf(3741512247u) == Surface::kStone && SurfaceOf(428587608u) == Surface::kStone && SurfaceOf(3106094762u) == Surface::kStone);
+		CHECK(SurfaceOf(398949039u) == Surface::kSnow && SurfaceOf(873356572u) == Surface::kSnow);
+		CHECK(SurfaceOf(1024582599u) == Surface::kWater && SurfaceOf(3764646153u) == Surface::kWater);
+		CHECK(SurfaceOf(500811281u) == Surface::kWood && SurfaceOf(3070783559u) == Surface::kWood);
+		CHECK(SurfaceOf(0u) == Surface::kPlain && SurfaceOf(1848600814u) == Surface::kPlain);  // none, grass
+		const auto stone = SurfaceDesignOf(Surface::kStone, Look::kFire);
+		CHECK(stone.any && stone.look == Look::kEarth && !stone.steam);
+		CHECK(SurfaceDesignOf(Surface::kWood, Look::kShock).look == Look::kPhysical);
+		CHECK(SurfaceDesignOf(Surface::kSnow, Look::kFire).look == Look::kFrost);
+		CHECK(SurfaceDesignOf(Surface::kWater, Look::kFire).steam && !SurfaceDesignOf(Surface::kWater, Look::kFrost).steam);
+		CHECK(!SurfaceDesignOf(Surface::kPlain, Look::kFire).any);
+		CHECK(GroundSize(true) > GroundSize(false) && GroundSize(false) < 0.5f);  // a ground burst is small; bigger in Surge
+		CHECK(TintModeOf("FocusStarHot", 1.0f, 1.0f, 1.0f) == TintMode::kHot);
 		CHECK(TintModeOf("", 1.0f, 1.0f, 1.0f) == TintMode::kColor);
 		const auto color = Tinted(Rgb{ 200, 100, 50 }, TintMode::kColor);
 		NEAR(color[0], 1.0f, 1e-5f);
@@ -241,8 +322,26 @@ namespace
 		NEAR(pale[2], 0.25f * 0.3f + 0.7f, 1e-5f);
 		const auto none = Tinted(Rgb{ 0, 0, 0 }, TintMode::kColor);
 		CHECK(none[0] == 1.0f && none[1] == 1.0f && none[2] == 1.0f);
+		// the surface answer's matter: ClashEarth's blended Stones keep their brightness times the stone's color
+		CHECK(SurfaceMatter("Stones", TintMode::kKeep, true));
+		CHECK(!SurfaceMatter("Stones", TintMode::kKeep, false));     // a glowing block is no matter
+		CHECK(!SurfaceMatter("SparksHot", TintMode::kHot, false));   // tinted as a light, as before
+		CHECK(!SurfaceMatter("ShardsPale", TintMode::kPale, true));  // a blended block with a tint mode keeps its tint
+		CHECK(!SurfaceMatter("FlamePuffOwn", TintMode::kKeep, true));
+		const auto stoneColor = SurfaceDesignOf(Surface::kStone, Look::kFire).color;
+		const auto stones = Matter(stoneColor, 0.92f, 0.90f, 0.88f);
+		NEAR(stones[0], 0.92f * 150.0f / 255.0f, 1e-5f);
+		NEAR(stones[2], 0.88f * 130.0f / 255.0f, 1e-5f);
+		CHECK(stones[0] < 0.6f && stones[1] < 0.6f);  // grey, no longer near white
+		const auto wood = Matter(SurfaceDesignOf(Surface::kWood, Look::kFire).color, 0.95f, 0.92f, 0.88f);
+		CHECK(wood[0] > wood[1] && wood[1] > wood[2]);  // brown
+		const auto odd = Matter(Rgb{ 255, 255, 255 }, std::nanf(""), 2.0f, -1.0f);
+		CHECK(odd[0] == 1.0f && odd[1] == 1.0f && odd[2] == 0.0f);
 	}
 
+	// two bolts flying at each other along lines 60 apart (one aimed hand to chest, the other the other way) miss with radii
+	// 22 + 22; with a head-on reach of 40 each they meet; the reach never counts for bolts crossing at a right angle, flying
+	// the same way, or one without reach
 	void TestHeadOn()
 	{
 		const float cos25 = std::cos(25.0f * kPi / 180.0f);
@@ -397,7 +496,7 @@ namespace
 	{
 		std::mt19937 g(12345);
 		std::size_t  total = 0;
-		for (int round = 0; round < 300; ++round) {
+		for (int round = 0; round < Rounds(300); ++round) {
 			const std::size_t n = 2 + static_cast<std::size_t>(round % 60);
 			std::vector<Body> bodies;
 			for (std::size_t i = 0; i < n; ++i) {
@@ -434,8 +533,8 @@ namespace
 			CHECK(got.size() == fast.size());  // no pair twice
 			total += fast.size();
 		}
-		CHECK(total > 200);  // the random worlds really did collide
-		std::printf("  brute force agreed on %zu contacts in 300 random worlds\n", total);
+		CHECK(total > static_cast<std::size_t>(Rounds(200)));  // the random worlds really did collide
+		std::printf("  brute force agreed on %zu contacts in %d random worlds\n", total, Rounds(300));
 	}
 
 	void TestFindContactsRules()
@@ -452,7 +551,10 @@ namespace
 		CHECK(asked == 3);
 		FindContacts(bodies, [&](std::size_t, std::size_t) { return true; }, 1, out);
 		CHECK(out.size() == 1);
-		NEAR(out[0].touch.t, 0.0f, 0);  // 1 and 3 overlap from the start: the earliest is kept
+		// 1 and 3 overlap from the start: the earliest is kept
+		if (!out.empty()) {
+			NEAR(out[0].touch.t, 0.0f, 0);
+		}
 		FindContacts(bodies, [&](std::size_t, std::size_t) { return true; }, 0, out);
 		CHECK(out.empty());
 		FindContacts(std::span<const Body>{}, [&](std::size_t, std::size_t) { return true; }, 10, out);
@@ -536,63 +638,63 @@ namespace
 		const Table t = DefaultTable();
 		using enum Element;
 		// the contest
-		auto o = Resolve(t, 2.0f, true, kFire, 100, false, kShock, 40, false);
+		auto o = Resolve(t, 2.0f, true, { kFire, 100, false }, { kShock, 40, false });
 		CHECK(o.happened && !o.killA && o.killB);
 		NEAR(o.strengthA, 60.0f, 1e-4);
-		o = Resolve(t, 2.0f, false, kFire, 100, false, kShock, 40, false);
+		o = Resolve(t, 2.0f, false, { kFire, 100, false }, { kShock, 40, false });
 		CHECK(!o.killA && o.killB);
 		NEAR(o.strengthA, 100.0f, 0);
-		o = Resolve(t, 2.0f, true, kFire, 30, false, kShock, 40, false);
+		o = Resolve(t, 2.0f, true, { kFire, 30, false }, { kShock, 40, false });
 		CHECK(o.killA && o.killB);
-		o = Resolve(t, 2.0f, true, kShock, 40, false, kFire, 100, false);
+		o = Resolve(t, 2.0f, true, { kShock, 40, false }, { kFire, 100, false });
 		CHECK(o.killA && !o.killB);
 		NEAR(o.strengthB, 60.0f, 1e-4);
 		// opposites cancel whatever their size
-		o = Resolve(t, 2.0f, true, kFire, 1000, false, kFrost, 1, false);
+		o = Resolve(t, 2.0f, true, { kFire, 1000, false }, { kFrost, 1, false });
 		CHECK(o.killA && o.killB);
 		// force wins
-		o = Resolve(t, 2.0f, true, kForce, 1, true, kFire, 1000, false);
+		o = Resolve(t, 2.0f, true, { kForce, 1, true }, { kFire, 1000, false });
 		CHECK(!o.killA && o.killB);
-		o = Resolve(t, 2.0f, true, kFire, 1000, false, kForce, 1, true);
+		o = Resolve(t, 2.0f, true, { kFire, 1000, false }, { kForce, 1, true });
 		CHECK(o.killA && !o.killB);
-		o = Resolve(t, 2.0f, true, kForce, 1, true, kForce, 1, false);
+		o = Resolve(t, 2.0f, true, { kForce, 1, true }, { kForce, 1, false });
 		CHECK(!o.happened);
 		// immune sides
-		o = Resolve(t, 2.0f, true, kShock, 10, true, kFire, 1000, false);  // a weak bolt against a big fireball
+		o = Resolve(t, 2.0f, true, { kShock, 10, true }, { kFire, 1000, false });  // a weak bolt against a big fireball
 		CHECK(!o.killA && !o.killB && o.happened);
 		NEAR(o.strengthB, 990.0f, 1e-3);
-		NEAR(o.strengthA, 10.0f, 0);                                     // an immune side is never weakened
-		o = Resolve(t, 2.0f, true, kShock, 10, true, kFire, 12, false);  // even: only the mortal one goes
+		NEAR(o.strengthA, 10.0f, 0);                                             // an immune side is never weakened
+		o = Resolve(t, 2.0f, true, { kShock, 10, true }, { kFire, 12, false });  // even: only the mortal one goes
 		CHECK(!o.killA && o.killB);
-		o = Resolve(t, 2.0f, true, kShock, 10, true, kFire, 12, true);
+		o = Resolve(t, 2.0f, true, { kShock, 10, true }, { kFire, 12, true });
 		CHECK(!o.happened);
-		o = Resolve(t, 2.0f, true, kFrost, 10, true, kFire, 1000, false);  // a frost wall stops any fire
+		o = Resolve(t, 2.0f, true, { kFrost, 10, true }, { kFire, 1000, false });  // a frost wall stops any fire
 		CHECK(!o.killA && o.killB);
 		// ratio 1: equals both go; exactly beaten goes to zero and dies
-		o = Resolve(t, 1.0f, true, kFire, 50, false, kShock, 50, false);
+		o = Resolve(t, 1.0f, true, { kFire, 50, false }, { kShock, 50, false });
 		CHECK(o.killA && o.killB);
-		o = Resolve(t, 1.0f, true, kFire, 51, false, kShock, 50, false);
+		o = Resolve(t, 1.0f, true, { kFire, 51, false }, { kShock, 50, false });
 		CHECK(!o.killA && o.killB);
 		NEAR(o.strengthA, 1.0f, 1e-4);
 		// bad input is survived
-		o = Resolve(t, NAN, true, kFire, NAN, false, kShock, 50, false);
-		CHECK(o.killA);                                                    // a NaN strength counts as none
-		o = Resolve(t, 0.5f, true, kFire, 100, false, kShock, 60, false);  // a ratio below 1 is taken as 1
+		o = Resolve(t, NAN, true, { kFire, NAN, false }, { kShock, 50, false });
+		CHECK(o.killA);                                                            // a NaN strength counts as none
+		o = Resolve(t, 0.5f, true, { kFire, 100, false }, { kShock, 60, false });  // a ratio below 1 is taken as 1
 		CHECK(!o.killA && o.killB);
-		o = Resolve(t, 2.0f, true, static_cast<Element>(42), 1, false, kFire, 1, false);
+		o = Resolve(t, 2.0f, true, { static_cast<Element>(42), 1, false }, { kFire, 1, false });
 		CHECK(!o.happened);
-		o = Resolve(t, 2.0f, true, kFire, 0, false, kShock, 0, false);
+		o = Resolve(t, 2.0f, true, { kFire, 0, false }, { kShock, 0, false });
 		CHECK(o.killA && o.killB);
 		// pass
 		Table p = DefaultTable();
 		SetReaction(p, kFire, kShock, Action::kPass);
-		o = Resolve(p, 2.0f, true, kFire, 100, false, kShock, 1, false);
+		o = Resolve(p, 2.0f, true, { kFire, 100, false }, { kShock, 1, false });
 		CHECK(!o.happened && !o.killA && !o.killB);
 		// symmetry: swapping the sides swaps the outcome, for any table and strengths
 		std::mt19937                          g(7);
 		std::uniform_real_distribution<float> s(0.0f, 200.0f);
 		std::uniform_int_distribution<int>    act(0, 4), el(0, static_cast<int>(kElements) - 1), coin(0, 3);
-		for (int i = 0; i < 20000; ++i) {
+		for (int i = 0; i < Rounds(20000); ++i) {
 			Table r = DefaultTable();
 			for (int k = 0; k < 6; ++k) {
 				const auto e1 = static_cast<Element>(el(g)), e2 = static_cast<Element>(el(g));
@@ -602,8 +704,8 @@ namespace
 			const Element ea = static_cast<Element>(el(g)), eb = static_cast<Element>(el(g));
 			const float   sa = s(g), sb = s(g), ratio = 1.0f + s(g) / 50.0f;
 			const bool    ia = coin(g) == 0, ib = coin(g) == 0, weaken = coin(g) < 2;
-			const auto    x = Resolve(r, ratio, weaken, ea, sa, ia, eb, sb, ib);
-			const auto    y = Resolve(r, ratio, weaken, eb, sb, ib, ea, sa, ia);
+			const auto    x = Resolve(r, ratio, weaken, { ea, sa, ia }, { eb, sb, ib });
+			const auto    y = Resolve(r, ratio, weaken, { eb, sb, ib }, { ea, sa, ia });
 			CHECK(x.killA == y.killB && x.killB == y.killA && x.happened == y.happened);
 			NEAR(x.strengthA, y.strengthB, 1e-4);
 			if (ia) {
@@ -622,6 +724,10 @@ namespace
 		NEAR(BaseStrength(Kind::kSpell, 1, 1, 0, t), 5.0f, 1e-4);       // the floor
 		NEAR(BaseStrength(Kind::kStream, 20, 1, 0, t), 3.0f, 1e-4);
 		NEAR(BaseStrength(Kind::kArrow, 0, 1, 18, t), 36.0f, 1e-4);
+		// a lock's design is sized by the whole stream: a spray counts its spell's cost, as a bolt of the same cost does, never one particle's
+		NEAR(StreamStrength(41, 1, t), 41.0f, 1e-4);
+		NEAR(StreamStrength(41, 1, t), BaseStrength(Kind::kStream, 41, 1, 0, t) / t.streamShare, 1e-3);
+		CHECK(DesignSize(StreamStrength(118, 1, t)) > 1.25f && DesignSize(BaseStrength(Kind::kStream, 118, 1, 0, t)) < 0.8f);
 		NEAR(BaseStrength(Kind::kArrow, 0, 1, 0, t), 2.0f, 1e-4);  // at least one point of damage
 		NEAR(BaseStrength(Kind::kVoice, 0, 1, 0, t), 200.0f, 1e-4);
 		NEAR(BaseStrength(Kind::kCone, 50, 1, 0, t), 50.0f, 1e-4);
@@ -692,47 +798,51 @@ namespace
 	void TestFormRef()
 	{
 		FormRef r;
-		CHECK(ParseFormRef("Skyrim.esm|0x012EB7", r) && r.file == "Skyrim.esm" && r.id == 0x12EB7 && r.editorID.empty());
-		CHECK(ParseFormRef(" My Mod.esp | 0XABC ", r) && r.file == "My Mod.esp" && r.id == 0xABC);
-		CHECK(ParseFormRef("Dawnguard.esm~00F1A2", r) && r.file == "Dawnguard.esm" && r.id == 0xF1A2);
-		CHECK(ParseFormRef("Update.esm|FFFFFFFF", r) && r.id == 0xFFFFFFFF);
+		CHECK(ParseFormRef("0x012EB7~Skyrim.esm", r) && r.file == "Skyrim.esm" && r.id == 0x12EB7 && r.editorID.empty());
+		CHECK(ParseFormRef(" 0XABC ~ My Mod.esp ", r) && r.file == "My Mod.esp" && r.id == 0xABC);
+		CHECK(ParseFormRef("00F1A2~Dawnguard.esm", r) && r.file == "Dawnguard.esm" && r.id == 0xF1A2);
+		CHECK(ParseFormRef("FFFFFFFF~Update.esm", r) && r.id == 0xFFFFFFFF);
 		CHECK(ParseFormRef("MyProjectile_01", r) && r.file.empty() && r.editorID == "MyProjectile_01");
-		for (const char* bad : { "", "   ", "|0x1", "Skyrim.esm|", "Skyrim.esm|0x", "Skyrim.esm|0xZZ", "Skyrim.esm|0x123456789", "a|b|c",
-				 "has space", "Skyrim.esm|-1", "Skyrim.esm|+1", "Skyrim.esm|12 34", "Edit-ID", "a~b|1" }) {
+		CHECK(ParseFormRef("0x1~My~Mod.esp", r) && r.file == "My~Mod.esp");
+		for (const char* bad : { "", "   ", "~", "0x1~", "0x~Skyrim.esm", "0xZZ~Skyrim.esm", "0x123456789~Skyrim.esm", "Skyrim.esm|0x12", "has space",
+				 "-1~Skyrim.esm", "+1~Skyrim.esm", "12 34~Skyrim.esm" }) {
 			CHECK(!ParseFormRef(bad, r));
 		}
+		// a line of them: a comma, a semicolon, a hash and a tilde may stand in a plugin's name
+		using Items = std::vector<std::string_view>;
+		CHECK((FormItems("0x801~Fire, Ice; and #1.esp, 0x802~A.esm;a note, more") == Items{ "0x801~Fire, Ice; and #1.esp", "0x802~A.esm" }));
+		CHECK((FormItems(" MyProj ,, Other # 0x1~B.esp") == Items{ "MyProj", "Other" }));
+		// one that names no plugin file ends at its comma: the next one is not lost with it
+		CHECK((FormItems("0xZZ~Missing, 0x801~Real.esp") == Items{ "0xZZ~Missing", "0x801~Real.esp" }));
+		CHECK((FormItems("0x1~no ending,2~B.esm") == Items{ "0x1~no ending", "2~B.esm" }));
+		CHECK((FormItems("0x1~a.esp.backup.ESL,X") == Items{ "0x1~a.esp.backup.ESL", "X" }));
+		CHECK((FormItems("0x1~no ending, X ; n") == Items{ "0x1~no ending", "X" }) && FormItems(" ; 0x1~A.esp").empty() && FormItems("").empty() && FormItems("\v\r, \f").empty());
 	}
 
 	void TestIni()
 	{
 		{
+			// the menu's sections as people edit them: a mark, notes, any line end, any case, words for on and off
 			Config                   c;
 			std::vector<std::string> w;
-			ParseIni(
-				"\xEF\xBB\xBF; a comment\r\n[General]\r\nEnabled = off\r\nWho=1 ; inline\r\nMaxDistance=+7000\r\n"
-				"[hits]\rRadiusBonus=20\rMinRadius=-5\n[Clash]\nOverpowerRatio=3.5\nWeakenSurvivor=no\nShoutStrength=1e3\n"
-				"[Effects]\nMaxExplosionsPerFrame=2.6\nExplosionCooldown=nan\n[Debug]\nLog=yes\n",
-				c, w);
-			CHECK(!c.enabled);
-			CHECK(c.who == 1);
-			NEAR(c.maxDistance, 7000.0f, 0);
-			NEAR(c.radiusBonus, 20.0f, 0);
-			NEAR(c.minRadius, 0.0f, 0);  // clamped
-			NEAR(c.overpowerRatio, 3.5f, 0);
-			CHECK(!c.weakenSurvivor);
-			NEAR(c.tuning.shoutStrength, 1000.0f, 0);
-			CHECK(c.maxExplosionsPerFrame == 3);  // an int is rounded
-			NEAR(c.explosionCooldown, 0.12f, 0);  // nan refused, the default kept
-			CHECK(c.debugLog);
-			CHECK(w.size() == 2);  // MinRadius clamped, nan refused
+			CHECK(ReadMenu(
+				"\xEF\xBB\xBF; a comment\r\n[Settings]\r\nEnabled=0\r\n[clashes]\r\nClashes = off\r\nWho=1 ; inline\r\nHeadOnCatch=+70\r"
+				"ClashLight=-5\nWeakenSurvivor=no\nClashLightPreferred=nan\nLogClashes=yes\n[ Struggles ]\nBarScale=1.5\nBarNames=1\n",
+				c, w));
+			CHECK(!c.enabled && c.who == 1 && !c.weakenSurvivor && c.debugLog && c.struggle.barNames);
+			NEAR(c.headOnCatch, 70.0f, 0);
+			NEAR(c.struggle.barScale, 1.5f, 0);
+			NEAR(c.clashLight, 0.0f, 0);             // held at the end of its range
+			NEAR(c.clashLightPreferred, 100.0f, 0);  // nan refused, the default kept
+			CHECK(w.size() == 2);
 		}
 		{
+			// the rules reader: a line before any section, a foreign section told once, a broken one, no =, no key
 			Config                   c;
 			std::vector<std::string> w;
-			ParseIni("Enabled=0\n[Nope]\nx=1\ny=2\n[General]\nNoSuchThing=1\nWho\n=5\nWho=abc\nWho=12\n[General\nEnabled=0\n", c, w);
-			CHECK(c.enabled);   // the first line had no section; the last is under a broken one
-			CHECK(c.who == 1);  // 12 clamped to 1
-			CHECK(w.size() == 8);
+			ParseRules("Fire=A\n[Nope]\nx=1\ny=2\n[Elements]\nWho\n=5\nFrost=B\n[Elements\nFrost=C\n", c, w);
+			CHECK((c.keywords[1] == std::vector<std::string>{ "B" }) && c.keywords[0] == Config{}.keywords[0]);
+			CHECK(w.size() == 5);
 			for (const auto& s : w) {
 				CHECK(s.starts_with("line "));
 			}
@@ -740,7 +850,7 @@ namespace
 		{
 			Config                   c;
 			std::vector<std::string> w;
-			ParseIni("[Elements]\nFire=A, B ,,b\nFrost=+X\nFrost=+x, Y\nShock=\nWater=Z\n", c, w);
+			ParseRules("[Elements]\nFire=A, B ,,b\nFrost=+X\nFrost=+x, Y\nShock=\nWater=Z\n", c, w);
 			CHECK((c.keywords[0] == std::vector<std::string>{ "A", "B" }));                      // replaced, empties and case-duplicates dropped
 			CHECK((c.keywords[1] == std::vector<std::string>{ "MagicDamageFrost", "X", "Y" }));  // appended
 			CHECK(c.keywords[2].empty());
@@ -749,7 +859,7 @@ namespace
 		{
 			Config                   c;
 			std::vector<std::string> w;
-			ParseIni(
+			ParseRules(
 				"[Reactions]\nFire.Shock=Pass\nArcane vs Physical=Wins\n*.Poison=Annihilate\nPhysical.*=Loses\nFire.Nope=Pass\n"
 				"Fire=Pass\nFire.Frost=Boom\nA.B.C=Pass\n",
 				c, w);
@@ -770,19 +880,19 @@ namespace
 		{
 			Config                   c;
 			std::vector<std::string> w;
-			ParseIni("[Exclude]\nForms=Skyrim.esm|0x10F7ED, Bad Thing, MyProj\nMore=Skyrim.esm|10F7ED,Dawnguard.esm~1\n", c, w);
-			CHECK(c.exclude.size() == 3);  // the duplicate is kept once
+			ParseRules("[Exclude]\nForms=0x10F7ED~Skyrim.esm, Bad Thing, MyProj ; a note\nMore=10F7ED~Skyrim.esm,1~Dawn, guard; #2.esm\n", c, w);
+			CHECK(c.exclude.size() == 3 && c.exclude.back().file == "Dawn, guard; #2.esm");  // the duplicate is kept once
 			CHECK(w.size() == 1);
 		}
 		{
 			// a flood of bad lines is capped in the warnings
-			std::string text = "[General]\n";
+			std::string text = "[Elements]\n";
 			for (int i = 0; i < 1000; ++i) {
 				text += "Bad" + std::to_string(i) + "=1\n";
 			}
 			Config                   c;
 			std::vector<std::string> w;
-			ParseIni(text, c, w);
+			ParseRules(text, c, w);
 			CHECK(w.size() == 200);
 		}
 		// what the menu writes reads back exactly
@@ -846,8 +956,12 @@ namespace
 			k.enemyPower = 0.25f + u(g) * 3.75f;
 			k.dragonPower = 0.25f + u(g) * 3.75f;
 			k.magickaPressure = u(g) * 3;
-			k.surge = u(g) < 0.5f;
-			k.surgePower = 1 + u(g) * 2;
+			k.rally = u(g) < 0.5f;
+			k.rallyPower = 1 + u(g) * 2;
+			k.breakpoint = u(g) < 0.5f;
+			k.breakpointShove = u(g);
+			k.breakpointBeat = 1 + u(g) * 2;
+			k.breakpointPower = 1 + u(g) * 3;
 			k.breakCast = u(g) < 0.5f;
 			k.breakTime = u(g) * 5;
 			k.stagger = u(g) < 0.5f;
@@ -867,8 +981,7 @@ namespace
 			k.barOpacity = 0.1f + u(g) * 0.9f;
 			k.barNames = u(g) < 0.5f;
 			k.barSkills = u(g) < 0.5f;
-			Config back;
-			ParseIni(WriteSettings(c), back, w);
+			const Config back = Stored(c, w);
 			CHECK(w.empty());
 			const auto& kb = back.struggle;
 			CHECK(kb.enabled == k.enabled && kb.sprays == k.sprays && kb.beams == k.beams && kb.breath == k.breath && kb.opposites == k.opposites &&
@@ -878,7 +991,9 @@ namespace
 				  kb.levelWeight == k.levelWeight && kb.spellWeight == k.spellWeight && kb.magickaWeight == k.magickaWeight &&
 				  kb.dualBonus == k.dualBonus && kb.breathStrength == k.breathStrength && kb.wordBonus == k.wordBonus &&
 				  kb.enemyPower == k.enemyPower && kb.dragonPower == k.dragonPower && kb.magickaPressure == k.magickaPressure &&
-				  kb.surge == k.surge && kb.surgePower == k.surgePower);
+				  kb.rally == k.rally && kb.rallyPower == k.rallyPower);
+			CHECK(kb.breakpoint == k.breakpoint && kb.breakpointShove == k.breakpointShove && kb.breakpointBeat == k.breakpointBeat &&
+				  kb.breakpointPower == k.breakpointPower);
 			CHECK(kb.breakCast == k.breakCast && kb.breakTime == k.breakTime && kb.stagger == k.stagger && kb.staggerPlayer == k.staggerPlayer &&
 				  kb.staggerStrength == k.staggerStrength && kb.overwhelmDamage == k.overwhelmDamage && kb.finishers == k.finishers &&
 				  kb.finisherForce == k.finisherForce && kb.intimidate == k.intimidate && kb.xp == k.xp && kb.messages == k.messages);
@@ -898,68 +1013,91 @@ namespace
 				  back.maxContactsPerFrame == c.maxContactsPerFrame && back.skillXP == c.skillXP && back.modEvents == c.modEvents &&
 				  back.debugLog == c.debugLog);
 		}
-		// the shipped defaults are what a fresh Config holds
-		Config                   fresh, reread;
+		// the defaults written and read are a fresh Config again
+		const Config             fresh;
 		std::vector<std::string> w;
-		ParseIni(WriteSettings(fresh), reread, w);
-		CHECK(w.empty());
-		CHECK(WriteSettings(fresh) == WriteSettings(reread));
+		CHECK(SettingValues(Stored(fresh, w)) == SettingValues(fresh) && w.empty());
 		const Range r = RangeOf("radiusbonus");
 		CHECK(r.lo == 0.0f && r.hi == 200.0f);
-		const Range none = RangeOf("nothing");
-		CHECK(none.lo == 0.0f && none.hi == 0.0f);
+		CHECK(RangeOf("nothing").lo == 0.0f && RangeOf("nothing").hi == 0.0f);
 
-		// the sections in their order, and every key once: RangeOf finds a setting by its key alone, whatever the section
-		const std::string text = WriteSettings(fresh);
-		std::size_t       at = 0;
-		for (const char* sec : { "[General]", "[Hits]", "[Clash]", "[Struggle]", "[Power]", "[Aftermath]", "[Show]", "[Effects]", "[Player]",
-				 "[Events]", "[Debug]" }) {
-			const auto found = text.find(sec, at);
-			CHECK(found != std::string::npos);
-			at = found == std::string::npos ? at : found;
-		}
+		// every setting has one home: a line of the menu's file or a number of the advanced file, each key once over both, with a range
+		const std::string     text = WriteMenu(fresh);
 		std::set<std::string> keys;
-		std::size_t           written = 0;
+		const auto            low = [](std::string_view a_key) {
+			std::string out(a_key);
+			std::ranges::transform(out, out.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+			return out;
+		};
+		std::size_t written = 0;
 		for (std::size_t start = 0; start < text.size();) {
 			const auto        end = text.find('\n', start);
 			const std::string line = text.substr(start, end == std::string::npos ? std::string::npos : end - start);
 			start = end == std::string::npos ? text.size() : end + 1;
-			const auto eq = line.find('=');
-			if (line.empty() || line[0] == ';' || line[0] == '[' || eq == std::string::npos) {
-				continue;
+			if (const auto eq = line.find('='); !line.empty() && line[0] != ';' && line[0] != '[' && eq != std::string::npos) {
+				keys.insert(low(line.substr(0, eq)));
+				++written;
 			}
-			std::string key = line.substr(0, eq);
-			const Range kr = RangeOf(key);
-			CHECK(kr.hi > kr.lo);  // found, and a real range
-			for (auto& ch : key) {
-				ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-			}
-			keys.insert(key);
+		}
+		CHECK(written == 39);
+		CHECK(text.starts_with("\n[Clashes]\n; ") && text.find("\nClashes=1\n") < text.find("\n[Struggles]\n") && text.find("\nStruggles=1\n") > text.find("\n[Struggles]\n"));
+		CHECK(Numbers().size() == 59 && NumbersOf(fresh).size() == 59);
+		for (const auto& n : Numbers()) {
+			CHECK(!n.section.empty() && n.hi > n.lo && n.def >= n.lo && n.def <= n.hi && RangeOf(n.key).hi == n.hi);
+			keys.insert(low(n.key));
 			++written;
 		}
-		CHECK(written == 85);  // 30 before the struggles (2 of them head on), 46 of them, 9 of auto lock
-		CHECK(keys.size() == written);
+		CHECK(keys.size() == 98 && written == 98 && SettingValues(fresh).size() == 98);
+		{
+			// the menu's sections read as people edit them: any case, spaces, notes, words for on and off, the last of two lines, the two
+			// sections swapped, Windows line ends; other sections left alone
+			Config                   c;
+			std::vector<std::string> said;
+			CHECK(ReadMenu("\xEF\xBB\xBF[Settings]\r\nEnabled=0\r\n[ clashes ]\r\n CLASHES = off ; note\r\nWho=1\r\nWho=0\r\nWho=1\r\nRally=no\r\n[STRUGGLES]\r\nClashLight=250\r\n", c, said));
+			CHECK(!c.enabled && c.who == 1 && !c.struggle.rally && c.clashLight == 250.0f && said.empty());
+			// what it cannot use keeps the default and is said
+			Config d;
+			CHECK(ReadMenu("[Clashes]\nWho=both\nClashLight=999\nPushTime=5\nNope=1\nBoltsMeet=2\n", d, said));
+			CHECK(d.who == 0 && d.clashLight == 300.0f && d.struggle.pushTime == Config{}.struggle.pushTime && d.boltsMeet && said.size() == 5);
+			CHECK(said.size() == 5 && said[2].find("Advanced Settings") != std::string::npos);
+			// neither section there: nothing is taken, and the caller hears it
+			CHECK(!ReadMenu("", d, said) && !ReadMenu("[Settings]\nClashes=0\n", d, said) && d.enabled);
+			// a flood is capped
+			said.clear();
+			std::string flood = "[Clashes]\n";
+			for (int i = 0; i < 1000; ++i) {
+				flood += std::string(200, 'x') + "=1\n";
+			}
+			CHECK(ReadMenu(flood, d, said) && said.size() == 64 && said[0].size() < 100);
+		}
+		{
+			// a page's change goes in alone: what another thread changed meanwhile stays
+			Config now, drawn, edited;
+			now.boltsMeet = false;  // changed since the page drew
+			now.struggle.pushTime = 9;
+			edited.who = 1;
+			edited.struggle.pushTime = 3;  // no menu setting: never taken from a page
+			TakeMenu(now, edited, drawn);
+			CHECK(now.who == 1 && !now.boltsMeet && now.struggle.pushTime == 9.0f);
+		}
+		{
+			// a rules file sets rules alone
+			Config                   c;
+			std::vector<std::string> said;
+			ParseRules("[Clashes]\nClashes=0\nWho=1\n[Elements]\nFire=A\n[Struggle]\nPushTime=9\n", c, said);
+			CHECK(c.enabled && c.who == 0 && c.struggle.pushTime == Config{}.struggle.pushTime && c.keywords[0].size() == 1 && said.size() == 2);
+			// numbers out of range or none are held or left
+			std::vector<float> wild(Numbers().size(), std::numeric_limits<float>::quiet_NaN());
+			wild[0] = 1e9f;
+			SetNumbers(c, wild);
+			CHECK(NumbersOf(c)[0] == Numbers()[0].hi && NumbersOf(c)[1] == Numbers()[1].def);
+			SetNumbers(c, std::vector<float>{ 600.0f });
+			CHECK(NumbersOf(c)[0] == 600.0f);
+		}
 		const Range push = RangeOf("PushTime"), scale = RangeOf("barscale"), source = RangeOf("SkillSource");
 		CHECK(push.lo == 1.0f && push.hi == 30.0f);
 		CHECK(scale.lo == 0.5f && scale.hi == 2.0f);
 		CHECK(source.lo == 0.0f && source.hi == 2.0f);
-		{
-			Config                   c;
-			std::vector<std::string> warns;
-			ParseIni("[struggle]\nPushTime=99\n", c, warns);
-			NEAR(c.struggle.pushTime, 30.0f, 0);
-			CHECK(warns.size() == 1);
-			warns.clear();
-			ParseIni("[Power]\nSkillSource=1.6\nNoSuchPower=2\nskillweight=2.5\n[Show]\nStruggleBar=off\n", c, warns);
-			CHECK(c.struggle.skillSource == 2);
-			NEAR(c.struggle.skillWeight, 2.5f, 0);
-			CHECK(!c.struggle.bar);
-			CHECK(warns.size() == 1);  // the unknown key
-			warns.clear();
-			ParseIni("[Power]\nPushTime=5\n", c, warns);  // a key in the wrong section is unknown there
-			CHECK(warns.size() == 1);
-			NEAR(c.struggle.pushTime, 30.0f, 0);
-		}
 	}
 
 	void TestFrameDecisions()
@@ -970,6 +1108,8 @@ namespace
 		NEAR(Radius(-5, c), 12.0f, 1e-5);
 		NEAR(Radius(NAN, c), 12.0f, 1e-5);
 		NEAR(Radius(1e9f, c), 256.0f, 0);
+		NEAR(Radius(900.0f, c, true), 912.0f, 1e-3);  // a shout's cone far out: not cut at 256
+		NEAR(Radius(1e9f, c, true), 1.0e4f, 0);
 		c.radiusBonus = 0;
 		NEAR(Radius(1, c), 4.0f, 0);  // the minimum
 		c.maxRadius = 2;              // a maximum below the minimum: the minimum wins
@@ -1041,7 +1181,7 @@ namespace
 	{
 		std::string here = __FILE__;  // the package beside the tests, wherever the tests run from
 		here = here.substr(0, here.find_last_of("/\\") + 1);
-		const std::string rules = here + "../package/SKSE/Plugins/SpellMasteryHeat Clash Rules.ini";
+		const std::string rules = here + "../package/SKSE/Plugins/Crossfire Clash Rules.ini";
 		const char*       path = rules.c_str();
 		std::FILE*        f = std::fopen(path, "rb");
 		CHECK(f != nullptr);
@@ -1053,10 +1193,16 @@ namespace
 		for (std::size_t n; (n = std::fread(buf, 1, sizeof(buf), f)) > 0;) {
 			text.append(buf, n);
 		}
+		// a read that failed is no end of the file: the defaults parsed from nothing would pass the checks below
+		const bool readFailed = std::ferror(f) != 0;
 		std::fclose(f);
+		CHECK(!readFailed && !text.empty());
+		if (readFailed) {
+			return;
+		}
 		Config                   c;
 		std::vector<std::string> w;
-		ParseIni(text, c, w);
+		ParseRules(text, c, w);
 		for (const auto& s : w) {
 			std::printf("  shipped rules: %s\n", s.c_str());
 		}
@@ -1070,8 +1216,8 @@ namespace
 	{
 		std::mt19937                       g(2026);
 		std::uniform_int_distribution<int> len(0, 400), byte(0, 255), pick(0, 9);
-		const char*                        pieces[]{ "[General]", "[Elements]", "[Reactions]", "[Exclude]", "=", "\n", "\r", ",", "*.", "|0x" };
-		for (int i = 0; i < 20000; ++i) {
+		const char*                        pieces[]{ "[General]", "[Elements]", "[Reactions]", "[Exclude]", "=", "\n", "\r", ",", "*.", "0x1~" };
+		for (int i = 0; i < Rounds(20000); ++i) {
 			std::string s;
 			const int   n = len(g);
 			for (int k = 0; k < n; ++k) {
@@ -1083,7 +1229,7 @@ namespace
 			}
 			Config                   c;
 			std::vector<std::string> w;
-			ParseIni(s, c, w);
+			ParseRules(s, c, w);
 			FormRef r;
 			(void)ParseFormRef(s, r);
 			CHECK(w.size() <= 200);
@@ -1117,7 +1263,7 @@ namespace
 	// A's muzzle at the origin and B's 1000 units along x, both reaching 2000, met halfway: locked at the default chance
 	Struggle Locked(const StruggleConfig& k, bool a_breath = false)
 	{
-		return Begin(1, 2, Action::kClash, { 500, 0, 0 }, { 0, 0, 0 }, { 1000, 0, 0 }, 2000.0f, 2000.0f, false, a_breath, false, 0, k);
+		return Begin(1, 2, { Action::kClash, { 500, 0, 0 }, { 0, 0, 0 }, { 1000, 0, 0 }, 2000.0f, 2000.0f, false, a_breath, false }, 0, k);
 	}
 
 	constexpr Sight kBoth{ true, true, true };
@@ -1190,15 +1336,16 @@ namespace
 			s.player = (a_bits & 16) != 0;
 			s.npc = (a_bits & 32) != 0;
 			s.dragon = (a_bits & 64) != 0;
-			s.busy = (a_bits & 128) != 0;
 			return s;
 		};
-		std::array<LockSide, 256> sides;
-		for (int i = 0; i < 256; ++i) {
+		std::array<LockSide, 128> sides;
+		for (int i = 0; i < 128; ++i) {
 			sides[static_cast<std::size_t>(i)] = side(i);
 		}
-		long wrong = 0, lopsided = 0, cases = 0;
-		for (int sw = 0; sw < 128; ++sw) {
+		long      wrong = 0, lopsided = 0, cases = 0, sets = 0;
+		const int stride = gShare > 1 ? 37 : 1;
+		for (int sw = 0; sw < 128; sw += stride) {
+			++sets;
 			StruggleConfig k;
 			k.enabled = (sw & 1) != 0;
 			k.sprays = (sw & 2) != 0;
@@ -1215,7 +1362,7 @@ namespace
 				for (const LockSide& b : sides) {
 					for (int act = 0; act < 5; ++act) {
 						const auto action = static_cast<Action>(act);
-						bool       want = k.enabled && a.actor && b.actor && a.alive && b.alive && !a.busy && !b.busy && on(a) && on(b);
+						bool       want = k.enabled && a.actor && b.actor && a.alive && b.alive && on(a) && on(b);
 						want = want && (action == Action::kClash || (action == Action::kAnnihilate && k.opposites));
 						want = want && (a.player || b.player || k.betweenOthers);
 						want = want && (k.creatures || (!creature(a) && !creature(b)));
@@ -1229,7 +1376,7 @@ namespace
 		}
 		CHECK(wrong == 0);
 		CHECK(lopsided == 0);
-		CHECK(cases == 128L * 256 * 256 * 5);
+		CHECK(cases == sets * 128 * 128 * 5 && (gShare > 1 || sets == 128));
 
 		const StruggleConfig k;
 		const LockSide       you = Side(Stream::kSpray, true, true, false), mage = Side(Stream::kSpray, false, true, false);
@@ -1243,11 +1390,10 @@ namespace
 		noOpposites.opposites = false;
 		CHECK(!MayLock(you, mage, Action::kAnnihilate, noOpposites));
 		CHECK(MayLock(you, mage, Action::kClash, noOpposites));
-		LockSide busy = mage, dead = mage, trap = mage;
-		busy.busy = true;
+		LockSide dead = mage, trap = mage;
 		dead.alive = false;
 		trap.actor = false;
-		CHECK(!MayLock(you, busy, Action::kClash, k) && !MayLock(dead, you, Action::kClash, k) && !MayLock(you, trap, Action::kClash, k));
+		CHECK(!MayLock(dead, you, Action::kClash, k) && !MayLock(you, trap, Action::kClash, k));
 		StruggleConfig onlyYours;
 		onlyYours.betweenOthers = false;
 		CHECK(!MayLock(mage, atronach, Action::kClash, onlyYours) && !MayLock(mage, dragon, Action::kClash, onlyYours));
@@ -1299,7 +1445,7 @@ namespace
 		std::mt19937                          g(17);
 		std::uniform_real_distribution<float> pos(-2000.0f, 2000.0f), dir(-1.0f, 1.0f);
 		int                                   facing = 0;
-		for (int i = 0; i < 20000; ++i) {
+		for (int i = 0; i < Rounds(20000); ++i) {
 			const Vec3 ma{ pos(g), pos(g), pos(g) * 0.1f }, mb{ pos(g), pos(g), pos(g) * 0.1f };
 			// half aimed roughly at each other, half anywhere
 			Vec3 aa{ dir(g), dir(g), dir(g) }, ab{ dir(g), dir(g), dir(g) };
@@ -1312,7 +1458,7 @@ namespace
 			CHECK(x == Facing(mb, ab, ma, aa, 150.0f));
 			facing += x ? 1 : 0;
 		}
-		CHECK(facing > 1000);  // the random cases really did face each other now and then
+		CHECK(facing > Rounds(1000));  // the random cases really did face each other now and then
 	}
 
 	void TestSkill()
@@ -1416,17 +1562,20 @@ namespace
 		k.spellWeight = val(0, 2);
 		k.magickaWeight = val(0, 2);
 		k.dualBonus = val(1, 3);
-		k.surgePower = val(1, 3);
+		k.rallyPower = val(1, 3);
 		k.skillAlwaysWins = u(g) < 0.5f;
-		k.surge = u(g) < 0.5f;
+		k.rally = u(g) < 0.5f;
 		return k;
 	}
 
 	void TestLogPower()
 	{
 		std::mt19937 g(11);
-		for (int i = 0; i < 20000; ++i) {
-			const float p = LogPower(RandomCaster(g, true), RandomWeights(g, true));
+		for (int i = 0; i < Rounds(20000); ++i) {
+			// one draw a statement: the order of a call's arguments is the compiler's choice
+			const Caster         c = RandomCaster(g, true);
+			const StruggleConfig w = RandomWeights(g, true);
+			const float          p = LogPower(c, w);
 			CHECK(std::isfinite(p) && std::abs(p) < 100.0f);
 		}
 		// the most there can be, and the least
@@ -1470,14 +1619,17 @@ namespace
 		// more of anything never pushes less, and pushes more when it counts
 		std::uniform_real_distribution<float> u(0.0f, 1.0f);
 		const auto                            weight = [&](float hi) { return u(g) < 0.2f ? 0.0f : 0.05f + u(g) * (hi - 0.05f); };
-		for (int i = 0; i < 5000; ++i) {
+		for (int i = 0; i < Rounds(5000); ++i) {
 			StruggleConfig k;
 			k.skillWeight = weight(3);
 			k.levelWeight = weight(3);
 			k.spellWeight = weight(2);
 			k.magickaWeight = weight(2);
 			k.dualBonus = u(g) < 0.2f ? 1.0f : 1.05f + u(g) * 1.95f;
-			Caster c = Mage(u(g) * 250, 1 + u(g) * 249, 1 + u(g) * 999);
+			const float skill = u(g) * 250;
+			const float level = 1 + u(g) * 249;
+			const float cost = 1 + u(g) * 999;
+			Caster      c = Mage(skill, level, cost);
 			c.magicka = u(g) * 0.9f;
 			c.mult = 0.1f + u(g) * 9.9f;
 			const float before = LogPower(c, k);
@@ -1506,7 +1658,7 @@ namespace
 	{
 		std::mt19937                          g(23);
 		std::uniform_real_distribution<float> u(0.0f, 1.0f);
-		for (int i = 0; i < 200000; ++i) {
+		for (int i = 0; i < Rounds(200000); ++i) {
 			const bool           garbage = i % 4 == 0;
 			const Caster         a = RandomCaster(g, garbage), b = RandomCaster(g, garbage);
 			const StruggleConfig k = RandomWeights(g, garbage);
@@ -1527,10 +1679,113 @@ namespace
 		twice.mult = 2;
 		NEAR(Advantage(twice, Mage(50), k), 1.0f / 3.0f, 1e-5);
 		NEAR(Advantage(Mage(50), twice, k), -1.0f / 3.0f, 1e-5);
-		// a surge pushes harder by SurgePower
-		StruggleConfig surge;
-		surge.surgePower = 2;
-		NEAR(Advantage(Mage(50), Mage(50), surge, true, false), 1.0f / 3.0f, 1e-5);
+		// a rally pushes harder by RallyPower
+		StruggleConfig rally;
+		rally.rallyPower = 2;
+		NEAR(Advantage(Mage(50), Mage(50), rally, true, false), 1.0f / 3.0f, 1e-5);
+		// so does a Surge released during the lock, by BreakpointPower (2 by default); both on is even again
+		NEAR(Advantage(Mage(50), Mage(50), k, false, false, true, false), 1.0f / 3.0f, 1e-5);
+		CHECK(Advantage(Mage(50), Mage(50), k, false, false, true, true) == 0.0f);
+	}
+
+	// Surge Breakpoint: the shove on and off the meeting point's pulse, the push for the burst, and its switch
+	void TestBreakpoint()
+	{
+		const StruggleConfig k;
+		const float          nan = std::numeric_limits<float>::quiet_NaN();
+		CHECK(OnTheBeat(0.0f) && OnTheBeat(kKnotBeat) && OnTheBeat(kKnotBeat * 3.0f - 0.1f) && OnTheBeat(kKnotBeat * 2.0f + kOnBeat * 0.9f));
+		CHECK(!OnTheBeat(kKnotBeat * 0.5f) && !OnTheBeat(kKnotBeat + kOnBeat + 0.01f) && !OnTheBeat(-1.0f) && !OnTheBeat(nan));
+		NEAR(BreakpointShove(kKnotBeat * 0.5f, k), k.breakpointShove, 1e-6);
+		NEAR(BreakpointShove(kKnotBeat * 2.0f, k), k.breakpointShove * k.breakpointBeat, 1e-6);
+		// A's release shoves toward B's hands, B's toward A's; the shove is kept for the bar's flash
+		Struggle a = Locked(k);
+		a.age = kKnotBeat * 0.5f;
+		NEAR(Breakpoint(a, true, 6.0f, k), k.breakpointShove, 1e-6);
+		NEAR(a.balance, k.breakpointShove, 1e-6);
+		CHECK(a.overA == 6.0f && a.overB == 0.0f && !a.shoveOnBeat);
+		NEAR(a.shoveAge, kKnotBeat * 0.5f, 1e-6);
+		Struggle b = Locked(k);
+		b.age = kKnotBeat;
+		(void)Breakpoint(b, false, 6.0f, k);
+		NEAR(b.balance, -k.breakpointShove * k.breakpointBeat, 1e-6);
+		CHECK(b.shoveOnBeat && b.overB == 6.0f && b.overA == 0.0f);
+		// equal mages: the side in Surge leads by a third (twice as hard) until its burst is over, then they are even
+		Struggle c = Locked(k);
+		c.age = 1.0f;
+		(void)Breakpoint(c, true, 0.5f, k);
+		NEAR(Advance(c, Mage(50), Mage(50), kBoth, 0.1f, k).lead, 1.0f / 3.0f, 1e-5);
+		for (int i = 0; i < 6; ++i) {
+			(void)Advance(c, Mage(50), Mage(50), kBoth, 0.1f, k);
+		}
+		CHECK(Advance(c, Mage(50), Mage(50), kBoth, 0.1f, k).lead == 0.0f && c.overA == 0.0f);
+		// a shove to the hands breaks through on the next step
+		Struggle d = Locked(k);
+		d.age = 1.0f;
+		d.balance = 0.9f;
+		(void)Breakpoint(d, true, 6.0f, k);
+		CHECK(d.balance == 1.0f);
+		const StruggleStep broke = Advance(d, Mage(50), Mage(50), kBoth, 0.05f, k);
+		CHECK(broke.event == StruggleEvent::kOverwhelmed && broke.aWon);
+		// ... even against a stronger caster whose push that step would move the front back off the hands
+		StruggleConfig weak = k;
+		weak.breakpointPower = 1.0f;
+		weak.skillAlwaysWins = false;
+		Struggle d2 = Locked(weak);
+		d2.age = 1.0f;
+		d2.balance = 0.95f;
+		(void)Breakpoint(d2, true, 6.0f, weak);
+		CHECK(d2.balance == 1.0f);
+		const StruggleStep held = Advance(d2, Mage(10), Mage(100), kBoth, 0.2f, weak);
+		CHECK(held.event == StruggleEvent::kOverwhelmed && held.aWon);
+		// ... but never the less skilled caster's where skill always wins, however far the shove is set to go: the lock goes on and the
+		// more skilled one wins it, from either side; the more skilled one's own shove breaks through
+		StruggleConfig whole = k;
+		whole.breakpointShove = 1.0f;
+		for (const bool sideA : { true, false }) {
+			const auto  less = Mage(20), more = Mage(60);
+			const auto &casterA = sideA ? less : more, &casterB = sideA ? more : less;
+			Struggle    s = Locked(whole);
+			s.age = 1.0f;
+			(void)Breakpoint(s, sideA, 6.0f, whole);
+			CHECK(std::abs(s.balance) == 1.0f);
+			StruggleStep step = Advance(s, casterA, casterB, kBoth, 0.05f, whole);
+			CHECK(step.event == StruggleEvent::kNone && s.phase == Phase::kLocked && std::abs(s.balance) < kShoveHolds + 1e-6f);
+			for (int i = 0; i < 4000 && step.event == StruggleEvent::kNone; ++i) {
+				step = Advance(s, casterA, casterB, kBoth, 0.05f, whole);
+			}
+			CHECK(step.event == StruggleEvent::kOverwhelmed && step.aWon == !sideA);
+			Struggle t = Locked(whole);
+			t.age = 1.0f;
+			(void)Breakpoint(t, !sideA, 6.0f, whole);
+			const StruggleStep won = Advance(t, casterA, casterB, kBoth, 0.05f, whole);
+			CHECK(won.event == StruggleEvent::kOverwhelmed && won.aWon == !sideA);
+			// ahead by a shove as the time runs out: a draw
+			StruggleConfig brief = whole;
+			brief.maxTime = 1.0f;
+			Struggle u = Locked(brief);
+			u.age = 0.99f;
+			(void)Breakpoint(u, sideA, 6.0f, brief);
+			CHECK(Advance(u, casterA, casterB, kBoth, 0.05f, brief).event == StruggleEvent::kDraw);
+		}
+		// switched off, or not locked: nothing moves
+		StruggleConfig off;
+		off.breakpoint = false;
+		Struggle e = Locked(off);
+		CHECK(Breakpoint(e, true, 6.0f, off) == 0.0f && e.balance == 0.0f && e.overA == 0.0f && e.shoveAge < 0.0f);
+		Struggle f = Locked(k);
+		f.overA = 3.0f;
+		f.age = 1.0f;
+		CHECK(Advance(f, Mage(50), Mage(50), kBoth, 0.1f, off).lead == 0.0f);  // a burst left over pushes nothing once it is off
+		Struggle g = Locked(k);
+		g.phase = Phase::kCooldown;
+		CHECK(Breakpoint(g, true, 6.0f, k) == 0.0f && g.balance == 0.0f);
+		// garbage stays sane
+		Struggle h = Locked(k);
+		h.age = nan;
+		h.balance = std::numeric_limits<float>::infinity();
+		const float shove = Breakpoint(h, false, -5.0f, k);
+		CHECK(std::isfinite(shove) && std::isfinite(h.balance) && h.balance >= -1.0f && h.balance <= 1.0f && h.overB == 0.0f);
+		CHECK(std::isfinite(Breakpoint(h, true, nan, k)) && h.overA == 0.0f);
 	}
 
 	// the owner's rule: the higher magic skill always wins
@@ -1540,11 +1795,11 @@ namespace
 		std::uniform_real_distribution<float> u(0.0f, 1.0f);
 		StruggleConfig                        plain;
 		plain.skillAlwaysWins = false;
-		for (int i = 0; i < 20000; ++i) {
+		for (int i = 0; i < Rounds(20000); ++i) {
 			StruggleConfig k;
 			k.enemyPower = 4;
-			k.surge = true;
-			k.surgePower = 1 + u(g) * 2;
+			k.rally = true;
+			k.rallyPower = 1 + u(g) * 2;
 			k.skillWeight = u(g) * 3;
 			k.levelWeight = u(g) * 3;
 			k.spellWeight = u(g) * 2;
@@ -1556,9 +1811,9 @@ namespace
 			strong.magicka = 0;
 			weak.dual = true;
 			weak.mult = PowerMult(true, u(g) < 0.5f, 0, k);
-			const bool surging = u(g) < 0.5f;
-			CHECK(Advantage(strong, weak, k, false, surging) >= kMinLead);
-			CHECK(Advantage(weak, strong, k, surging, false) <= -kMinLead);
+			const bool rallying = u(g) < 0.5f;
+			CHECK(Advantage(strong, weak, k, false, rallying) >= kMinLead);
+			CHECK(Advantage(weak, strong, k, rallying, false) <= -kMinLead);
 		}
 		// less than a point apart, or a breath on either side: a plain contest
 		const StruggleConfig k;
@@ -1577,6 +1832,15 @@ namespace
 		Caster boosted = Mage(20, 30);
 		boosted.mult = 4;
 		CHECK(Advantage(boosted, Mage(60), plain) > 0.0f && Advantage(boosted, Mage(60), k) < 0.0f);
+	}
+
+	// seconds from the lock to the breakthrough at this lead and pace (kBreathPace with a breath, else 1), by the push's own rate: what
+	// the simulated struggles are held against. 1e6 for never
+	float SecondsToWin(float a_lead, float a_pace, const StruggleConfig& a_config)
+	{
+		const float lead = std::isfinite(a_lead) ? std::clamp(std::abs(a_lead), 0.0f, 1.0f) : 0.0f;
+		const float rate = PushRate(a_config) * lead * (std::isfinite(a_pace) ? std::max(a_pace, 0.0f) : 1.0f);
+		return rate > 0.0f ? std::min(kLockIn + 1.0f / rate, 1.0e6f) : 1.0e6f;
 	}
 
 	// the worked examples in the design, at the defaults
@@ -1767,9 +2031,12 @@ namespace
 				StruggleConfig kk;
 				kk.pushTime = pushTime;
 				kk.enemyPower = 4;
-				kk.surge = u(g) < 0.5f;
+				kk.rally = u(g) < 0.5f;
 				const float high = 5 + u(g) * 295;
-				Caster      strong = Mage(high, 1 + u(g) * 50), weak = Mage(high - 5, 1 + u(g) * 299, 1 + u(g) * 200);
+				const float strongLevel = 1 + u(g) * 50;
+				const float weakLevel = 1 + u(g) * 299;
+				const float weakCost = 1 + u(g) * 200;
+				Caster      strong = Mage(high, strongLevel), weak = Mage(high - 5, weakLevel, weakCost);
 				strong.magicka = u(g);
 				weak.dual = u(g) < 0.5f;
 				weak.mult = PowerMult(true, false, 0, kk);
@@ -1791,33 +2058,33 @@ namespace
 		CHECK(quiet && s.balance == 0.0f && s.phase == Phase::kLocked);
 	}
 
-	void TestSurgeDrainsSparks()
+	void TestRallyDrainsSparks()
 	{
 		const float dt = 1.0f / 60.0f;
-		// a surge: once per side, when pushed 0.6 of the way back, for three seconds
+		// a rally: once per side, when pushed 0.6 of the way back, for three seconds
 		for (const bool aLoses : { true, false }) {
 			StruggleConfig k;
-			k.surge = true;
+			k.rally = true;
 			k.pushTime = 30;
 			k.maxTime = 0;
 			const Caster a = Mage(aLoses ? 40.0f : 80.0f), b = Mage(aLoses ? 80.0f : 40.0f);
 			Struggle     s = Locked(k);
-			int          surges = 0, others = 0;
+			int          rallies = 0, others = 0;
 			double       t = 0.0, began = -1.0, ended = -1.0;
 			float        leadBefore = 0.0f, leadDuring = 0.0f;
 			while (t < 200.0) {
 				const float        before = s.balance, lastLead = s.lead;
 				const StruggleStep step = Advance(s, a, b, kBoth, dt, k);
 				t += static_cast<double>(dt);
-				if (aLoses ? step.surgeA : step.surgeB) {
-					++surges;
+				if (aLoses ? step.rallyA : step.rallyB) {
+					++rallies;
 					began = t;
-					CHECK(aLoses ? (before <= -kSurgeAt && s.balance <= -kSurgeAt) : (before >= kSurgeAt && s.balance >= kSurgeAt));
+					CHECK(aLoses ? (before <= -kRallyAt && s.balance <= -kRallyAt) : (before >= kRallyAt && s.balance >= kRallyAt));
 					leadBefore = lastLead;
 					leadDuring = s.lead;
 				}
-				others += (aLoses ? step.surgeB : step.surgeA) ? 1 : 0;
-				if (began >= 0.0 && ended < 0.0 && (aLoses ? s.surgeA : s.surgeB) == 0.0f) {
+				others += (aLoses ? step.rallyB : step.rallyA) ? 1 : 0;
+				if (began >= 0.0 && ended < 0.0 && (aLoses ? s.rallyA : s.rallyB) == 0.0f) {
 					ended = t;
 				}
 				if (step.event != StruggleEvent::kNone) {
@@ -1825,22 +2092,22 @@ namespace
 					break;
 				}
 			}
-			CHECK(surges == 1 && others == 0);
-			CHECK(aLoses ? s.surgedA && !s.surgedB : s.surgedB && !s.surgedA);
-			NEAR(ended - began, static_cast<double>(kSurgeTime), 1.5 * static_cast<double>(dt));
+			CHECK(rallies == 1 && others == 0);
+			CHECK(aLoses ? s.ralliedA && !s.ralliedB : s.ralliedB && !s.ralliedA);
+			NEAR(ended - began, static_cast<double>(kRallyTime), 1.5 * static_cast<double>(dt));
 			CHECK(std::abs(leadDuring) < std::abs(leadBefore) && std::abs(leadDuring) >= kMinLead);
 		}
 		{
-			StruggleConfig k;  // surge off: never
+			StruggleConfig k;  // rally off: never
 			k.maxTime = 0;
 			Struggle     s = Locked(k);
 			StruggleStep last;
 			bool         any = false;
 			for (int i = 0; i < 2000 && last.event == StruggleEvent::kNone; ++i) {
 				last = Advance(s, Mage(40), Mage(80), kBoth, dt, k);
-				any = any || last.surgeA || last.surgeB;
+				any = any || last.rallyA || last.rallyB;
 			}
-			CHECK(!any && !s.surgedA && last.event == StruggleEvent::kOverwhelmed);
+			CHECK(!any && !s.ralliedA && last.event == StruggleEvent::kOverwhelmed);
 		}
 
 		// drains: what MagickaDrain says for the side pushed back, and nothing for breath, staffs, at even, or unseen
@@ -1875,22 +2142,62 @@ namespace
 				}
 			}
 		}
-		// sparks: every half second while both push
+		// sparks: every kSparkEvery of the lock's own clock while both push, every second one the knot's pulse (the beat
+		// Breakpoint is timed to), so the world's flash and thump fall on it
 		{
 			StruggleConfig k;
 			k.maxTime = 0;
 			Struggle s = Locked(k);
-			int      sparks = 0;
-			double   t = 0.0, last = 0.0;
+			int      sparks = 0, beats = 0;
+			double   t = 0.0, last = 0.0, lastBeat = -1.0;
+			bool     onBeat = true, beatGaps = true;
 			for (int i = 0; i < 600; ++i) {
 				t += static_cast<double>(dt);
-				if (Advance(s, Mage(50), Mage(50), kBoth, dt, k).spark) {
+				const auto step = Advance(s, Mage(50), Mage(50), kBoth, dt, k);
+				CHECK(!step.beat || step.spark);
+				if (step.spark) {
 					++sparks;
-					NEAR(t - last, static_cast<double>(kSparkEvery), 1.5 * static_cast<double>(dt));
+					if (last > 0.0) {
+						NEAR(t - last, static_cast<double>(kSparkEvery), 1.5 * static_cast<double>(dt));
+					}
 					last = t;
 				}
+				if (step.beat) {
+					++beats;
+					onBeat = onBeat && OnTheBeat(s.age);
+					if (lastBeat >= 0.0) {
+						beatGaps = beatGaps && std::abs((t - lastBeat) - static_cast<double>(kKnotBeat)) <= 1.5 * static_cast<double>(dt);
+					}
+					lastBeat = t;
+				}
 			}
-			CHECK(sparks == 20 || sparks == 19);
+			CHECK(sparks >= 15 && sparks <= 17);
+			CHECK(beats >= 7 && beats <= 9 && onBeat && beatGaps);
+			// a long step over a pulse that ends past the window: a spark, and no pulse a release would miss
+			Struggle late = Locked(k);
+			late.age = 4.75f;
+			const auto over = Advance(late, Mage(50), Mage(50), kBoth, 0.25f, k);
+			CHECK(over.spark && !over.beat && !OnTheBeat(late.age));
+		}
+		// no spark while one side is unseen: two like locks run seen to just before the first spark, then across it - both seen in
+		// one (it sparks), one side hidden in the other (none; three frames stay inside kGrace, so the lock goes on)
+		{
+			StruggleConfig k;
+			k.maxTime = 0;
+			Struggle seen = Locked(k);
+			Struggle hid = Locked(k);
+			Sight    one;
+			one.seenA = true;
+			for (int i = 0; i < 35; ++i) {
+				static_cast<void>(Advance(seen, Mage(50), Mage(50), kBoth, dt, k));
+				static_cast<void>(Advance(hid, Mage(50), Mage(50), kBoth, dt, k));
+			}
+			bool sparked = false, none = true;
+			for (int i = 0; i < 3; ++i) {
+				sparked = Advance(seen, Mage(50), Mage(50), kBoth, dt, k).spark || sparked;
+				none = !Advance(hid, Mage(50), Mage(50), one, dt, k).spark && none;
+			}
+			CHECK(sparked && none);
 		}
 	}
 
@@ -1926,7 +2233,7 @@ namespace
 		never.chance = 0;
 		Struggle s = Locked(never);
 		CHECK(s.phase == Phase::kDeclined);
-		for (int i = 0; i < 300; ++i) {
+		for (int i = 0; i < Rounds(300); ++i) {
 			CHECK(Advance(s, Mage(80), Mage(40), kBoth, dt, never).event == StruggleEvent::kNone);
 		}
 		CHECK(s.phase == Phase::kDeclined && s.balance == 0.0f);
@@ -1945,7 +2252,7 @@ namespace
 
 	bool AllFinite(const Struggle& s, const StruggleStep& a_step)
 	{
-		for (const float f : { s.balance, s.startShare, s.age, s.quietA, s.quietB, s.timer, s.lead, s.surgeA, s.surgeB, s.nextSpark, s.reachA,
+		for (const float f : { s.balance, s.startShare, s.age, s.quietA, s.quietB, s.timer, s.lead, s.rallyA, s.rallyB, s.reachA,
 				 s.reachB, a_step.lead, a_step.drainA, a_step.drainB }) {
 			if (!std::isfinite(f)) {
 				return false;
@@ -1959,7 +2266,7 @@ namespace
 		std::mt19937                          g(77);
 		std::uniform_real_distribution<float> u(0.0f, 1.0f);
 		const float                           dts[]{ NAN, -1.0f, INFINITY, -INFINITY, 1e9f, 0.0f, 1.0f / 60.0f, 1e-30f };
-		for (int round = 0; round < 400; ++round) {
+		for (int round = 0; round < Rounds(400); ++round) {
 			const Caster   a = RandomCaster(g, true), b = RandomCaster(g, true);
 			StruggleConfig k = RandomWeights(g, round % 2 == 0);
 			k.pushTime = Garbage(g, 1, 30);
@@ -1969,8 +2276,7 @@ namespace
 			k.chance = Garbage(g, 0, 100);
 			const Vec3   meet{ Garbage(g, 0, 1000), 0, 0 }, far{ Garbage(g, -5000, 5000), 0, 0 };
 			const float  reachA = Garbage(g, 0, 3000), reachB = Garbage(g, 0, 3000);
-			Struggle     s = Begin(7, 3, Action::kClash, meet, { 0, 0, 0 }, far, reachA, reachB, round % 5 == 0, round % 3 == 0, round % 7 == 0,
-				static_cast<std::uint64_t>(round), k);
+			Struggle     s = Begin(7, 3, { Action::kClash, meet, { 0, 0, 0 }, far, reachA, reachB, round % 5 == 0, round % 3 == 0, round % 7 == 0 }, static_cast<std::uint64_t>(round), k);
 			StruggleStep step;
 			CHECK(AllFinite(s, step));
 			for (int i = 0; i < 200; ++i) {
@@ -1989,7 +2295,6 @@ namespace
 		s.balance = NAN;
 		s.age = INFINITY;
 		s.quietA = -5;
-		s.nextSpark = NAN;
 		s.lead = INFINITY;
 		const StruggleStep step = Advance(s, Mage(50), Mage(40), kBoth, 1.0f / 60.0f, StruggleConfig{});
 		CHECK(AllFinite(s, step));
@@ -2000,9 +2305,9 @@ namespace
 		// the same fight seen from the other side is the mirror image, step by step
 		std::mt19937                          g(8);
 		std::uniform_real_distribution<float> u(0.0f, 1.0f);
-		for (int round = 0; round < 300; ++round) {
+		for (int round = 0; round < Rounds(300); ++round) {
 			StruggleConfig k = RandomWeights(g, false);
-			k.surge = false;
+			k.rally = false;
 			k.maxTime = u(g) < 0.5f ? 0.0f : 3 + u(g) * 20;
 			k.magickaPressure = u(g) * 3;
 			const Caster a = RandomCaster(g, false), b = RandomCaster(g, false);
@@ -2026,20 +2331,20 @@ namespace
 
 		// Begin keeps the sides in handle order, and everything that goes with them
 		const StruggleConfig k;
-		Struggle             s = Begin(9, 4, Action::kWins, { 300, 0, 0 }, { 0, 0, 0 }, { 1000, 0, 0 }, 700, 1500, false, false, false, 1, k);
+		Struggle             s = Begin(9, 4, { Action::kWins, { 300, 0, 0 }, { 0, 0, 0 }, { 1000, 0, 0 }, 700, 1500, false, false, false }, 1, k);
 		CHECK(s.a == 4 && s.b == 9 && s.reaction == Action::kLoses && s.placed && s.phase == Phase::kLocked);
 		CHECK(s.muzzleA == (Vec3{ 1000, 0, 0 }) && s.muzzleB == (Vec3{ 0, 0, 0 }) && s.reachA == 1500.0f && s.reachB == 700.0f);
 		NEAR(s.startShare, 0.7f, 1e-5);
-		s = Begin(4, 9, Action::kWins, { 300, 0, 0 }, { 0, 0, 0 }, { 1000, 0, 0 }, 700, 1500, false, false, false, 1, k);
+		s = Begin(4, 9, { Action::kWins, { 300, 0, 0 }, { 0, 0, 0 }, { 1000, 0, 0 }, 700, 1500, false, false, false }, 1, k);
 		CHECK(s.a == 4 && s.b == 9 && s.reaction == Action::kWins && s.reachA == 700.0f);
 		NEAR(s.startShare, 0.3f, 1e-5);
-		s = Begin(4, 9, Action::kClash, { 300, 0, 0 }, { 0, 0, 0 }, { 1000, 0, 0 }, 700, 1500, true, false, false, 1, k);
+		s = Begin(4, 9, { Action::kClash, { 300, 0, 0 }, { 0, 0, 0 }, { 1000, 0, 0 }, 700, 1500, true, false, false }, 1, k);
 		NEAR(s.startShare, 0.5f, 0);  // two beams: halfway
-		s = Begin(4, 9, Action::kClash, { 10, 0, 0 }, { 0, 0, 0 }, { 1000, 0, 0 }, 700, 1500, false, false, false, 1, k);
+		s = Begin(4, 9, { Action::kClash, { 10, 0, 0 }, { 0, 0, 0 }, { 1000, 0, 0 }, 700, 1500, false, false, false }, 1, k);
 		NEAR(s.startShare, 0.15f, 0);
-		s = Begin(4, 9, Action::kClash, { 990, 50, 0 }, { 0, 0, 0 }, { 1000, 0, 0 }, 700, 1500, false, false, false, 1, k);
+		s = Begin(4, 9, { Action::kClash, { 990, 50, 0 }, { 0, 0, 0 }, { 1000, 0, 0 }, 700, 1500, false, false, false }, 1, k);
 		NEAR(s.startShare, 0.85f, 0);
-		s = Begin(4, 9, Action::kClash, { NAN, 0, 0 }, { 0, 0, 0 }, { 1000, 0, 0 }, 700, 1500, false, false, false, 1, k);
+		s = Begin(4, 9, { Action::kClash, { NAN, 0, 0 }, { 0, 0, 0 }, { 1000, 0, 0 }, 700, 1500, false, false, false }, 1, k);
 		NEAR(s.startShare, 0.5f, 0);
 		CHECK(s.seed == 1);
 		StruggleConfig dragonsNever, onlyDragons;
@@ -2047,7 +2352,7 @@ namespace
 		onlyDragons.chance = 0;
 		for (std::uint64_t seed = 0; seed < 200; ++seed) {
 			const auto phase = [&](bool a_dragon, const StruggleConfig& a_k) {
-				return Begin(1, 2, Action::kClash, {}, { 0, 0, 0 }, { 1000, 0, 0 }, 1000, 1000, false, a_dragon, a_dragon, seed, a_k).phase;
+				return Begin(1, 2, { Action::kClash, {}, { 0, 0, 0 }, { 1000, 0, 0 }, 1000, 1000, false, a_dragon, a_dragon }, seed, a_k).phase;
 			};
 			CHECK(phase(true, dragonsNever) == Phase::kDeclined && phase(false, dragonsNever) == Phase::kLocked);
 			CHECK(phase(true, onlyDragons) == Phase::kLocked && phase(false, onlyDragons) == Phase::kDeclined);
@@ -2177,7 +2482,7 @@ namespace
 			NEAR(at(b, 1.3f), 500.0f, 0);
 		}
 		// casters too close for two hand gaps: halfway
-		Struggle close = Begin(1, 2, Action::kClash, { 10, 0, 0 }, { 0, 0, 0 }, { 100, 0, 0 }, 2000, 2000, false, false, false, 0, k);
+		Struggle close = Begin(1, 2, { Action::kClash, { 10, 0, 0 }, { 0, 0, 0 }, { 100, 0, 0 }, 2000, 2000, false, false, false }, 0, k);
 		close.balance = 0.8f;
 		NEAR(FrontOf(close).at, 50.0f, 1e-4);
 		// not placed, or the muzzles on top of each other: no front
@@ -2200,7 +2505,7 @@ namespace
 		std::uniform_real_distribution<float> u(0.0f, 1.0f);
 		Struggle                              w = Locked(k);
 		w.startShare = 0.3f;  // x0 300: lo 60, hi 940
-		for (int i = 0; i < 20000; ++i) {
+		for (int i = 0; i < Rounds(20000); ++i) {
 			w.balance = u(g) * 2 - 1;
 			w.age = u(g) * 1000;
 			const float x = FrontOf(w).at;
@@ -2209,64 +2514,6 @@ namespace
 			CHECK(wob >= -1.0f && wob <= 1.0f);
 		}
 		CHECK(Wobble(NAN) == 0.0f && Wobble(INFINITY) == 0.0f);
-	}
-
-	void TestPastFront()
-	{
-		// A at the origin, B at 1000, the front 400 from A; and the same seen from B
-		Front f;
-		f.from = { 0, 0, 0 };
-		f.axis = { 1, 0, 0 };
-		f.length = 1000;
-		f.at = 400;
-		f.point = { 400, 0, 0 };
-		f.valid = true;
-		Front m = f;
-		m.from = { 1000, 0, 0 };
-		m.axis = { -1, 0, 0 };
-		m.at = 600;
-		CHECK(PastFront(f, true, { 500, 0, 0 }, 10) && PastFront(f, true, { 395, 0, 0 }, 10) && !PastFront(f, true, { 350, 0, 0 }, 10));
-		CHECK(PastFront(f, false, { 350, 0, 0 }, 10) && PastFront(f, false, { 405, 0, 0 }, 10) && !PastFront(f, false, { 500, 0, 0 }, 10));
-		CHECK(!PastFront(f, true, { 500, 400, 0 }, 10));  // outside the tube
-		CHECK(PastFront(f, true, { 500, 300, 0 }, 10));   // inside it: the tube fans out
-		CHECK(!PastFront(f, true, { -50, 0, 0 }, 10));    // behind its own muzzle
-		CHECK(!PastFront(f, false, { 1050, 0, 0 }, 10));
-		CHECK(!PastFront(f, true, { 1200, 0, 0 }, 10));  // beyond the other's tube
-		CHECK(!PastFront(Front{}, true, { 500, 0, 0 }, 10) && !PastFront(f, true, { NAN, 0, 0 }, 10));
-		std::mt19937                       g(10);
-		std::uniform_int_distribution<int> px(-300, 1300), py(-600, 600), rad(0, 40);
-		int                                past = 0;
-		for (int i = 0; i < 20000; ++i) {
-			const Vec3  p{ static_cast<float>(px(g)), static_cast<float>(py(g)), static_cast<float>(py(g) / 3) };
-			const float r = static_cast<float>(rad(g));
-			CHECK(PastFront(f, true, p, r) == PastFront(m, false, p, r));
-			CHECK(PastFront(f, false, p, r) == PastFront(m, true, p, r));
-			CHECK(!(PastFront(f, true, p, 0) && PastFront(f, false, p, 0)));  // with no size, past the front for one side at most
-			past += PastFront(f, true, p, r) ? 1 : 0;
-		}
-		CHECK(past > 1000);
-
-		NEAR(BeamCut(f, { 0, 0, 0 }, { 1, 0, 0 }, 3000), 416.0f, 1e-3);
-		NEAR(BeamCut(f, { 1000, 0, 0 }, { -3, 0, 0 }, 3000), 616.0f, 1e-3);  // B's beam, to the same plane
-		const float s60 = std::sin(60.0f * kPi / 180.0f), c60 = std::cos(60.0f * kPi / 180.0f);
-		NEAR(BeamCut(f, { 0, 0, 0 }, { c60, s60, 0 }, 3000), 816.0f, 1e-2);
-		const float c79 = std::cos(79.0f * kPi / 180.0f), s79 = std::sin(79.0f * kPi / 180.0f);
-		const float c77 = std::cos(77.0f * kPi / 180.0f), s77 = std::sin(77.0f * kPi / 180.0f);
-		NEAR(BeamCut(f, { 0, 0, 0 }, { c79, s79, 0 }, 3000), 3000.0f, 0);  // too far off the axis to cut
-		CHECK(BeamCut(f, { 0, 0, 0 }, { c77, s77, 0 }, 3000) < 3000.0f);
-		NEAR(BeamCut(f, { 0, 0, 0 }, { 1, 0, 0 }, 100), 100.0f, 0);    // never longer than it is
-		NEAR(BeamCut(f, { 500, 0, 0 }, { 1, 0, 0 }, 3000), 32.0f, 0);  // already past the plane: the shortest
-		NEAR(BeamCut(f, { 0, 0, 0 }, { 1, 0, 0 }, 20), 20.0f, 0);      // shorter than that: left as it is
-		NEAR(BeamCut(Front{}, { 0, 0, 0 }, { 1, 0, 0 }, 3000), 3000.0f, 0);
-		NEAR(BeamCut(f, { 0, 0, 0 }, { 0, 0, 0 }, 3000), 3000.0f, 0);
-		CHECK(std::isfinite(BeamCut(f, { 0, 0, 0 }, { 1, 0, 0 }, NAN)) && std::isfinite(BeamCut(f, { NAN, 0, 0 }, { 1, 0, 0 }, 3000)));
-		std::uniform_real_distribution<float> u(-1.0f, 1.0f);
-		for (int i = 0; i < 20000; ++i) {
-			const Vec3  origin{ u(g) * 2000, u(g) * 500, u(g) * 500 }, dir{ u(g), u(g), u(g) };
-			const float full = 100 + (u(g) + 1) * 3000;
-			const float cut = BeamCut(f, origin, dir, full);
-			CHECK(cut >= 32.0f && cut <= full);
-		}
 	}
 
 	void TestAftermath()
@@ -2299,7 +2546,7 @@ namespace
 		hard.staggerStrength = 5;
 		NEAR(StaggerFor(1, hard), 1.0f, 0);
 		std::mt19937 g(12);
-		for (int i = 0; i < 20000; ++i) {
+		for (int i = 0; i < Rounds(20000); ++i) {
 			StruggleConfig w;
 			w.overwhelmDamage = Garbage(g, 0, 5);
 			w.cameraShake = Garbage(g, 0, 1);
@@ -2342,7 +2589,10 @@ namespace
 		SameRange("SpellWeight", power, [](StruggleConfig& k, float v) { k.spellWeight = v; });
 		SameRange("MagickaWeight", power, [](StruggleConfig& k, float v) { k.magickaWeight = v; });
 		SameRange("DualCastBonus", power, [](StruggleConfig& k, float v) { k.dualBonus = v; });
-		SameRange("SurgePower", [](const StruggleConfig& k) { return Advantage(Mage(50), Mage(50), k, true, false); }, [](StruggleConfig& k, float v) { k.surgePower = v; });
+		SameRange("RallyPower", [](const StruggleConfig& k) { return Advantage(Mage(50), Mage(50), k, true, false); }, [](StruggleConfig& k, float v) { k.rallyPower = v; });
+		SameRange("BreakpointPower", [](const StruggleConfig& k) { return Advantage(Mage(50), Mage(50), k, false, false, true, false); }, [](StruggleConfig& k, float v) { k.breakpointPower = v; });
+		SameRange("BreakpointShove", [](const StruggleConfig& k) { return BreakpointShove(kKnotBeat * 0.5f, k); }, [](StruggleConfig& k, float v) { k.breakpointShove = v; });
+		SameRange("BreakpointBeat", [](const StruggleConfig& k) { return BreakpointShove(0.0f, k); }, [](StruggleConfig& k, float v) { k.breakpointBeat = v; });
 		SameRange("EnemyPower", [](const StruggleConfig& k) { return PowerMult(true, false, 0, k); }, [](StruggleConfig& k, float v) { k.enemyPower = v; });
 		SameRange("DragonPower", [](const StruggleConfig& k) { return PowerMult(false, true, 0, k); }, [](StruggleConfig& k, float v) { k.dragonPower = v; });
 		SameRange("ShoutWordBonus", [](const StruggleConfig& k) { return PowerMult(false, false, 3, k); }, [](StruggleConfig& k, float v) { k.wordBonus = v; });
@@ -2378,6 +2628,9 @@ namespace
 		s.b = 7;
 		book.Put(s);
 		CHECK(book.Size() == 1 && book.Find(3, 7) && book.Find(7, 3) == book.Find(3, 7) && !book.Find(3, 8) && !book.Find(7, 7));
+		if (!book.Find(3, 7)) {
+			return;  // the rest of the fixture works on that struggle
+		}
 		for (const Phase phase : { Phase::kLocked, Phase::kBroken, Phase::kDeclined, Phase::kCooldown }) {
 			book.Find(3, 7)->phase = phase;
 			const bool live = phase == Phase::kLocked || phase == Phase::kBroken;
@@ -2436,35 +2689,31 @@ namespace
 		CHECK(us < 2000.0);  // generous: sanitizer builds are slow; an optimised build is far below this
 	}
 
-	// 64 struggles at once, each stepped, its front found and 60 particles held against it, as a frame does
+	// 64 struggles at once, each stepped and its front found, as a frame does
 	void BenchStruggles()
 	{
 		std::mt19937                          g(6);
 		std::uniform_real_distribution<float> u(0.0f, 1.0f);
-		constexpr std::size_t                 kStruggles = 64, kParticles = 60;
+		constexpr std::size_t                 kStruggles = 64;
 		StruggleConfig                        k;
 		k.maxTime = 0;
-		k.surge = true;
+		k.rally = true;
 		std::vector<Struggle> start;
 		std::vector<Caster>   casters;
-		std::vector<Vec3>     points;
 		for (std::size_t i = 0; i < kStruggles; ++i) {
 			const Vec3  a{ u(g) * 4000, u(g) * 4000, 0 }, b = a + Vec3{ 300 + u(g) * 1500, u(g) * 300, u(g) * 50 };
 			const auto  id = static_cast<std::uint32_t>(2 * i + 1);
 			const float reach = 800 + u(g) * 2000;
-			Struggle    s = Begin(id, id + 1, Action::kClash, Lerp(a, b, 0.5f), a, b, reach, reach, false, i % 5 == 0, false, i, k);
+			Struggle    s = Begin(id, id + 1, { Action::kClash, Lerp(a, b, 0.5f), a, b, reach, reach, false, i % 5 == 0, false }, i, k);
 			s.age = 1 + u(g) * 5;
 			s.balance = u(g) * 1.6f - 0.8f;
 			start.push_back(s);
 			casters.push_back(RandomCaster(g, false));
 			casters.push_back(RandomCaster(g, false));
-			for (std::size_t p = 0; p < kParticles; ++p) {
-				points.push_back(Lerp(a, b, u(g)) + Vec3{ u(g) * 200 - 100, u(g) * 200 - 100, u(g) * 100 - 50 });
-			}
 		}
 		std::vector<Struggle> live;
 		constexpr int         kRuns = 2000;
-		std::size_t           snuffed = 0;
+		std::size_t           placed = 0;
 		float                 moved = 0.0f;
 		const auto            begin = std::chrono::steady_clock::now();
 		for (int run = 0; run < kRuns; ++run) {
@@ -2474,13 +2723,11 @@ namespace
 				const StruggleStep step = Advance(s, casters[2 * i], casters[2 * i + 1], kBoth, 1.0f / 60.0f, k);
 				moved += step.drainA + step.drainB;
 				const Front f = FrontOf(s);
-				for (std::size_t p = 0; p < kParticles; ++p) {
-					snuffed += PastFront(f, p % 2 == 0, points[i * kParticles + p], 12.0f) ? 1 : 0;
-				}
+				placed += f.valid ? 1 : 0;
 			}
 		}
 		const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - begin).count() / kRuns;
-		std::printf("  bench: 64 struggles, %.1f microseconds a frame (%zu particles past a front, drain %.1f)\n", us, snuffed / kRuns,
+		std::printf("  bench: 64 struggles, %.1f microseconds a frame (%zu fronts placed, drain %.1f)\n", us, placed / kRuns,
 			static_cast<double>(moved) / kRuns);
 		CHECK(us < 2000.0);  // generous, as above: shared CI machines and sanitizer builds are slow; an optimised build is far below
 	}
@@ -2515,6 +2762,100 @@ namespace
 
 		// the turn: never more than the limit, and straight to the wanted way within it
 		const Vec3 east{ 1, 0, 0 };
+		// what could ever meet: the rule the pass rests by
+		{
+			Body stream;
+			stream.immune = stream.lockable = true;
+			stream.shape = Shape::kBeam;
+			Body wall;
+			wall.immune = true;
+			wall.shape = Shape::kBarrier;
+			Body bolt;
+			bolt.immune = bolt.bolt = true;
+			const Body missile;
+			const auto all = [](std::size_t, std::size_t) { return true; };
+			const auto none = [](std::size_t, std::size_t) { return false; };
+			CHECK(!AnyMayMeet(std::vector<Body>{}, all) && !AnyMayMeet(std::vector<Body>{ missile }, all));
+			CHECK(!AnyMayMeet(std::vector<Body>{ stream, stream }, none));  // one caster's two hands of Flames
+			CHECK(AnyMayMeet(std::vector<Body>{ stream, stream }, all));    // two enemies'
+			CHECK(!AnyMayMeet(std::vector<Body>{ wall, wall }, all) && !AnyMayMeet(std::vector<Body>{ wall, stream }, all) && !AnyMayMeet(std::vector<Body>{ wall, bolt }, all));
+			CHECK(AnyMayMeet(std::vector<Body>{ wall, missile }, all) && AnyMayMeet(std::vector<Body>{ bolt, bolt }, all));
+			CHECK(AnyMayMeet(std::vector<Body>{ wall, wall, stream, missile }, [](std::size_t i, std::size_t j) { return i == 0 && j == 3; }));
+		}
+		// someone in a locked spray, short of where the streams meet
+		{
+			const Vec3 hand{ 0, 0, 100 }, way{ 0, 1, 0 };
+			CHECK(StandsInStream({ 0, 200, 90 }, hand, way, 400));
+			CHECK(StandsInStream({ 60, 200, 100 }, hand, way, 400));  // the edge of the flames that far out
+			CHECK(!StandsInStream({ 60, 40, 100 }, hand, way, 400));  // beside the hand
+			CHECK(!StandsInStream({ 0, 450, 100 }, hand, way, 400));  // past the meeting point: the other caster's side
+			CHECK(!StandsInStream({ 0, -50, 100 }, hand, way, 400));  // behind
+			CHECK(!StandsInStream({ 0, 200, 100 }, hand, Vec3{}, 400) && !StandsInStream({ 0, 200, 100 }, hand, way, 0));
+		}
+		// where a blow comes from: ahead, right, behind, left of one facing north, then of one facing east
+		{
+			const Vec3 at{ 10, 20, 0 };
+			NEAR(StaggerDirection(at, 0, { 10, 120, 0 }), 0.0f, 1e-5);
+			NEAR(StaggerDirection(at, 0, { 110, 20, 0 }), 0.25f, 1e-5);
+			NEAR(StaggerDirection(at, 0, { 10, -80, 0 }), 0.5f, 1e-5);
+			NEAR(StaggerDirection(at, 0, { -90, 20, 0 }), 0.75f, 1e-5);
+			NEAR(StaggerDirection(at, 90.0f * kDeg, { 110, 20, 0 }), 0.0f, 1e-4);
+			CHECK(StaggerDirection(at, 0, at) == 0.0f && StaggerDirection(at, std::nanf(""), {}) == 0.0f);
+			for (float h = -20.0f; h < 20.0f; h += 0.37f) {
+				const float d = StaggerDirection(at, h, { 400, -31, 5 });
+				CHECK(d >= 0.0f && d < 1.0f);
+			}
+		}
+		// a friend's bolt outlives its caster and still passes the player's; an enemy's, a trap's or a stranger's does not
+		{
+			const auto     asked = [] { return true; };
+			const Shooters gone{ 5, 1, false, true, false, true, true, false }, foe{ 5, 1, false, true, false, true, false, false };
+			CHECK(!MayInteract(gone, 0, true, asked) && MayInteract(gone, 0, false, asked) && MayInteract(foe, 0, true, asked));
+			CHECK(!MayInteract(Shooters{ 1, 5, true, false, true, false, false, true }, 0, true, asked));
+			CHECK(MayInteract(Shooters{ 5, 9, false, false, false, true, true, false }, 0, true, asked));  // two others: nothing of the player's
+		}
+		// the struggle bar is the same share of a screen at 1080, 1440 and 2160 lines
+		CHECK(BarSize(1, 1080) == 1.0f && std::abs(BarSize(1, 1440) - 4.0f / 3.0f) < 1e-5f && BarSize(1, 2160) == 2.0f && BarSize(0.5f, 2160) == 1.0f);
+		CHECK(BarSize(9, 1080) == 2.0f && BarSize(std::nanf(""), 1080) == 1.0f && BarSize(1, 0) == 1.0f && BarSize(1, std::nanf("")) == 1.0f && BarSize(1, 1e9f) == 4.0f);
+		// a look's word inside another word is no word, and what fights the undead is no death magic (the census of 2416 effects)
+		{
+			const auto of = [](std::string_view a_words) {
+				LookFacts f;
+				f.words = a_words;
+				return LookOf(f);
+			};
+			CHECK(of("Harrowing Dirge") == Look::kArcane && of("BleakFallsBarrowTrap") == Look::kArcane && of("Iron Arrow") == Look::kPhysical && of("SPArrowSureShot") == Look::kPhysical);
+			CHECK(of("MindTwinDouble") == Look::kArcane && of("Whirlwind Damage") == Look::kWind && of("BrainstormCounterbalance") == Look::kArcane && of("StormRift") == Look::kShock);
+			CHECK(of("Turn Undead TurnUndeadFFAimed25") == Look::kSun && of("Turn Lesser Undead") == Look::kSun && of("Hazard_VsUndead") == Look::kSun && of("Raise Undead") == Look::kNecrotic);
+			CHECK(of("Soul Trap SoulTrapFFActor TurnUndeadProjectile") == Look::kNecrotic);  // the game lends that projectile to many
+			CHECK(of("Ruin - Light Armor") == Look::kArcane && of("Exalted Light") == Look::kSun && of("Hive Mind") == Look::kArcane && of("Hive Swarmling") != Look::kArcane);
+		}
+		// lying still is a speed: the same bolt and the same creeping arrow read alike at 23, 60 and 144 frames a second
+		for (const float fps : { 23.0f, 60.0f, 144.0f }) {
+			CHECK(!LiesStill(1000.0f / fps, 1.0f / fps) && !LiesStill(40.0f / fps, 1.0f / fps));
+			CHECK(LiesStill(20.0f / fps, 1.0f / fps) && LiesStill(0.0f, 1.0f / fps));
+		}
+		CHECK(LiesStill(0.0f, 0.0f) && LiesStill(std::nanf(""), 0.016f));
+		// a spread of three turned as one fan: the middle one goes at the target, the outer two keep their 6 degrees beside it
+		{
+			const Vec3 fan[3]{ UnitOf({ -0.105f, 1, 0 }), ahead, UnitOf({ 0.105f, 1, 0 }) };
+			const Vec3 middle = MiddleOf(fan);
+			NEAR(Dot(middle, ahead), 1.0f, 1e-5);
+			const Vec3 want = UnitOf({ 0.3f, 1, 0.2f });
+			Vec3       got[3];
+			for (int k = 0; k < 3; ++k) {
+				got[k] = TurnWith(fan[k], middle, want);
+				NEAR(Length(got[k]), 1.0f, 1e-5);
+				NEAR(Dot(got[k], want), Dot(fan[k], middle), 1e-5);  // as far off the middle as before
+			}
+			NEAR(Dot(got[1], want), 1.0f, 1e-5);
+			NEAR(Dot(got[0], got[2]), Dot(fan[0], fan[2]), 1e-5);
+			CHECK(MiddleOf({}) == Vec3{});
+			const Vec3 cancel[2]{ ahead, ahead * -1.0f };
+			CHECK(Length(MiddleOf(cancel)) < 0.5f);
+			CHECK(TurnWith(ahead, ahead, ahead * -1.0f) == ahead);  // straight back: left as it is
+			CHECK(TurnWith(east, Vec3{}, want) == east);
+		}
 		const Vec3 half = TurnToward(ahead, east, 30.0f * kDeg);
 		NEAR(std::acos(std::clamp(Dot(half, ahead), -1.0f, 1.0f)), 30.0f * kDeg, 1e-4);
 		NEAR(Length(half), 1.0f, 1e-5);
@@ -2555,18 +2896,13 @@ namespace
 		// the settings: in the file the menu writes, read back, clamped
 		Config                   c;
 		std::vector<std::string> warnings;
-		ParseIni("[AutoLock]\nLockYours=0\nSteerIntoSpells=0\nLockArrows=1\nLockCone=90\nSteerTurn=5\n", c, warnings);
+		(void)ReadMenu("[Clashes]\nLockYours=0\nSteerIntoSpells=0\nLockArrows=1\n", c, warnings);
 		CHECK(!c.lockYours);
 		CHECK(c.lockOthers);
 		CHECK(!c.steer);
 		CHECK(c.lockArrows);
-		NEAR(c.lockCone, 60.0f, 0);   // clamped
-		NEAR(c.steerTurn, 10.0f, 0);  // clamped
-		const std::string text = WriteSettings(c);
-		CHECK(text.find("[AutoLock]") != std::string::npos);
-		CHECK(text.find("LockYours=0") != std::string::npos);
-		Config back;
-		ParseIni(text, back, warnings);
+		CHECK(WriteMenu(c).find("\nLockYours=0\n") != std::string::npos);
+		const Config back = Stored(c, warnings);
 		CHECK(back.lockArrows && !back.lockYours && !back.steer);
 	}
 }
@@ -2582,9 +2918,248 @@ static void TestPathText()
 	CHECK(PathText(std::filesystem::path()).empty());
 }
 
-int main()
+// The clash code's two outside checks from when it was a mod of its own, adapted (fuzz_touch and fuzz_ini, kept in the
+// mod's Docs\From Crossfire).
+// FirstTouch against an independent reference: its own distance functions in double precision, each frame sampled densely,
+// no code shared with the search it checks; two bolts flying head on take their reach as FirstTouch is told to.
+namespace Reference
 {
+	struct D3
+	{
+		double x{ 0.0 }, y{ 0.0 }, z{ 0.0 };
+	};
+	D3     Of(Vec3 a) { return { a.x, a.y, a.z }; }
+	D3     operator-(D3 a, D3 b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
+	D3     operator+(D3 a, D3 b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
+	D3     operator*(D3 a, double s) { return { a.x * s, a.y * s, a.z * s }; }
+	double Dot(D3 a, D3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+	double Len(D3 a) { return std::sqrt(Dot(a, a)); }
+
+	double SegDist(D3 p, D3 a, D3 b)
+	{
+		const D3     ab = b - a;
+		const double l = Dot(ab, ab);
+		const double t = l > 0.0 ? std::clamp(Dot(p - a, ab) / l, 0.0, 1.0) : 0.0;
+		return Len(p - (a + ab * t));
+	}
+	// an upright rectangle: base centre `from`, `across` * [-halfWidth, halfWidth], z in [0, height]
+	double RectDist(D3 p, const Body& w)
+	{
+		const D3     o = Of(w.from), u = Of(w.across), d = p - o;
+		const double s = std::clamp(Dot(d, u), -static_cast<double>(w.halfWidth), static_cast<double>(w.halfWidth));
+		const double h = std::clamp(d.z, 0.0, static_cast<double>(w.height));
+		return Len(p - (o + u * s + D3{ 0.0, 0.0, h }));
+	}
+	// the distance between the two at time t (a moving sphere against anything; two beams stand still)
+	double Dist(const Body& a, const Body& b, double t)
+	{
+		const auto at = [](const Body& s, double when) { return Of(s.from) + (Of(s.to) - Of(s.from)) * when; };
+		if (a.shape == Shape::kSphere && b.shape == Shape::kSphere) {
+			return Len(at(a, t) - at(b, t));
+		}
+		const Body& s = a.shape == Shape::kSphere ? a : b;
+		const Body& o = a.shape == Shape::kSphere ? b : a;
+		return o.shape == Shape::kBeam ? SegDist(at(s, t), Of(o.from), Of(o.to)) : RectDist(at(s, t), o);
+	}
+	// head on: two flying spheres with a reach, heading at each other within the cone, the other one ahead. Unsure: so close
+	// to the cone's edge that float and double may disagree
+	enum class Facing
+	{
+		kNo,
+		kYes,
+		kUnsure
+	};
+	Facing HeadOn(const Body& a, const Body& b, double a_cos)
+	{
+		if (a.shape != Shape::kSphere || b.shape != Shape::kSphere || !(a.reach > 0.0f) || !(b.reach > 0.0f) || a_cos > 1.0) {
+			return Facing::kNo;
+		}
+		const D3     da = Of(a.to) - Of(a.from), db = Of(b.to) - Of(b.from);
+		const double la = Len(da), lb = Len(db);
+		if (la <= 2e-3 || lb <= 2e-3) {
+			return la <= 5e-4 || lb <= 5e-4 ? Facing::kNo : Facing::kUnsure;
+		}
+		const double c = Dot(da, db) / (la * lb), ahead = Dot(Of(b.from) - Of(a.from), da) / la;
+		if (std::abs(c + a_cos) < 1e-3 || std::abs(ahead) < 1e-3 * (1.0 + Len(Of(b.from) - Of(a.from)))) {
+			return Facing::kUnsure;
+		}
+		return c <= -a_cos && ahead > 0.0 ? Facing::kYes : Facing::kNo;
+	}
+}
+
+void TestFirstTouchReference()
+{
+	std::mt19937_64                        g(4242);
+	std::uniform_real_distribution<double> u(0.0, 1.0);
+	long                                   checked = 0, touched = 0, fails = 0;
+	const auto                             report = [&](const char* a_what, const Body& a, const Body& b, double x, double y) {
+		if (++fails <= 8) {
+			std::printf(
+				"FirstTouch against the reference: %s: shapes %d/%d r %.4g+%.4g reach %.4g+%.4g a (%.6g %.6g %.6g)->(%.6g %.6g %.6g) "
+				"b (%.6g %.6g %.6g)->(%.6g %.6g %.6g) [%g %g]\n",
+				a_what, static_cast<int>(a.shape), static_cast<int>(b.shape), a.radius, b.radius, a.reach, b.reach, a.from.x, a.from.y, a.from.z,
+				a.to.x, a.to.y, a.to.z, b.from.x, b.from.y, b.from.z, b.to.x, b.to.y, b.to.z, x, y);
+		}
+	};
+	constexpr int kSamples = 1000;  // the checks run under Dr. Memory too: kept small
+	for (int i = 0; i < Rounds(12000); ++i) {
+		// a scale per case, from tiny to world-sized, with degenerate cases on purpose
+		const double scale = std::pow(10.0, -1.0 + 6.0 * u(g));
+		const auto   rnd = [&](double s) { return static_cast<float>((u(g) * 2.0 - 1.0) * s); };
+		const auto   pt = [&]() {
+			const float x = rnd(scale), y = rnd(scale), z = rnd(scale);
+			return Vec3{ x, y, z };
+		};
+		Body a, b;
+		a.shape = Shape::kSphere;
+		a.from = pt();
+		a.to = u(g) < 0.1 ? a.from : a.from + Vec3{ rnd(scale), rnd(scale), rnd(scale) };
+		a.radius = u(g) < 0.05 ? 0.0f : static_cast<float>(u(g) * scale * 0.3);
+		a.reach = u(g) < 0.5 ? static_cast<float>(u(g) * scale * 0.2) : 0.0f;
+		const double kind = u(g);
+		b.radius = u(g) < 0.05 ? 0.0f : static_cast<float>(u(g) * scale * 0.3);
+		if (kind < 0.4) {
+			b.shape = Shape::kSphere;
+			b.from = u(g) < 0.05 ? a.from : pt();
+			// half of them flying back at the first, so head-on catches come up often
+			b.to = u(g) < 0.1 ? b.from : (u(g) < 0.5 ? b.from - (a.to - a.from) * static_cast<float>(0.5 + u(g)) : b.from + Vec3{ rnd(scale), rnd(scale), rnd(scale) });
+			b.reach = u(g) < 0.5 ? static_cast<float>(u(g) * scale * 0.2) : 0.0f;
+		} else if (kind < 0.7) {
+			b.shape = Shape::kBeam;
+			b.from = pt();
+			b.to = u(g) < 0.05 ? b.from : b.from + Vec3{ rnd(scale * 2.0), rnd(scale * 2.0), rnd(scale) };
+		} else {
+			b.shape = Shape::kBarrier;
+			b.from = pt();
+			const double ang = u(g) * 6.283185307;
+			b.across = { static_cast<float>(std::cos(ang)), static_cast<float>(std::sin(ang)), 0.0f };
+			b.halfWidth = static_cast<float>(scale * (0.01 + u(g)));
+			b.height = static_cast<float>(scale * (0.01 + u(g)));
+			b.to = b.from;
+		}
+		const bool  swap = u(g) < 0.5;
+		const Body& A = swap ? b : a;
+		const Body& B = swap ? a : b;
+		const float headOnCos = u(g) < 0.5 ? std::cos(25.0f * std::numbers::pi_v<float> / 180.0f) : 2.0f;
+		const auto  facing = Reference::HeadOn(A, B, headOnCos);
+		if (!Valid(A) || !Valid(B) || facing == Reference::Facing::kUnsure) {
+			continue;
+		}
+		++checked;
+		Touch        t;
+		const bool   hit = FirstTouch(A, B, t, headOnCos);
+		const double r = static_cast<double>(a.radius) + b.radius + (facing == Reference::Facing::kYes ? static_cast<double>(a.reach) + b.reach : 0.0);
+		const double tol = 2e-4 * (scale + r) + 1e-3;  // float storage of world-sized coordinates
+		double       refFirst = -1.0, minD = 1e300;
+		for (int k = 0; k <= kSamples; ++k) {
+			const double d = Reference::Dist(A, B, static_cast<double>(k) / kSamples);
+			minD = std::min(minD, d);
+			if (refFirst < 0.0 && d <= r - tol) {
+				refFirst = static_cast<double>(k) / kSamples;
+			}
+		}
+		if (refFirst >= 0.0 && !hit) {
+			report("the reference touches, FirstTouch says no", A, B, refFirst, minD - r);
+			continue;
+		}
+		if (!hit) {
+			continue;
+		}
+		++touched;
+		if (!(t.t >= 0.0f && t.t <= 1.0f) || !std::isfinite(t.point.x) || !std::isfinite(t.point.y) || !std::isfinite(t.point.z)) {
+			report("the touch time or point is out of range", A, B, t.t, 0.0);
+			continue;
+		}
+		const bool   still = A.shape != Shape::kSphere && B.shape != Shape::kSphere;
+		const double dAt = Reference::Dist(A, B, still ? 0.0 : t.t);
+		// a touch between two sample times is still a touch: the samples' closest look cannot disprove the one at the returned time
+		if (dAt > r + tol) {
+			report("FirstTouch's time is not touching", A, B, t.t, dAt - r);
+		} else if (refFirst >= 0.0 && t.t > refFirst + 1.0 / kSamples + 1e-4) {
+			report("FirstTouch is later than the first touch", A, B, t.t, refFirst);
+		}
+	}
+	std::printf("FirstTouch against the reference: %ld pairs (%ld touching), %ld failure(s)\n", checked, touched, fails);
+	CHECK(fails == 0);
+	CHECK(checked > Rounds(8000) && touched > Rounds(800));  // the random cases reach both outcomes
+	// Resolve: what must hold for any table, strengths and ratio
+	std::uniform_int_distribution<int> el(0, static_cast<int>(kElements) - 1), act(0, 4);
+	long                               bad = 0;
+	for (int i = 0; i < Rounds(12000); ++i) {
+		Table tb = DefaultTable();
+		for (int k = 0; k < 4; ++k) {
+			// one draw a statement: the order of a call's arguments is the compiler's, so one call would differ between compilers
+			const auto e1 = static_cast<Element>(el(g)), e2 = static_cast<Element>(el(g));
+			const auto a1 = static_cast<Action>(act(g));
+			SetReaction(tb, e1, e2, a1);
+		}
+		const auto  ea = static_cast<Element>(el(g)), eb = static_cast<Element>(el(g));
+		const float sa = u(g) < 0.05 ? 0.0f : static_cast<float>(std::pow(10.0, 4.0 * u(g) - 1.0));
+		const float sb = u(g) < 0.05 ? 0.0f : static_cast<float>(std::pow(10.0, 4.0 * u(g) - 1.0));
+		const float ratio = static_cast<float>(1.0 + 20.0 * u(g));
+		const bool  ia = u(g) < 0.2, ib = u(g) < 0.2, weaken = u(g) < 0.5;
+		const auto  o = Resolve(tb, ratio, weaken, { ea, sa, ia }, { eb, sb, ib });
+		const bool  ok = (!ia || (!o.killA && o.strengthA == sa)) && (!ib || (!o.killB && o.strengthB == sb)) && std::isfinite(o.strengthA) &&
+		                 std::isfinite(o.strengthB) && o.strengthA >= 0.0f && o.strengthB >= 0.0f && o.strengthA <= sa && o.strengthB <= sb &&
+		                 (o.happened || (!o.killA && !o.killB));
+		bad += ok ? 0 : 1;
+	}
+	CHECK(bad == 0);
+}
+
+// the settings reader against anything (Crossfire's fuzz_ini, run here without libFuzzer): every input parses, a form
+// reference never throws, and whatever was read writes and reads back without a single warning
+void TestIniFuzz()
+{
+	std::mt19937                       g(77);
+	std::uniform_int_distribution<int> byte(0, 255), pick(0, 9);
+	const std::string                  written = WriteMenu(Config{});
+	const std::string_view             junk[]{ "=", "[", "]", ";", "#", "\r\n", "\n", " ", "-1e39", "nan", "inf", "0x7FFFFFFF", "\xEF\xBB\xBF",
+		"[Struggle]", "Breakpoint=", "BreakpointShove=", "true", "999999999999", "\xC3", "0x800~Plugin.esp" };
+	long                               warned = 0;
+	for (int i = 0; i < Rounds(6000); ++i) {
+		std::string text;
+		switch (i % 3) {
+		case 0:  // random bytes
+			text.resize(static_cast<std::size_t>(byte(g)) * 4);
+			for (auto& c : text) {
+				c = static_cast<char>(byte(g));
+			}
+			break;
+		case 1:  // the written file with random bytes changed
+			text = written;
+			for (int k = 0; k < 1 + pick(g) * 3; ++k) {
+				text[static_cast<std::size_t>(g() % text.size())] = static_cast<char>(byte(g));
+			}
+			break;
+		default:  // pieces of ini, glued at random
+			for (int k = 0; k < 40; ++k) {
+				text += junk[g() % std::size(junk)];
+			}
+			break;
+		}
+		Config                   config;
+		std::vector<std::string> warnings;
+		ParseRules(text, config, warnings);
+		FormRef ref;
+		(void)ParseFormRef(text, ref);
+		(void)ReadMenu(text, config, warnings);
+		std::vector<std::string> again;
+		const Config             back = Stored(config, again);
+		CHECK(again.empty() && SettingValues(back) == SettingValues(config));
+		warned += warnings.size() > 200 ? 1 : 0;
+	}
+	CHECK(warned == 0);
+}
+
+int main(int argc, char** argv)
+{
+	if (argc > 1) {
+		gShare = std::max(1, std::atoi(argv[1]));
+	}
 	TestPathText();
+	TestFirstTouchReference();
+	TestIniFuzz();
 	TestVectors();
 	TestSphereSphere();
 	TestHeadOn();
@@ -2611,26 +3186,28 @@ int main()
 	TestSkill();
 	TestLogPower();
 	TestAdvantage();
+	TestBreakpoint();
 	TestSkillAlwaysWins();
 	TestWorkedExamples();
 	TestSecondsToWin();
 	TestLockIn();
 	TestGrace();
 	TestTimeLimit();
-	TestSurgeDrainsSparks();
+	TestRallyDrainsSparks();
 	TestPhases();
 	TestStruggleGarbage();
 	TestStruggleSymmetry();
 	TestRoll();
 	TestStruggleGeometry();
 	TestFront();
-	TestPastFront();
 	TestAftermath();
 	TestStruggleRanges();
 	TestStruggleBook();
 	TestAutoLock();
-	Bench();
-	BenchStruggles();
+	if (gShare == 1) {
+		Bench();
+		BenchStruggles();
+	}
 	std::printf("%d checks, %d failed\n", gChecks, gFailed);
 	return gFailed == 0 ? 0 : 1;
 }

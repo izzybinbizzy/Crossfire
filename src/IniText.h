@@ -7,10 +7,11 @@
 // written above it, so a file with sections can explain every line.
 //
 // The file is read the way people edit it: a byte order mark (Notepad's), any case in section and key names, spaces,
-// Windows line ends, and ; or # comments, on their own line or after a value. Every value is a whole number. A key is
-// taken in any section (a line moved to the wrong section still counts, and an older one-section file still reads). A
-// line that is not a whole number, or names no setting, keeps the default and is reported; a retired key is skipped
-// quietly, and so is anything in a section the table does not use.
+// Windows line ends, and ; or # comments, on their own line or after a value. Every value is a whole number; an on / off one
+// is also read as true / false, yes / no or on / off. A key written twice keeps its last line. A key is
+// taken in [Settings] or in any section the table names (in any of them, so a line moved between those still counts).
+// A line there that is not a whole number, or names no setting, keeps the default and is reported; so is one held at the end of
+// its range. A retired key is skipped quietly, and so is everything in any other section.
 
 #pragma once
 
@@ -35,9 +36,9 @@ namespace IniText
 	template <class S>
 	struct Key
 	{
-		const char* name;
-		int (*get)(const S&);
-		void (*set)(S&, int);
+		const char* name{};
+		int (*get)(const S&){};
+		void (*set)(S&, int){};
 		const char* section{ "Settings" };
 		const char* note{ nullptr };
 	};
@@ -94,18 +95,70 @@ namespace IniText
 		return false;
 	}
 
+	// an on / off setting: its setter knows no more than the two
+	template <class S>
+	[[nodiscard]] bool IsSwitch(const Key<S>& a_key)
+	{
+		S probe{};
+		a_key.set(probe, 2);
+		const int on = a_key.get(probe);
+		a_key.set(probe, 0);
+		return on == 1 && a_key.get(probe) == 0;
+	}
+
+	// a word for on or off; false for any other
+	[[nodiscard]] inline bool ReadSwitch(std::string_view a_v, int& a_out) noexcept
+	{
+		for (const std::string_view yes : { "true", "yes", "on" }) {
+			if (SameText(a_v, yes)) {
+				a_out = 1;
+				return true;
+			}
+		}
+		for (const std::string_view no : { "false", "no", "off" }) {
+			if (SameText(a_v, no)) {
+				a_out = 0;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	inline constexpr std::size_t kMostProblems = 64;  // a file of nonsense keeps the log short
+	inline constexpr std::size_t kMostQuoted = 64;    // the most letters a problem quotes from the file
+
+	// a text quoted from the file, cut at the end of a whole UTF-8 letter
+	[[nodiscard]] inline std::string Quoted(std::string_view a_text)
+	{
+		if (a_text.size() <= kMostQuoted) {
+			return std::string(a_text);
+		}
+		std::size_t cut = kMostQuoted;
+		while (cut > 0 && (static_cast<unsigned char>(a_text[cut]) & 0xC0) == 0x80) {
+			--cut;
+		}
+		return std::string(a_text.substr(0, cut)) + "...";
+	}
+
 	struct ReadResult
 	{
 		int                      taken{ 0 };
 		std::vector<std::string> problems;  // "Key=value: why", for the log
-		std::vector<const char*> names;     // the table's own name of every key taken
+		std::vector<const char*> names;     // the table's own name of every key the file has, a bad value's too
 	};
 
 	// reads the lines of the table's sections into a_s; a line that cannot be used keeps the default and is reported
 	template <class S>
 	ReadResult Read(std::istream& a_in, S& a_s, std::span<const Key<S>> a_keys, std::span<const std::string_view> a_retired = {})
 	{
-		ReadResult  r;
+		ReadResult r;
+		const auto report = [&r](std::string a_text) {
+			if (r.problems.size() < kMostProblems) {
+				r.problems.push_back(std::move(a_text));
+			} else if (r.problems.size() == kMostProblems) {
+				r.problems.emplace_back("more lines cannot be used and are not named here");
+			}
+		};
 		std::string line;
 		bool        inOurs = false, first = true;
 		const auto  ours = [a_keys](std::string_view a_section) {
@@ -140,13 +193,18 @@ namespace IniText
 			}
 			const auto* found = Find(a_keys, key);
 			if (!found) {
-				r.problems.push_back(std::string(key) + ": not a setting");
-			} else if (!ReadInt(val, v)) {
-				r.problems.push_back(std::string(key) + "=" + std::string(val) + ": not a whole number; the default stays");
+				report(Quoted(key) + ": not a setting");
+				continue;
+			}
+			r.names.push_back(found->name);
+			if (!ReadInt(val, v) && !(IsSwitch(*found) && ReadSwitch(val, v))) {
+				report(Quoted(key) + "=" + Quoted(val) + ": not a whole number; " + std::to_string(found->get(a_s)) + " stays");
 			} else {
-				Apply(a_keys, a_s, key, v);
+				found->set(a_s, v);
 				++r.taken;
-				r.names.push_back(found->name);
+				if (const int kept = found->get(a_s); kept != v) {
+					report(Quoted(key) + "=" + Quoted(val) + ": not a value it takes; " + std::to_string(kept) + " is used");
+				}
 			}
 		}
 		return r;

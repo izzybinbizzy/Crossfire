@@ -1,6 +1,6 @@
--- Spell Mastery Heat - SKSE plugin. GPL-3.0-or-later, see LICENSE.txt.
+-- Crossfire - SKSE plugin. GPL-3.0-or-later, see LICENSE.txt.
 set_xmakever("3.0.0")
-set_project("SpellMasteryHeat")
+set_project("Crossfire")
 set_version("1.0.0")
 set_license("GPL-3.0-or-later")
 set_arch("x64")
@@ -29,13 +29,13 @@ includes("lib/commonlibsse-ng")
 -- DevBench's reports are JSON (MIT-licensed library; the same version CommonLib pins for its own JSON option)
 add_requires("nlohmann_json v3.12.0")
 
-target("SpellMasteryHeat", function()
+target("Crossfire", function()
     add_defines("NOMINMAX") -- windows.h min/max macros break std::min/max and numeric_limits::max
     add_deps("commonlibsse-ng")
     add_rules("commonlibsse-ng.plugin", {
-        name = "SpellMasteryHeat",
+        name = "Crossfire",
         author = "izzydoingit",
-        description = "Arcane Overdrive: casting builds heat, heat builds power",
+        description = "Crossfire - Spell Clashes and Heat: casting builds heat, heat builds power",
     })
     add_packages("nlohmann_json")
     -- the source is split by job (see the file map at the top of src/main.cpp); every .cpp in src is built
@@ -43,7 +43,7 @@ target("SpellMasteryHeat", function()
     add_headerfiles("src/*.h")
     add_includedirs("src")
     set_pcxxheader("src/PCH.h")
-    -- every warning in OUR files is an error (his C++ standard, 2026-10-07: "/W4 /WX ... fix all warnings")
+    -- every warning in OUR files is an error
     set_warnings("allextra", "error")
 end)
 
@@ -53,6 +53,24 @@ target("test_clash", function()
     set_default(false)
     add_files("tests/test_clash.cpp") -- it includes src/ClashCore.cpp itself
     add_defines("_CRT_SECURE_NO_WARNINGS") -- the test reads the shipped rules file with fopen, as the sanitizer build does
+    add_includedirs("src")
+    set_warnings("allextra", "error")
+end)
+
+-- the shell's game-free parts (data load's steps, the wait for the Surge key): xmake build test_shell && xmake run test_shell
+target("test_shell", function()
+    set_kind("binary")
+    set_default(false)
+    add_files("tests/test_shell.cpp")
+    add_includedirs("src")
+    set_warnings("allextra", "error")
+end)
+
+-- the long tests (hostile files, settings from anywhere in their ranges, hours of play): xmake build test_long && xmake run test_long [hours]
+target("test_long", function()
+    set_kind("binary")
+    set_default(false)
+    add_files("tests/test_long.cpp") -- it includes src/ClashCore.cpp itself
     add_includedirs("src")
     set_warnings("allextra", "error")
 end)
