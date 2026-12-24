@@ -925,7 +925,7 @@ namespace
 			Settings           again;
 			const auto         read = SettingsText::Read(in, again);
 			CHECK(!again.enabled && !again.tuning.misfire && again.boost == Heat::Boost::kAll && again.preset == 2);
-			CHECK(read.problems.size() == 4 && read.problems[0] == "Preset=yes: not a whole number; the default stays" && read.problems[1] == "Preset=9: not a value it takes; 2 is used");
+			CHECK(read.problems.size() == 4 && read.problems[0] == "Preset=yes: not a whole number; 1 stays" && read.problems[1] == "Preset=9: not a value it takes; 2 is used");
 			CHECK(read.problems[2].find("Advanced Settings.ini") != std::string::npos);
 			std::string flood = "[Settings]\n";
 			for (int i = 0; i < 500; ++i) {

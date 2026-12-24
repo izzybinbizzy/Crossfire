@@ -1871,9 +1871,21 @@ namespace Crossfire::Core
 	std::vector<std::string_view> FormItems(std::string_view a_list)
 	{
 		std::vector<std::string_view> out;
+		// a comma with a form's id and its ~ behind it: the next item begins there, whatever is wrong with this one
+		const auto next = [&a_list](std::size_t a_comma) {
+			auto rest = Trim(a_list.substr(a_comma + 1));
+			if (rest.size() > 2 && rest[0] == '0' && (rest[1] == 'x' || rest[1] == 'X')) {
+				rest.remove_prefix(2);
+			}
+			const auto digits = rest.find_first_not_of("0123456789abcdefABCDEF");
+			return digits != 0 && digits != std::string_view::npos && rest[digits] == '~';
+		};
 		// where the name of a plugin ends: behind its .esp, .esm or .esl, where a list goes on or stops
-		const auto plugin = [&a_list](std::size_t a_from) {
+		const auto plugin = [&](std::size_t a_from) {
 			for (std::size_t i = a_from; i + 4 <= a_list.size(); ++i) {
+				if (a_list[i] == ',' && next(i)) {
+					break;
+				}
 				const auto word = a_list.substr(i, 4);
 				if ((SameText(word, ".esp") || SameText(word, ".esm") || SameText(word, ".esl")) &&
 					(i + 4 == a_list.size() || std::string_view(" \t,;#").find(a_list[i + 4]) != std::string_view::npos)) {

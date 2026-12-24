@@ -314,6 +314,18 @@ namespace
 		std::vector<std::uint32_t> gone;
 		std::vector<Marks::Due>    due;
 		const auto                 all = static_cast<long>(a_hours * 3600.0f / kFrame);
+		// every struggle one frame on, and out of the book as the pass takes it out: when Advance says it is gone
+		const auto step = [&](bool a_seen) {
+			std::vector<std::uint64_t> over;
+			for (auto& [key, s] : book) {
+				if (Core::Advance(s, AnyCaster(a_g), AnyCaster(a_g), { true, a_seen, a_seen }, kFrame, cfg.struggle).event == Core::StruggleEvent::kGone) {
+					over.push_back(key);
+				}
+			}
+			for (const auto key : over) {
+				book.Erase(key);
+			}
+		};
 		for (long i = 0; i < all; ++i, ++frames) {
 			clock += static_cast<double>(kFrame);
 			// a fight of half a minute every two, quiet between
@@ -345,16 +357,7 @@ namespace
 					++locks;
 				}
 			}
-			std::vector<std::uint64_t> over;
-			for (auto& [key, s] : book) {
-				(void)Core::Advance(s, AnyCaster(a_g), AnyCaster(a_g), { true, fight, fight }, kFrame, cfg.struggle);
-				if (s.phase != Core::Phase::kLocked && s.phase != Core::Phase::kBroken && s.age > 60.0f) {
-					over.push_back(key);
-				}
-			}
-			for (const auto key : over) {
-				book.Erase(key);
-			}
+			step(fight);
 			mostBursts = std::max(mostBursts, bursts.Remembered());
 			mostBook = std::max(mostBook, book.Size());
 			mostMarks = std::max(mostMarks, marks.All().size());
@@ -365,12 +368,13 @@ namespace
 			gone.clear();
 			due.clear();
 			marks.Advance(kFrame, rules, gone, due);
+			step(false);
 		}
 		std::printf("  %.1f hours, %ld frames: %ld Surges, %ld hurts, %ld locks; at most %zu marks, %zu bursts remembered, %zu struggles\n", static_cast<double>(a_hours), frames, surges, hurts, locks,
 			mostMarks, mostBursts, mostBook);
 		CHECK(sound);
-		CHECK(me.Idle() && marks.All().empty());
-		CHECK(surges > static_cast<long>(a_hours * 10.0f) && mostMarks <= rules.max && mostBursts < 4096 && mostBook < 200);
+		CHECK(me.Idle() && marks.All().empty() && book.Size() == 0);
+		CHECK(surges > static_cast<long>(a_hours * 10.0f) && mostMarks <= rules.max && mostBursts < 4096 && mostBook <= 9);
 	}
 }
 

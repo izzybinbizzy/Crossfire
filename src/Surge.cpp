@@ -775,6 +775,11 @@ namespace Plugin
 		// grow); the player's are grown until they are gone, the rest dropped. -> how many were grown this frame
 		std::size_t GrowSpawned(RE::PlayerCharacter* a_player, bool a_on, float a_delta)
 		{
+			// the spent ones go first: a list full of them must not shut a new one out of the cap
+			std::erase_if(gSpawned, [](const Spawned& a_sp) {
+				const auto ref = a_sp.ref.get();
+				return a_sp.ref && (!ref || ref->IsDeleted() || ref->IsDisabled());
+			});
 			{
 				std::scoped_lock lock(gNoteLock);
 				for (const auto& n : gNoted) {
@@ -898,8 +903,15 @@ namespace Plugin
 				}
 				gHitArtRetry = waiting && !gHitArtWait.Over(a_delta, Wait::kModel);
 			}
-			// sped once, and again only when the ferocity's 1 % step changes
+			// sped once, and again when the ferocity's 1 % step changes or another writer changed a speed under it (Speed takes that as its new base)
 			const int step = Surge::SizeStep(a_ferocity);
+			for (const auto& [ctrl, s] : gControllers) {
+				if (s.ctrl && s.ctrl->frequency != s.written) {
+					if (const auto h = std::ranges::find_if(gHitRoots, [&s](const HitRoot& a_h) { return a_h.root.get() == s.root; }); h != gHitRoots.end()) {
+						h->speedStep = -1;
+					}
+				}
+			}
 			for (auto& h : gHitRoots) {
 				if (h.speedStep != step) {
 					SpeedAll(h.root.get(), a_ferocity);

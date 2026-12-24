@@ -51,17 +51,19 @@ public:
 	// a key went down
 	[[nodiscard]] Result Press(int a_code, std::int64_t a_now) noexcept
 	{
-		if (!Waiting(a_now)) {
-			End();
-			return Result::kNotWaiting;
+		auto seen = _seen.load(std::memory_order_relaxed);
+		// only the wait looked at is ended: one the page begins meanwhile stands, and one it only draws meanwhile is looked at again
+		while (seen != kNone) {
+			const bool gone = a_now - seen > kGoneAfter;
+			if (!gone && a_code == kLeftClick) {
+				return Result::kPassed;
+			}
+			if (_seen.compare_exchange_weak(seen, kNone, std::memory_order_relaxed)) {
+				return gone ? Result::kNotWaiting : a_code == kEsc ? Result::kCancelled :
+				                                                     Result::kTaken;
+			}
 		}
-		if (a_code == kLeftClick) {
-			return Result::kPassed;
-		}
-		if (_seen.exchange(kNone, std::memory_order_relaxed) == kNone) {
-			return Result::kNotWaiting;
-		}
-		return a_code == kEsc ? Result::kCancelled : Result::kTaken;
+		return Result::kNotWaiting;
 	}
 
 private:

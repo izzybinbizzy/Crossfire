@@ -629,7 +629,7 @@ namespace AdvancedSettings
 			if (a_path == main && !got.failed) {
 				for (const auto i : got.absent) {
 					const auto& k = a_knobs[i];
-					got.warnings.push_back(std::format("[{}] {} is not in the file; its default {} is used unless the Custom file sets it", k.section, k.key, Detail::Shown(k.def, k.whole)));
+					got.warnings.push_back(std::format("[{}] {} is not in the file; its default {} is used where nothing else sets it", k.section, k.key, Detail::Shown(k.def, k.whole)));
 				}
 			}
 			for (auto& w : got.warnings) {

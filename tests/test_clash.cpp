@@ -812,6 +812,9 @@ namespace
 		using Items = std::vector<std::string_view>;
 		CHECK((FormItems("0x801~Fire, Ice; and #1.esp, 0x802~A.esm;a note, more") == Items{ "0x801~Fire, Ice; and #1.esp", "0x802~A.esm" }));
 		CHECK((FormItems(" MyProj ,, Other # 0x1~B.esp") == Items{ "MyProj", "Other" }));
+		// one that names no plugin file ends at its comma: the next one is not lost with it
+		CHECK((FormItems("0xZZ~Missing, 0x801~Real.esp") == Items{ "0xZZ~Missing", "0x801~Real.esp" }));
+		CHECK((FormItems("0x1~no ending,2~B.esm") == Items{ "0x1~no ending", "2~B.esm" }));
 		CHECK((FormItems("0x1~a.esp.backup.ESL,X") == Items{ "0x1~a.esp.backup.ESL", "X" }));
 		CHECK((FormItems("0x1~no ending, X ; n") == Items{ "0x1~no ending", "X" }) && FormItems(" ; 0x1~A.esp").empty() && FormItems("").empty() && FormItems("\v\r, \f").empty());
 	}

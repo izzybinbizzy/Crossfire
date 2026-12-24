@@ -198,7 +198,7 @@ namespace IniText
 			}
 			r.names.push_back(found->name);
 			if (!ReadInt(val, v) && !(IsSwitch(*found) && ReadSwitch(val, v))) {
-				report(Quoted(key) + "=" + Quoted(val) + ": not a whole number; the default stays");
+				report(Quoted(key) + "=" + Quoted(val) + ": not a whole number; " + std::to_string(found->get(a_s)) + " stays");
 			} else {
 				found->set(a_s, v);
 				++r.taken;
