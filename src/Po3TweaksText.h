@@ -203,7 +203,7 @@ namespace Po3TweaksText
 		case State::kNoExport:
 			return "powerofthree's Tweaks is required, and the version installed is too old to share editor IDs - update it";
 		case State::kNoProof:
-			return "powerofthree's Tweaks is required, and it did not name a known form - its editor IDs are not used";
+			return "powerofthree's Tweaks is required, and it did not name a known form - forms named by editor ID may not be found";
 		case State::kAbsent:
 		default:
 			return "powerofthree's Tweaks is required and not installed - forms named by editor ID are not found";
@@ -223,6 +223,14 @@ namespace Po3TweaksText
 		}
 		text += ". Install powerofthree's Tweaks from Nexus (mod 51073).";
 		return text;
+	}
+
+	// the error line when names are kept, but not by Tweaks, and a mod this one lights through asks Tweaks only (a_state: Tweaks' own)
+	[[nodiscard]] inline std::string AloneText(std::string_view a_mod, std::string_view a_reader, State a_state)
+	{
+		std::string text(a_reader);
+		text += " reads the name of an enchantment's effect from powerofthree's Tweaks alone, so enchanted weapons get no light without it - ";
+		return text + BoxText(a_mod, a_state);
 	}
 
 	// what a log line adds when a form named by editor ID was not found: the hint that Tweaks, which the mod requires, is not keeping them

@@ -30,7 +30,7 @@ namespace Crossfire
 		{
 			RE::ObjectRefHandle            ref;
 			bool                           player{ false }, npc{ false }, dragon{ false }, creature{ false };
-			bool                           breath{ false }, beam{ false };
+			bool                           breath{ false };
 			Info                           leading;  // its costliest stream seen, kept when it is not seen for a frame
 			float                          power{ 1.0f };
 			RE::MagicSystem::CastingSource source{ RE::MagicSystem::CastingSource::kOther };
@@ -61,6 +61,7 @@ namespace Crossfire
 		{
 			float      reach{ 0.0f };
 			Core::Vec3 from;
+			bool       occupied{ false };  // someone other than the two casters stands in it before the meeting point
 		};
 		std::mutex                                                  gFlameCutLock;
 		std::unordered_map<RE::FormID, FlameCut>                    gFlameCut;
@@ -88,17 +89,28 @@ namespace Crossfire
 			return a_actor && !a_actor->IsDead() && !a_actor->IsDisabled() && a_actor->Is3DLoaded();
 		}
 
-		// a dragon, by the ActorTypeDragon keyword (Skyrim.esm 0x35D59) on its race or its own record: Actor::IsDragon asks the
-		// default-object table, which CommonLibSSE-NG reads at the wrong place on AE (the plugin framework, section 2)
-		[[nodiscard]] bool IsDragon(RE::Actor* a_actor)
+		// an actor's kind, by a keyword of Skyrim.esm on its race or its own record. Actor::IsDragon and IsHumanoid ask the default-object
+		// table, which CommonLibSSE-NG reads at the wrong place on AE (the plugin framework, section 2)
+		[[nodiscard]] bool IsKind(RE::Actor* a_actor, const RE::BGSKeyword* a_kind)
 		{
-			static auto* const kDragon = RE::TESForm::LookupByID<RE::BGSKeyword>(0x35D59);
-			if (!a_actor || !kDragon) {
+			if (!a_actor || !a_kind) {
 				return false;
 			}
 			const auto* race = a_actor->GetRace();
 			const auto* base = a_actor->GetActorBase();
-			return (race && race->HasKeyword(kDragon)) || (base && base->HasKeyword(kDragon));
+			return (race && race->HasKeyword(a_kind)) || (base && base->HasKeyword(a_kind));
+		}
+
+		[[nodiscard]] bool IsDragon(RE::Actor* a_actor)
+		{
+			static auto* const kDragon = RE::TESForm::LookupByID<RE::BGSKeyword>(0x35D59);  // ActorTypeDragon
+			return IsKind(a_actor, kDragon);
+		}
+
+		[[nodiscard]] bool IsPerson(RE::Actor* a_actor)
+		{
+			static auto* const kPerson = RE::TESForm::LookupByID<RE::BGSKeyword>(0x13794);  // ActorTypeNPC
+			return IsKind(a_actor, kPerson);
 		}
 
 		// a shooter's streams this frame, or null
@@ -224,7 +236,7 @@ namespace Crossfire
 			c.level = level;
 			c.cost = a_side.breath ? sc.breathStrength : std::max(a_side.leading.cost, a_cfg.tuning.minSpellStrength);
 			c.school = !a_side.breath && own >= 0;
-			c.paysMagicka = !a_side.breath && !a_side.leading.staff;
+			c.paysMagicka = !a_side.breath && !a_side.leading.staff && !a_side.leading.scroll;
 			if (c.paysMagicka) {
 				const float max = std::max(1.0f, a_actor->GetActorValueMax(RE::ActorValue::kMagicka));
 				c.magicka = std::clamp(AV(a_actor, RE::ActorValue::kMagicka) / max, 0.0f, 1.0f);
@@ -285,7 +297,6 @@ namespace Crossfire
 			a_side.leading = *a_s.info;
 			a_side.power = a_s.power;
 			a_side.source = a_s.source;
-			a_side.beam = a_s.info->stream == Core::Stream::kBeam;
 			a_side.breath = a_s.info->stream == Core::Stream::kBreath;
 		}
 
@@ -311,17 +322,10 @@ namespace Crossfire
 			if (!a_cfg.struggle.lockBursts) {
 				return;
 			}
-			// BOTH spells burst where they meet - fire against frost shows the fire burst AND the frost burst; each side keeps
-			// its own rate limit. The clash design shows once for the pair (each look once, one light), and only on the lock's
-			// pulse (Core::kKnotBeat): one a side every spark stacked eight Fire designs and their lights and washed the frame white
+			// the designs only on the lock's pulse (Core::kKnotBeat): on every spark they stack up and wash the picture white
 			const auto* first = AnyStream(a_first);
 			const auto* second = AnyStream(a_second);
-			const bool  design = !a_grind;
-			// the second side carries the pair's design when the first side's burst was held back
-			const bool shown = first && BurstAt(first->entry, a_at, a_key, a_cfg, second ? second->info : nullptr, design);
-			if (second) {
-				BurstAt(second->entry, a_at, a_key ^ 0x9E3779B97F4A7C15ull, a_cfg, first && !shown ? first->info : nullptr, design && !shown);
-			}
+			BurstLock(first ? first->entry : kNoEntry, second ? second->entry : kNoEntry, a_at, a_key, a_cfg, !a_grind);
 		}
 
 		void Shake(float a_base, Vec3 a_at, float a_seconds, const Core::Config& a_cfg)
@@ -391,10 +395,22 @@ namespace Crossfire
 			return !a_actor->IsDead() && !a_actor->IsInKillMove() && !a_actor->IsOnMount() && !a_actor->IsInRagdollState() && !IsDragon(a_actor);
 		}
 
-		void Stagger(RE::Actor* a_actor, float a_magnitude)
+		// a_from: where the blow comes from, so the one staggered reels away from it
+		void Stagger(RE::Actor* a_actor, float a_magnitude, Vec3 a_from)
 		{
+			a_actor->SetGraphVariableFloat("staggerDirection", Core::StaggerDirection(V(a_actor->GetPosition()), a_actor->GetAngleZ(), a_from));
 			a_actor->SetGraphVariableFloat("staggerMagnitude", a_magnitude);
 			a_actor->NotifyAnimationGraph("staggerStart");
+		}
+
+		// dead of the hit just dealt, or dying of it before the game has said so: never someone the game only brings to their knees (an
+		// essential one, or a protected one at anyone's hand but the player's)
+		[[nodiscard]] bool Killed(RE::Actor* a_loser, bool a_byPlayer)
+		{
+			if (a_loser->IsDead()) {
+				return true;
+			}
+			return AV(a_loser, RE::ActorValue::kHealth) <= 0.0f && !a_loser->IsEssential() && (a_byPlayer || !a_loser->IsProtected());
 		}
 
 		void BreakCast(RE::Actor* a_actor, const SideRec& a_side, const Core::Config& a_cfg)
@@ -435,30 +451,52 @@ namespace Crossfire
 			});
 		}
 
-		void Overwhelmed(Core::Struggle& a_s, Rec& a_r, bool a_aWon, RE::Actor* a_actorA, RE::Actor* a_actorB, const Core::Front& a_front,
-			const Core::Config& a_cfg)
+		// one struggle with all it stands on this frame
+		struct Duel
 		{
+			std::uint64_t            key{ 0 };
+			Core::Struggle&          s;
+			Rec&                     r;
+			RE::NiPointer<RE::Actor> a, b;  // may be null: a side can unload in the middle of a lock
+			Core::Front              front{};
+			// where the streams meet, or half way between the casters while there is no front
+			[[nodiscard]] Vec3 Middle() const { return front.valid ? front.point : Core::Lerp(s.muzzleA, s.muzzleB, 0.5f); }
+		};
+
+		// every stream this shooter has in the frame goes now
+		void Fizzle(std::uint32_t a_shooter)
+		{
+			if (const auto* streams = StreamsOf(a_shooter)) {
+				for (const auto i : *streams) {
+					Snuff(gStreams[i].entry);
+				}
+			}
+		}
+
+		void Overwhelmed(Duel& a_d, bool a_aWon, const Core::Config& a_cfg)
+		{
+			auto&       a_s = a_d.s;
+			auto&       a_r = a_d.r;
 			const auto& sc = a_cfg.struggle;
 			auto&       gs = Counters();
 			SideRec&    W = a_aWon ? a_r.a : a_r.b;
 			SideRec&    L = a_aWon ? a_r.b : a_r.a;
-			RE::Actor*  winner = a_aWon ? a_actorA : a_actorB;
-			RE::Actor*  loser = a_aWon ? a_actorB : a_actorA;
+			RE::Actor*  winner = a_aWon ? a_d.a.get() : a_d.b.get();
+			RE::Actor*  loser = a_aWon ? a_d.b.get() : a_d.a.get();
 			const auto  lShooter = a_aWon ? a_s.b : a_s.a;
 			const float lead = std::abs(a_s.lead);
 			gs.overwhelms.fetch_add(1, std::memory_order_relaxed);
 
+			// the burst first: a projectile leaves its cell as it is killed, and the loser's burst needs one to be placed in
+			const Vec3 at = a_d.Middle();
+			BurstFor(a_aWon ? a_s.a : a_s.b, lShooter, at, a_d.key, a_cfg);
 			// 1. every stream of the loser goes now (it keeps fizzling while it reels: Reeling)
-			if (const auto it = gBy.find(lShooter); it != gBy.end()) {
-				for (const auto i : it->second) {
-					Snuff(gStreams[i].entry);
-				}
-			}
+			Fizzle(lShooter);
 			bool killed = false;
 			if (loser) {
 				BreakCast(loser, L, a_cfg);  // 2
 				if (CanStagger(loser, L.player, a_cfg)) {
-					Stagger(loser, Core::StaggerFor(a_s.lead, sc));  // 3
+					Stagger(loser, Core::StaggerFor(a_s.lead, sc), a_aWon ? a_s.muzzleA : a_s.muzzleB);  // 3
 				}
 				if (sc.overwhelmDamage > 0.0f && winner) {  // 4
 					const float resist = W.leading.resist == RE::ActorValue::kNone ? 0.0f : AV(loser, W.leading.resist);
@@ -473,8 +511,8 @@ namespace Crossfire
 						}
 					}
 				}
-				killed = loser->IsDead() || AV(loser, RE::ActorValue::kHealth) <= 0.0f;        // 5
-				if (killed && sc.finishers && !L.player && !loser->IsEssential() && winner) {  // 6
+				killed = Killed(loser, W.player);                     // 5
+				if (killed && sc.finishers && !L.player && winner) {  // 6
 					if (auto* proc = loser->GetActorRuntimeData().currentProcess) {
 						const Vec3 from = a_aWon ? a_s.muzzleA : a_s.muzzleB;
 						proc->KnockExplosion(loser, N(from), sc.finisherForce * (0.5f + lead));
@@ -486,7 +524,8 @@ namespace Crossfire
 			}
 			if (W.player) {  // 8
 				gs.won.fetch_add(1, std::memory_order_relaxed);
-				if (!W.breath && sc.xp > 0.0f && W.leading.skill != RE::ActorValue::kNone) {
+				// a staff and a scroll teach nothing in the game, so nothing here
+				if (!W.breath && !W.leading.staff && !W.leading.scroll && sc.xp > 0.0f && W.leading.skill != RE::ActorValue::kNone) {
 					if (auto* player = RE::PlayerCharacter::GetSingleton()) {
 						player->AddSkillExperience(W.leading.skill, killed ? 2.0f * sc.xp : sc.xp);
 					}
@@ -500,24 +539,23 @@ namespace Crossfire
 			} else if (L.player) {
 				Message(Translation::Fill(Translation::T("Overwhelmed by {}."), W.name), a_cfg);
 			}
-			const Vec3 at = a_front.valid ? a_front.point : Core::Lerp(a_s.muzzleA, a_s.muzzleB, 0.5f);  // 10
-			Shake(1.0f, at, 0.6f, a_cfg);
-			BurstFor(a_aWon ? a_s.a : a_s.b, lShooter, at, Core::PairKey(a_s.a, a_s.b), a_cfg);
+			Shake(1.0f, at, 0.6f, a_cfg);  // 10
 			Tell(1, a_s, a_r, at, a_aWon ? 1 : 2, a_cfg);
 			if (a_cfg.debugLog) {
 				SKSE::log::info("struggle: {} overwhelms {} (lead {:.2f}, {:.1f} s){}", W.name, L.name, a_s.lead, a_s.age, killed ? ", killed" : "");
 			}
 		}
 
-		void Ended(Core::StruggleEvent a_event, Core::Struggle& a_s, Rec& a_r, bool a_aWon, RE::Actor* a_actorA, RE::Actor* a_actorB,
-			const Core::Front& a_front, const Core::Config& a_cfg)
+		void Ended(Core::StruggleEvent a_event, Duel& a_d, bool a_aWon, const Core::Config& a_cfg)
 		{
 			auto&      gs = Counters();
-			const Vec3 at = a_front.valid ? a_front.point : Core::Lerp(a_s.muzzleA, a_s.muzzleB, 0.5f);
-			const auto key = Core::PairKey(a_s.a, a_s.b);
+			auto&      a_s = a_d.s;
+			auto&      a_r = a_d.r;
+			const Vec3 at = a_d.Middle();
+			const auto key = a_d.key;
 			switch (a_event) {
 			case Core::StruggleEvent::kOverwhelmed:
-				Overwhelmed(a_s, a_r, a_aWon, a_actorA, a_actorB, a_front, a_cfg);
+				Overwhelmed(a_d, a_aWon, a_cfg);
 				break;
 			case Core::StruggleEvent::kGaveWay:
 				{
@@ -538,12 +576,12 @@ namespace Crossfire
 					gs.draws.fetch_add(1, std::memory_order_relaxed);
 					BurstFor(a_s.a, a_s.b, at, key, a_cfg);
 					const float half = 0.5f * Core::StaggerFor(0.0f, a_cfg.struggle);
-					for (auto [actor, side] : { std::pair<RE::Actor*, SideRec*>{ a_actorA, &a_r.a }, std::pair<RE::Actor*, SideRec*>{ a_actorB, &a_r.b } }) {
+					for (auto [actor, side] : { std::pair<RE::Actor*, SideRec*>{ a_d.a.get(), &a_r.a }, std::pair<RE::Actor*, SideRec*>{ a_d.b.get(), &a_r.b } }) {
 						if (!actor) {
 							continue;
 						}
 						if (CanStagger(actor, side->player, a_cfg)) {
-							Stagger(actor, half);
+							Stagger(actor, half, at);
 						}
 						BreakCast(actor, *side, a_cfg);
 					}
@@ -566,6 +604,29 @@ namespace Crossfire
 				SKSE::log::info("struggle: {} vs {} ended: {} (balance {:.2f}, {:.1f} s)", a_r.a.name, a_r.b.name,
 					kNames[std::min<std::size_t>(std::to_underlying(a_event), 6)], a_s.balance, a_s.age);
 			}
+		}
+
+		// someone other than the two casters, alive, in a locked spray between its hand and the meeting point
+		[[nodiscard]] bool SomeoneBetween(const StreamRef& a_stream, const Core::Struggle& a_s, float a_reach)
+		{
+			auto* lists = RE::ProcessLists::GetSingleton();
+			if (!lists) {
+				return false;
+			}
+			const auto stands = [&](RE::Actor* a) {
+				return a && !a->IsDead() && !a->IsDisabled() &&
+				       Core::StandsInStream(V(a->GetPosition()) + Vec3{ 0.0f, 0.0f, 0.6f * a->GetHeight() }, a_stream.now, a_stream.dir, a_reach);
+			};
+			// the player is in none of the lists
+			if (auto* player = RE::PlayerCharacter::GetSingleton(); player) {
+				if (const auto me = player->GetHandle().native_handle(); me != a_s.a && me != a_s.b && stands(player)) {
+					return true;
+				}
+			}
+			return std::ranges::any_of(lists->highActorHandles, [&](const RE::ActorHandle& a_h) {
+				const auto native = a_h.native_handle();
+				return native != a_s.a && native != a_s.b && stands(a_h.get().get());
+			});
 		}
 
 		// cut each side's beams and sprays at the front
@@ -609,8 +670,9 @@ namespace Crossfire
 						// FlameProjectile does not honour a range written after launch.
 						// Its hits are dropped past the cut instead (FlameAddImpact, main.cpp's hook)
 						if (flame) {
+							const bool       occupied = SomeoneBetween(s, a_s, cut);
 							std::scoped_lock lock(gFlameCutLock);
-							gFlameCut.insert_or_assign(h->second.form, FlameCut{ cut, s.now });
+							gFlameCut.insert_or_assign(h->second.form, FlameCut{ cut, s.now, occupied });
 							gFlameCuts = gFlameCut.size();
 						}
 					}
@@ -639,16 +701,94 @@ namespace Crossfire
 			}
 		}
 
+		// the lock may go on: both casters stand near and are enemies still, and their streams, placed where they are now, reach each other
+		[[nodiscard]] bool Holding(Duel& a_d, Vec3 a_me, const Core::Config& a_cfg)
+		{
+			auto& s = a_d.s;
+			auto& r = a_d.r;
+			bool  valid = Alive(a_d.a.get()) && Alive(a_d.b.get());
+			if (valid) {
+				const float da = Core::Length(V(a_d.a->GetPosition()) - a_me), db = Core::Length(V(a_d.b->GetPosition()) - a_me);
+				valid = da <= a_cfg.maxDistance && db <= a_cfg.maxDistance;
+			}
+			if (valid && a_cfg.ignoreAllies) {
+				valid = a_d.a->IsHostileToActor(a_d.b.get()) || a_d.b->IsHostileToActor(a_d.a.get());
+			}
+			if (valid) {
+				const Vec3 ma = MuzzleOf(a_d.a.get(), r.a.source, StreamsOf(s.a));
+				const Vec3 mb = MuzzleOf(a_d.b.get(), r.b.source, StreamsOf(s.b));
+				float      reachA = s.reachA, reachB = s.reachB;
+				if (const auto* la = AnyStream(s.a)) {
+					reachA = ReachOf(*la);
+				}
+				if (const auto* lb = AnyStream(s.b)) {
+					reachB = ReachOf(*lb);
+				}
+				Core::Place(s, ma, mb, reachA, reachB);
+				const float D = Core::Length(s.muzzleB - s.muzzleA);
+				valid = D >= Core::KeepGap(a_cfg.struggle) && Core::InReach(D, s.reachA, s.reachB);
+			}
+			return valid;
+		}
+
+		// Surge Breakpoint: the player's Surge released in the lock shoves it, harder on the beat
+		void Released(Duel& a_d, bool a_mine, float a_left, Vec3 a_me, const Core::Config& a_cfg)
+		{
+			auto& s = a_d.s;
+			auto& r = a_d.r;
+			if (const float shove = Core::Breakpoint(s, a_mine, a_left, a_cfg.struggle); shove > 0.0f) {
+				Plugin::PlayCue(Plugin::Cue::kShove);
+				if (const auto f = Core::FrontOf(s); f.valid) {
+					BurstFor(s.a, s.b, f.point, a_d.key, a_cfg);
+					Shake(0.4f + shove, a_me, 0.4f, a_cfg);
+				}
+				StruggleEvent(s.shoveOnBeat ? "breakpoint on the beat" : "breakpoint", r.a.name, r.b.name, s.balance, s.age);
+				if (a_cfg.debugLog) {
+					SKSE::log::info("Surge Breakpoint: the lock shoved {:.2f}{} at {:.1f} s", shove, s.shoveOnBeat ? " (on the beat)" : "", s.age);
+				}
+			}
+		}
+
+		void Drain(RE::Actor* a_actor, float a_amount)
+		{
+			const float cur = a_actor && a_amount > 0.0f ? AV(a_actor, RE::ActorValue::kMagicka) : 0.0f;
+			if (cur > 0.0f) {
+				a_actor->AsActorValueOwner()->DamageActorValue(RE::ActorValue::kMagicka, std::min(a_amount, cur));
+			}
+		}
+
+		// what a step of the contest asks for, in the game: magicka paid, sparks, the beat felt, an ending
+		void CarryOut(Duel& a_d, const Core::StruggleStep& step, Vec3 a_me, const Core::Config& a_cfg)
+		{
+			auto& s = a_d.s;
+			auto& r = a_d.r;
+			Drain(a_d.a.get(), step.drainA);
+			Drain(a_d.b.get(), step.drainB);
+			if (step.spark && a_d.front.valid) {
+				BurstFor(s.a, s.b, a_d.front.point, a_d.key, a_cfg, !step.beat);
+			}
+			// the lock thumps on its pulse, the beat Surge Breakpoint is timed to
+			if (step.beat && s.phase == Core::Phase::kLocked && (r.a.player || r.b.player) && a_d.front.valid) {
+				const float towardMe = std::max(0.0f, r.a.player ? -s.balance : s.balance);
+				Shake(0.15f * (0.5f + towardMe), a_me, 0.3f, a_cfg);
+			}
+			if (step.event != Core::StruggleEvent::kNone && step.event != Core::StruggleEvent::kGone) {
+				Ended(step.event, a_d, step.aWon, a_cfg);
+			}
+
+			// fronts: each side's stream ends where they meet; a loser that reels has nothing left
+			if (s.phase == Core::Phase::kLocked) {
+				Enforce(s, a_d.front, a_cfg);
+			} else if (s.phase == Core::Phase::kBroken) {
+				Fizzle(s.aWon ? s.b : s.a);
+			}
+		}
+
 		void Publish(const Core::Config& a_cfg)
 		{
 			StruggleView v;
 			const auto&  sc = a_cfg.struggle;
 			v.bar = sc.bar;
-			v.barHeight = sc.barHeight;
-			v.barScale = sc.barScale;
-			v.barOpacity = sc.barOpacity;
-			v.barNames = sc.barNames;
-			v.barSkills = sc.barSkills;
 			auto*      player = RE::PlayerCharacter::GetSingleton();
 			const auto me = player ? player->GetHandle().native_handle() : 0;
 			for (const auto& [key, s] : gBook) {
@@ -664,7 +804,6 @@ namespace Crossfire
 				const SideRec& theirs = meA ? rit->second.b : rit->second.a;
 				v.active = true;
 				v.balance = meA ? s.balance : -s.balance;  // + : pushing toward them (A pushes toward +1)
-				v.lead = meA ? s.lead : -s.lead;
 				v.seconds = s.age;
 				v.shoveAge = s.shoveAge;
 				v.shoveOnBeat = s.shoveOnBeat;
@@ -672,8 +811,6 @@ namespace Crossfire
 				v.theirColor = theirs.leading.light.value_or(Core::LookTint(theirs.leading.look));
 				v.mine = static_cast<std::uint8_t>(mine.leading.element);
 				v.theirs = static_cast<std::uint8_t>(theirs.leading.element);
-				v.myBreath = mine.breath;
-				v.theirBreath = theirs.breath;
 				auto       actorMe = ActorOf(mine.ref);
 				auto       actorThem = ActorOf(theirs.ref);
 				const auto skillOf = [](RE::Actor* a, const SideRec& side) {
@@ -721,14 +858,15 @@ namespace Crossfire
 
 		bool Cutting() noexcept { return gFlameCuts.load(std::memory_order_relaxed) != 0; }
 
-		bool FlameLocked(RE::Projectile* a_flame)
+		bool FlamePicksNone(RE::Projectile* a_flame)
 		{
 			if (!a_flame || gFlameCuts.load() == 0) {
 				return false;
 			}
 			const auto       form = a_flame->GetFormID();
 			std::scoped_lock lock(gFlameCutLock);
-			return gFlameCut.contains(form);
+			const auto       it = gFlameCut.find(form);
+			return it != gFlameCut.end() && !it->second.occupied;
 		}
 
 		bool FlameHitPastFront(RE::Projectile* a_flame, const RE::NiPoint3& a_at)
@@ -791,10 +929,9 @@ namespace Crossfire
 				gBy[a_streams[i].shooter].push_back(i);
 			}
 
-			auto*       player = RE::PlayerCharacter::GetSingleton();
-			const Vec3  me = player ? V(player->GetPosition()) : Vec3{};
-			const auto  meHandle = player ? player->GetHandle().native_handle() : 0;
-			const float maxDistance = a_cfg.maxDistance;
+			auto*      player = RE::PlayerCharacter::GetSingleton();
+			const Vec3 me = player ? V(player->GetPosition()) : Vec3{};
+			const auto meHandle = player ? player->GetHandle().native_handle() : 0;
 			// kept from frame to frame so a frame allocates nothing (main thread only)
 			static std::vector<std::uint64_t> gone;
 			gone.clear();
@@ -808,55 +945,18 @@ namespace Crossfire
 					gone.push_back(key);  // cannot happen; forget it
 					continue;
 				}
-				Rec&         r = rit->second;
-				auto         actorA = ActorOf(r.a.ref);
-				auto         actorB = ActorOf(r.b.ref);
+				Duel         duel{ key, s, rit->second, ActorOf(rit->second.a.ref), ActorOf(rit->second.b.ref) };
 				Core::Sight  sight;
 				Core::Caster ca, cb;
-				Core::Front  front;
 				if (s.phase == Core::Phase::kLocked) {
-					// a. may it go on?
-					bool valid = Alive(actorA.get()) && Alive(actorB.get());
-					if (valid) {
-						const float da = Core::Length(V(actorA->GetPosition()) - me), db = Core::Length(V(actorB->GetPosition()) - me);
-						valid = da <= maxDistance && db <= maxDistance;
+					sight.valid = Holding(duel, me, a_cfg);
+					// only a lock that may go on, its streams placed where they are now, so the burst lands at this front. The Surge left after this
+					// frame, plus the step this frame's Advance takes off the raised push: both end together
+					if (sight.valid && released && meHandle && (s.a == meHandle || s.b == meHandle)) {
+						Released(duel, s.a == meHandle, mine.timer + Core::StepOf(a_delta), me, a_cfg);
 					}
-					if (valid && a_cfg.ignoreAllies) {
-						valid = actorA->IsHostileToActor(actorB.get()) || actorB->IsHostileToActor(actorA.get());
-					}
-					if (valid) {
-						// b. the muzzles, and how far each stream reaches
-						const Vec3 ma = MuzzleOf(actorA.get(), r.a.source, StreamsOf(s.a));
-						const Vec3 mb = MuzzleOf(actorB.get(), r.b.source, StreamsOf(s.b));
-						float      reachA = s.reachA, reachB = s.reachB;
-						if (const auto* la = AnyStream(s.a)) {
-							reachA = ReachOf(*la);
-						}
-						if (const auto* lb = AnyStream(s.b)) {
-							reachB = ReachOf(*lb);
-						}
-						Core::Place(s, ma, mb, reachA, reachB);
-						const float D = Core::Length(s.muzzleB - s.muzzleA);
-						valid = D >= Core::KeepGap(sc) && Core::InReach(D, s.reachA, s.reachB);
-					}
-					sight.valid = valid;
-					// Surge Breakpoint: only a lock that may go on, its streams placed where they are now, so the burst lands at this front
-					if (valid && released && meHandle && (s.a == meHandle || s.b == meHandle)) {
-						// the Surge left after this frame, plus the step this frame's Advance takes off the raised push: both end together
-						if (const float shove = Core::Breakpoint(s, s.a == meHandle, mine.timer + Core::StepOf(a_delta), sc); shove > 0.0f) {
-							Plugin::PlayCue(Plugin::Cue::kShove);
-							if (const auto f = Core::FrontOf(s); f.valid) {
-								BurstFor(s.a, s.b, f.point, key, a_cfg);
-								Shake(0.4f + shove, me, 0.4f, a_cfg);
-							}
-							StruggleEvent(s.shoveOnBeat ? "breakpoint on the beat" : "breakpoint", r.a.name, r.b.name, s.balance, s.age);
-							if (a_cfg.debugLog) {
-								SKSE::log::info("Surge Breakpoint: the lock shoved {:.2f}{} at {:.1f} s", shove, s.shoveOnBeat ? " (on the beat)" : "", s.age);
-							}
-						}
-					}
-					if (valid) {
-						// c. seen
+					if (sight.valid) {
+						auto&      r = duel.r;
 						const Seen sa = Look(s.a, s.muzzleA, s.muzzleB);
 						const Seen sb = Look(s.b, s.muzzleB, s.muzzleA);
 						sight.seenA = sa.seen;
@@ -867,54 +967,19 @@ namespace Crossfire
 						if (sb.leading) {
 							Take(r.b, *sb.leading);
 						}
-						// d. the casters
-						ca = CasterOf(actorA.get(), r.a, sa.twoHands, r.b.player, a_cfg);
-						cb = CasterOf(actorB.get(), r.b, sb.twoHands, r.a.player, a_cfg);
+						ca = CasterOf(duel.a.get(), r.a, sa.twoHands, r.b.player, a_cfg);
+						cb = CasterOf(duel.b.get(), r.b, sb.twoHands, r.a.player, a_cfg);
 					}
 				} else if (s.phase == Core::Phase::kDeclined) {
-					const auto* ia = StreamsOf(s.a);
-					const auto* ib = StreamsOf(s.b);
-					sight.seenA = ia && !ia->empty();
-					sight.seenB = ib && !ib->empty();
+					// a pair whose chance missed waits until one of them stops: any stream at all counts
+					sight.seenA = StreamsOf(s.a) && !StreamsOf(s.a)->empty();
+					sight.seenB = StreamsOf(s.b) && !StreamsOf(s.b)->empty();
 				}
-
-				// e. one step
 				const auto step = Core::Advance(s, ca, cb, sight, a_delta, sc);
 				if (s.phase == Core::Phase::kLocked || step.event != Core::StruggleEvent::kNone) {
-					front = Core::FrontOf(s);
+					duel.front = Core::FrontOf(s);
 				}
-				// f. carry it out
-				const auto drain = [](RE::Actor* a_actor, float a_amount) {
-					const float cur = a_actor && a_amount > 0.0f ? AV(a_actor, RE::ActorValue::kMagicka) : 0.0f;
-					if (cur > 0.0f) {
-						a_actor->AsActorValueOwner()->DamageActorValue(RE::ActorValue::kMagicka, std::min(a_amount, cur));
-					}
-				};
-				drain(actorA.get(), step.drainA);
-				drain(actorB.get(), step.drainB);
-				if (step.spark && front.valid) {
-					BurstFor(s.a, s.b, front.point, key, a_cfg, !step.beat);
-				}
-				// the lock thumps on its pulse, the beat Surge Breakpoint is timed to
-				if (step.beat && s.phase == Core::Phase::kLocked && (r.a.player || r.b.player) && front.valid) {
-					const float towardMe = std::max(0.0f, r.a.player ? -s.balance : s.balance);
-					Shake(0.15f * (0.5f + towardMe), me, 0.3f, a_cfg);
-				}
-				if (step.event != Core::StruggleEvent::kNone && step.event != Core::StruggleEvent::kGone) {
-					Ended(step.event, s, r, step.aWon, actorA.get(), actorB.get(), front, a_cfg);
-				}
-
-				// fronts: each side's stream ends where they meet; a loser that reels has nothing left
-				if (s.phase == Core::Phase::kLocked) {
-					Enforce(s, front, a_cfg);
-				} else if (s.phase == Core::Phase::kBroken) {
-					const auto loser = s.aWon ? s.b : s.a;
-					if (const auto it = gBy.find(loser); it != gBy.end()) {
-						for (const auto i : it->second) {
-							Snuff(a_streams[i].entry);
-						}
-					}
-				}
+				CarryOut(duel, step, me, a_cfg);
 				if (step.event == Core::StruggleEvent::kGone) {
 					gone.push_back(key);
 				}
@@ -947,7 +1012,7 @@ namespace Crossfire
 				l.actor = true;
 				l.alive = Alive(s.actor);
 				l.player = s.player;
-				l.npc = s.actor->IsHumanoid();
+				l.npc = IsPerson(s.actor);
 				l.dragon = IsDragon(s.actor);
 				return l;
 			};
@@ -967,7 +1032,7 @@ namespace Crossfire
 			const bool breath = la.stream == Core::Stream::kBreath || lb.stream == Core::Stream::kBreath;
 			const bool dragon = la.dragon || lb.dragon;
 			const auto seed = Core::Mix(key ^ (++gEngagements << 17) ^ gFrame);
-			const auto s = Core::Begin(a.shooter, b.shooter, action, a_point, ma, mb, ReachOf(a), ReachOf(b), bothBeams, breath, dragon, seed, sc);
+			const auto s = Core::Begin(a.shooter, b.shooter, { .reaction = action, .point = a_point, .muzzleA = ma, .muzzleB = mb, .reachA = ReachOf(a), .reachB = ReachOf(b), .bothBeams = bothBeams, .breath = breath, .dragon = dragon }, seed, sc);
 
 			// the record, in the struggle's own order (a < b)
 			const bool       swapped = s.a != a.shooter;
@@ -977,7 +1042,7 @@ namespace Crossfire
 			for (auto [rec, sref] : { std::pair<SideRec*, const StreamRef*>{ &r.a, &first }, std::pair<SideRec*, const StreamRef*>{ &r.b, &second } }) {
 				rec->ref = sref->shooterHandle;
 				rec->player = sref->player;
-				rec->npc = sref->actor->IsHumanoid();
+				rec->npc = IsPerson(sref->actor);
 				rec->dragon = IsDragon(sref->actor);
 				rec->creature = !rec->player && !rec->npc && !rec->dragon;
 				const char* name = sref->actor->GetDisplayFullName();
@@ -993,7 +1058,7 @@ namespace Crossfire
 			gs.struggles.fetch_add(1, std::memory_order_relaxed);
 			BurstFor(put.a, put.b, a_point, key, a_cfg);
 			if (r.a.player || r.b.player) {
-				Shake(sc.cameraShake > 0.0f ? 0.5f : 0.0f, a_point, 0.4f, a_cfg);
+				Shake(0.5f, a_point, 0.4f, a_cfg);
 			}
 			Tell(0, put, r, a_point, 0, a_cfg);
 			if (a_cfg.debugLog) {
@@ -1001,10 +1066,12 @@ namespace Crossfire
 				const bool na = r.b.player, nb = r.a.player;
 				const auto pa = aa ? CasterOf(aa.get(), r.a, false, na, a_cfg) : Core::Caster{};
 				const auto pb = ab ? CasterOf(ab.get(), r.b, false, nb, a_cfg) : Core::Caster{};
+				const auto kind = [](const SideRec& a_side) { return a_side.dragon ? "a dragon" : a_side.creature ? "a creature" :
+					                                                                                                "a person"; };
 				SKSE::log::info(
-					"struggle: {} ({} {:.0f}, level {:.0f}, magicka {:.2f}, log power {:.2f}) locks with {} ({} {:.0f}, level {:.0f}, "
+					"struggle: {} ({}, {} {:.0f}, level {:.0f}, magicka {:.2f}, log power {:.2f}) locks with {} ({}, {} {:.0f}, level {:.0f}, "
 					"magicka {:.2f}, log power {:.2f}); lead {:.2f}, meet at {:.2f}",
-					r.a.name, SchoolName(SchoolIndex(r.a.leading.skill)), pa.skill, pa.level, pa.magicka, Core::LogPower(pa, sc), r.b.name,
+					r.a.name, kind(r.a), SchoolName(SchoolIndex(r.a.leading.skill)), pa.skill, pa.level, pa.magicka, Core::LogPower(pa, sc), r.b.name, kind(r.b),
 					SchoolName(SchoolIndex(r.b.leading.skill)), pb.skill, pb.level, pb.magicka, Core::LogPower(pb, sc),
 					Core::Advantage(pa, pb, sc), put.startShare);
 			}

@@ -198,6 +198,8 @@ namespace Plugin
 		return info;
 	}
 
+	bool Counted(const RE::MagicItem* a_item) { return a_item && Heat::BuildsHeat(Read(a_item).facts, ConfigNow().counts); }
+
 	bool Boosted(const RE::EffectSetting* a_effect, Heat::Boost a_boost)
 	{
 		if (!a_effect || !(a_effect->IsHostile() || a_effect->IsDetrimental())) {

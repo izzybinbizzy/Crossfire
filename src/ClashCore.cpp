@@ -2,10 +2,11 @@
 // Copyright (C) 2026 izzydoingit
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
-// The game-free core (see Core.h). No game header here: tests/ builds this file on its own.
+// The game-free core (see ClashCore.h). No game header here: tests/ builds this file on its own.
 
 #include "ClashCore.h"
 #include "IniText.h"
+#include "Po3TweaksText.h"
 
 #include <algorithm>
 #include <charconv>
@@ -71,6 +72,30 @@ namespace Crossfire::Core
 			return std::nullopt;
 		}
 		return want;
+	}
+
+	Vec3 MiddleOf(std::span<const Vec3> a_dirs) noexcept
+	{
+		Vec3 sum{};
+		for (const Vec3 d : a_dirs) {
+			if (Finite(d)) {
+				sum = sum + UnitOf(d);
+			}
+		}
+		return UnitOf(sum);
+	}
+
+	Vec3 TurnWith(Vec3 a_dir, Vec3 a_from, Vec3 a_to) noexcept
+	{
+		const Vec3  dir = UnitOf(a_dir), from = UnitOf(a_from), to = UnitOf(a_to);
+		const float c = Dot(from, to);
+		// straight back has no single turn, and nothing here turns that far; no way at all turns nothing
+		if (!Finite(dir) || Length(from) < 0.5f || Length(to) < 0.5f || !(c > -0.999f)) {
+			return dir;
+		}
+		const Vec3 n{ from.y * to.z - from.z * to.y, from.z * to.x - from.x * to.z, from.x * to.y - from.y * to.x };
+		const Vec3 side{ n.y * dir.z - n.z * dir.y, n.z * dir.x - n.x * dir.z, n.x * dir.y - n.y * dir.x };
+		return UnitOf(dir * c + side + n * (Dot(n, dir) / (1.0f + c)));  // Rodrigues' rotation, from the two ways alone
 	}
 
 	std::optional<Vec3> SteerInto(Vec3 a_posA, Vec3 a_dirA, Vec3 a_posB, Vec3 a_dirB, float a_range, float a_cone, float a_maxTurn) noexcept
@@ -341,6 +366,8 @@ namespace Crossfire::Core
 		return { box.lo - r, box.hi + r };
 	}
 
+	bool LiesStill(float a_moved, float a_seconds) noexcept { return !(a_moved >= 30.0f * a_seconds) || !(a_moved > 0.0f); }
+
 	bool HeadOn(const Body& a, const Body& b, float a_cos) noexcept
 	{
 		if (a.shape != Shape::kSphere || b.shape != Shape::kSphere || !(a.reach > 0.0f) || !(b.reach > 0.0f) || !(a_cos <= 1.0f)) {
@@ -470,16 +497,15 @@ namespace Crossfire::Core
 		return t;
 	}
 
-	Outcome Resolve(const Table& a_table, float a_ratio, bool a_weaken, Element ea, float sa, bool immuneA, Element eb,
-		float sb, bool immuneB) noexcept
+	Outcome Resolve(const Table& a_table, float a_ratio, bool a_weaken, Contender a, Contender b) noexcept
 	{
-		Outcome    out{ false, false, false, sa, sb };
-		const auto i = static_cast<std::size_t>(ea), j = static_cast<std::size_t>(eb);
-		if ((immuneA && immuneB) || i >= kElements || j >= kElements) {
+		Outcome    out{ false, false, false, a.strength, b.strength };
+		const auto i = static_cast<std::size_t>(a.element), j = static_cast<std::size_t>(b.element);
+		if ((a.immune && b.immune) || i >= kElements || j >= kElements) {
 			return out;
 		}
-		sa = std::isfinite(sa) ? std::max(sa, 0.0f) : 0.0f;
-		sb = std::isfinite(sb) ? std::max(sb, 0.0f) : 0.0f;
+		const float sa = std::isfinite(a.strength) ? std::max(a.strength, 0.0f) : 0.0f;
+		const float sb = std::isfinite(b.strength) ? std::max(b.strength, 0.0f) : 0.0f;
 		out.strengthA = sa;
 		out.strengthB = sb;
 		a_ratio = std::isfinite(a_ratio) ? std::clamp(a_ratio, 1.0f, 100.0f) : 2.0f;
@@ -511,29 +537,17 @@ namespace Crossfire::Core
 			}
 			break;
 		}
-		if (loseA && !immuneA) {
-			out.killA = true;
-			out.strengthA = 0.0f;
-		}
-		if (loseB && !immuneB) {
-			out.killB = true;
-			out.strengthB = 0.0f;
-		}
-		// the winner of a contest pays for it; one whose strength runs out goes too
-		if (a_weaken && !out.killA && !immuneA && costA > 0.0f) {
-			out.strengthA = sa - costA;
-			if (out.strengthA <= sa * 1e-4f) {
-				out.killA = true;
-				out.strengthA = 0.0f;
+		const auto settle = [a_weaken](bool a_immune, bool a_lose, float a_had, float a_cost, bool& a_kill, float& a_left) {
+			if (a_immune) {
+				return;
 			}
-		}
-		if (a_weaken && !out.killB && !immuneB && costB > 0.0f) {
-			out.strengthB = sb - costB;
-			if (out.strengthB <= sb * 1e-4f) {
-				out.killB = true;
-				out.strengthB = 0.0f;
-			}
-		}
+			// the winner of a contest pays for it; one whose strength runs out goes too
+			a_left = a_lose ? 0.0f : (a_weaken ? a_had - a_cost : a_had);
+			a_kill = a_lose || (a_weaken && a_cost > 0.0f && a_left <= a_had * 1e-4f);
+			a_left = a_kill ? 0.0f : a_left;
+		};
+		settle(a.immune, loseA, sa, costA, out.killA, out.strengthA);
+		settle(b.immune, loseB, sb, costB, out.killB, out.strengthB);
 		out.happened = out.killA || out.killB || out.strengthA != sa || out.strengthB != sb;
 		return out;
 	}
@@ -565,6 +579,8 @@ namespace Crossfire::Core
 		return std::isfinite(s) ? std::clamp(s, 0.01f, 1.0e9f) : 0.01f;
 	}
 
+	float StreamStrength(float a_cost, float a_power, const Tuning& a_tuning) noexcept { return BaseStrength(Kind::kSpell, a_cost, a_power, 0.0f, a_tuning); }
+
 	float ConeRadius(float a_initial, float a_travelled, float a_tangent) noexcept
 	{
 		const float r = std::max(Sanitize(a_initial, 0.0f), 0.0f) +
@@ -573,11 +589,11 @@ namespace Crossfire::Core
 	}
 
 	// ------------------------------------------------------------------ per-frame decisions
-	float Radius(float a_own, const Config& a_config) noexcept
+	float Radius(float a_own, const Config& a_config, bool a_grows) noexcept
 	{
 		const float own = std::isfinite(a_own) && a_own > 0.0f ? std::min(a_own, 1.0e5f) : 0.0f;
 		const float lo = std::max(Sanitize(a_config.minRadius, 0.0f), 0.0f);
-		const float hi = std::max(Sanitize(a_config.maxRadius, lo), lo);
+		const float hi = std::max(a_grows ? 1.0e4f : Sanitize(a_config.maxRadius, lo), lo);
 		const float r = own * Sanitize(a_config.radiusScale, 1.0f) + Sanitize(a_config.radiusBonus, 0.0f);
 		return std::clamp(std::isfinite(r) ? r : lo, lo, hi);
 	}
@@ -669,6 +685,7 @@ namespace Crossfire::Core
 			bool                            start{ false };  // begins a word
 			bool                            whole{ false };  // is a whole word
 			std::array<std::string_view, 2> notBefore{};     // never when one of these follows it
+			std::array<std::string_view, 5> notAfter{};      // never when one of these stands right before it: it is a piece of another word
 		};
 
 		[[nodiscard]] bool Has(std::string_view a_text, const Word& a_word) noexcept
@@ -684,6 +701,9 @@ namespace Crossfire::Core
 				if (std::ranges::any_of(a_word.notBefore, [&](std::string_view n) { return !n.empty() && StartsNoCase(a_text, end, n); })) {
 					continue;
 				}
+				if (std::ranges::any_of(a_word.notAfter, [&](std::string_view n) { return !n.empty() && n.size() <= i && StartsNoCase(a_text, i - n.size(), n); })) {
+					continue;
+				}
 				return true;
 			}
 			return false;
@@ -694,13 +714,15 @@ namespace Crossfire::Core
 		constexpr Word Whole(std::string_view a_text) noexcept { return { a_text, false, true }; }
 		constexpr Word Not(std::string_view a_text, std::string_view a, std::string_view b = {}) noexcept { return { a_text, false, false, { a, b } }; }
 
+		constexpr Word Alone(std::string_view a_text, const std::array<std::string_view, 5>& a_after) noexcept { return { a_text, false, false, {}, a_after }; }
+
 		struct Family
 		{
 			Look                  look{};
 			std::span<const Word> words{};
 		};
 
-		constexpr Word kPhysical[]{ W("arrow"), W("quiver"), W("bounddagger"), W("boundsword"), W("boundmace"), W("boundpike"), W("boundrapier"),
+		constexpr Word kPhysical[]{ Alone("arrow", { "h", "b", "n", "m", "f" }), W("quiver"), W("bounddagger"), W("boundsword"), W("boundmace"), W("boundpike"), W("boundrapier"),
 			W("boundgs"), W("boundbigaxe"), W("boundwarhammer"), W("boundhalberd"), W("boundthrowing"), W("boundcrescent"), W("boundwpn"), W("spike"),
 			W("needle"), W("shuriken"), W("dragonsteeth"), W("dragons teeth"), W("dragon's teeth"), W("runeblade"), W("windblade"), W("wind blade") };
 		constexpr Word kAbsorb[]{ W("absorb"), W("drain"), W("leech"), W("siphon"), Not("steal", "th"), W("vampiricdrain"), W("vampiric drain"),
@@ -709,28 +731,28 @@ namespace Crossfire::Core
 		constexpr Word kShock[]{ W("shock"), W("lightn"), W("thunder"), W("spark"), W("volt"), W("electr"), W("arclight"), W("tonitrus"),
 			W("plasma"), W("static") };
 		constexpr Word kNecrotic[]{ W("necro"), W("death"), W("lich"), W("banshee"), W("wraith"), Start("bone"), W("grave"), W("desecrat"), W("geist"),
-			W("spectral"), W("ghost"), W("undead"), W("reanimat"), W("souldrain"), W("soul drain"), W("soulrend"), W("soul rend"), W("soultear"),
-			W("soul tear") };
+			W("spectral"), W("ghost"), Alone("undead", { "turn", "turn ", "lesser ", "greater ", "vs" }), W("reanimat"), W("souldrain"), W("soul drain"), W("soulrend"), W("soul rend"), W("soultear"),
+			W("soul tear"), W("soultrap"), W("soul trap") };
 		constexpr Word kShadow[]{ W("shadow"), W("dark"), W("void"), Not("abyss", "altide", "al tide"), W("umbra"), W("gloom"), W("dusk"), W("twilight"),
 			W("eclipse"), W("night"), W("coldharbour"), W("oblivion") };
-		constexpr Word kSun[]{ Start("sun"), W("sunlight"), W("holy"), W("divine"), W("sacred"), W("radian"), W("inquisit"), W("dawn"), W("solar"),
-			W("lightspell"), Whole("light"), W("ascension"), W("meridia"), W("stendarr"), W("auriel") };
+		constexpr Word kSun[]{ Start("sun"), Not("turnundead", "proj", "areaproj"), W("turn undead"), W("turn lesser undead"), W("turn greater undead"), W("vsundead"), W("sunlight"), W("holy"), W("divine"), W("sacred"), W("radian"), W("inquisit"), W("dawn"), W("solar"),
+			W("lightspell"), Word{ "light", false, true, { " armor" } }, W("ascension"), W("meridia"), W("stendarr"), W("auriel") };
 		constexpr Word kAstral[]{ W("astral"), W("stellar"), Whole("star"), Whole("stars"), W("starfall"), W("luna"), W("moon"), W("celest"), W("cosmic"),
 			W("comet"), W("meteor") };
 		constexpr Word kPoison[]{ W("poison"), W("toxic"), W("acid"), W("venom"), W("corros"), W("noxious"), W("disease"), W("plague"), W("blight"),
 			Start("bile"), W("carrion"), W("virulent"), W("locust"), W("swarm"), Start("bug") };
 		constexpr Word kWater[]{ W("water"), W("aqua"), W("tidal"), Start("tide"), W("flood"), Not("torrent", "ial"), W("hydro"), W("ocean"), W("tsunami"),
 			W("abyssaltide"), W("abyssal tide") };
-		constexpr Word kWind[]{ W("wind"), Whole("air"), W("aero"), W("gale"), W("gust"), W("cyclone"), W("tornado"), W("twister") };
+		constexpr Word kWind[]{ Alone("wind", { "t" }), Whole("air"), W("aero"), W("gale"), W("gust"), W("cyclone"), W("tornado"), W("twister") };
 		constexpr Word kEarth[]{ W("natura"), W("nature"), W("earth"), W("stone"), Start("rock"), W("root"), W("thorn"), Start("vine"), W("spore"),
-			W("hive"), W("leaf"), W("flora"), W("spriggan"), W("tentacle"), W("briar"), W("boulder") };
+			Not("hive", " mind", "mind"), W("leaf"), W("flora"), W("spriggan"), W("tentacle"), W("briar"), W("boulder") };
 		constexpr Word kFire[]{ W("fire"), W("flame"), W("burn"), W("inferno"), W("magma"), W("lava"), W("vulcan"), W("ember"), W("incendi"), W("incinera"),
 			W("immolat"), W("pyro"), W("blaze"), W("scorch"), W("molten") };
 		constexpr Word kFrost[]{ W("frost"), Start("ice"), W("icicle"), W("cold"), W("freez"), W("glaci"), W("snow"), W("winter"), W("blizzard"),
 			W("rime"), W("gelid"), W("arctic"), W("frigid"), W("hail"), W("chill"), W("cryo") };
 		constexpr Word kArcane[]{ W("arcane"), W("magic"), W("mana"), W("missile"), W("telekin"), W("rune"), W("mystic"), W("eldritch"), W("chaos"),
 			W("force"), W("warp"), Start("mage") };
-		constexpr Word kStorm[]{ W("storm") };
+		constexpr Word kStorm[]{ Alone("storm", { "brain" }) };
 
 		// the first family with a word in the text wins, in this order (Fire and Frost late: their words are the commonest;
 		// a storm is lightning only when nothing else names it - an ice storm is frost)
@@ -939,7 +961,7 @@ namespace Crossfire::Core
 		return cut == std::string_view::npos ? a_path : a_path.substr(cut + 1);
 	}
 
-	// every two looks that meet have a design of their own (his checklist 1282): `ClashPair<name>.nif`, made with the first
+	// every two looks that meet have a design of their own: `ClashPair<name>.nif`, made with the first
 	// look's caster behind it (its +Y runs from the first look's caster toward the second's)
 	constexpr std::array<PairDesign, 136> kPairDesigns{ {
 		{ Look::kFire, Look::kFrost, "Steam" },
@@ -1192,7 +1214,7 @@ namespace Crossfire::Core
 		constexpr float kMaxCost = 1.0e5f;
 		constexpr float kMinMult = 0.01f, kMaxMult = 100.0f;
 		constexpr float kMaxStep = 0.25f;                              // the longest frame Advance takes, as the pass caps it (ClashPass.cpp)
-		constexpr float kNever = 1.0e6f;                               // SecondsToWin when it never comes
+		constexpr float kNever = 1.0e6f;                               // a time that is no time
 		constexpr float kNowhere = std::numeric_limits<float>::max();  // how far off the axis a point that is not finite is
 		constexpr float kWorld = 1.0e7f;                               // well beyond any worldspace, as in Valid()
 		constexpr float kTubeBack = 100.0f;                            // the tube starts this far behind a muzzle and ends this far beyond the other
@@ -1241,6 +1263,41 @@ namespace Crossfire::Core
 			return Clamped(a_config.breakTime, kStruggleDefaults.breakTime, 0.0f, 5.0f);
 		}
 
+		// nothing that is not a number may stick in a struggle, though only Begin and Advance write one
+		void Sane(Struggle& a_s) noexcept
+		{
+			a_s.balance = WithinOne(a_s.balance);
+			a_s.lead = WithinOne(a_s.lead);
+			for (float* f : { &a_s.age, &a_s.quietA, &a_s.quietB, &a_s.timer, &a_s.rallyA, &a_s.rallyB, &a_s.overA, &a_s.overB }) {
+				*f = std::isfinite(*f) ? std::clamp(*f, 0.0f, kNever) : 0.0f;
+			}
+		}
+
+		// how long each side has not been seen streaming at the other
+		void Listen(Struggle& a_s, const Sight& a_sight, float a_dt) noexcept
+		{
+			a_s.quietA = a_sight.seenA ? 0.0f : a_s.quietA + a_dt;
+			a_s.quietB = a_sight.seenB ? 0.0f : a_s.quietB + a_dt;
+		}
+
+		// a side pushed most of the way back rallies, once
+		void RallyStep(Struggle& a_s, StruggleStep& a_step, float a_dt, const StruggleConfig& a_config) noexcept
+		{
+			a_s.rallyA = std::max(a_s.rallyA - a_dt, 0.0f);
+			a_s.rallyB = std::max(a_s.rallyB - a_dt, 0.0f);
+			if (!a_config.rally) {
+				return;
+			}
+			if (!a_s.ralliedA && a_s.balance <= -kRallyAt) {
+				a_s.ralliedA = a_step.rallyA = true;
+				a_s.rallyA = kRallyTime;
+			}
+			if (!a_s.ralliedB && a_s.balance >= kRallyAt) {
+				a_s.ralliedB = a_step.rallyB = true;
+				a_s.rallyB = kRallyTime;
+			}
+		}
+
 		// an ending: an overwhelm leaves the loser reeling, anything else cools down
 		void End(Struggle& a_s, StruggleStep& a_step, StruggleEvent a_event, bool a_aWon, const StruggleConfig& a_config) noexcept
 		{
@@ -1277,7 +1334,7 @@ namespace Crossfire::Core
 
 	bool MayLock(const LockSide& a, const LockSide& b, Action a_action, const StruggleConfig& a_config) noexcept
 	{
-		const auto ready = [&](const LockSide& s) { return s.actor && s.alive && !s.busy && StreamOn(s.stream, a_config); };
+		const auto ready = [&](const LockSide& s) { return s.actor && s.alive && StreamOn(s.stream, a_config); };
 		const auto creature = [](const LockSide& s) { return s.actor && !s.npc && !s.dragon && !s.player; };
 		if (!a_config.enabled || !ready(a) || !ready(b)) {
 			return false;
@@ -1397,12 +1454,6 @@ namespace Crossfire::Core
 
 	float PushRate(const StruggleConfig& a_config) noexcept { return 3.0f / PushTime(a_config); }
 
-	float SecondsToWin(float a_lead, float a_pace, const StruggleConfig& a_config) noexcept
-	{
-		const float rate = PushRate(a_config) * std::abs(WithinOne(a_lead)) * (std::isfinite(a_pace) ? std::max(a_pace, 0.0f) : 1.0f);
-		return rate > 0.0f ? std::min(kLockIn + 1.0f / rate, kNever) : kNever;
-	}
-
 	float MagickaDrain(float a_towardMe, float a_cost, float a_dt, const StruggleConfig& a_config) noexcept
 	{
 		const float toward = std::isfinite(a_towardMe) ? std::clamp(a_towardMe, 0.0f, 1.0f) : 0.0f;
@@ -1442,26 +1493,24 @@ namespace Crossfire::Core
 		return shove;
 	}
 
-	Struggle Begin(std::uint32_t a_shooterA, std::uint32_t a_shooterB, Action a_reaction, Vec3 a_meet, Vec3 a_muzzleA, Vec3 a_muzzleB,
-		float a_reachA, float a_reachB, bool a_bothBeams, bool a_breath, bool a_dragon, std::uint64_t a_seed, const StruggleConfig& a_config) noexcept
+	Struggle Begin(std::uint32_t a_shooterA, std::uint32_t a_shooterB, Meeting a_m, std::uint64_t a_seed, const StruggleConfig& a_config) noexcept
 	{
 		if (a_shooterB < a_shooterA) {
 			std::swap(a_shooterA, a_shooterB);
-			std::swap(a_muzzleA, a_muzzleB);
-			std::swap(a_reachA, a_reachB);
-			a_reaction = Mirror(a_reaction);
+			std::swap(a_m.muzzleA, a_m.muzzleB);
+			std::swap(a_m.reachA, a_m.reachB);
+			a_m.reaction = Mirror(a_m.reaction);
 		}
 		Struggle s;
 		s.a = a_shooterA;
 		s.b = a_shooterB;
-		s.reaction = a_reaction;
-		s.breath = a_breath;
-		s.dragon = a_dragon;
+		s.reaction = a_m.reaction;
+		s.breath = a_m.breath;
+		s.dragon = a_m.dragon;
 		s.seed = a_seed;
-		// two beams touch wherever they cross, which says nothing about who reached further
-		s.startShare = a_bothBeams ? 0.5f : StartShare(a_meet, a_muzzleA, a_muzzleB);
-		Place(s, a_muzzleA, a_muzzleB, a_reachA, a_reachB);
-		s.phase = Roll(a_seed, a_dragon ? a_config.dragonChance : a_config.chance) ? Phase::kLocked : Phase::kDeclined;
+		s.startShare = a_m.bothBeams ? 0.5f : StartShare(a_m.point, a_m.muzzleA, a_m.muzzleB);
+		Place(s, a_m.muzzleA, a_m.muzzleB, a_m.reachA, a_m.reachB);
+		s.phase = Roll(a_seed, a_m.dragon ? a_config.dragonChance : a_config.chance) ? Phase::kLocked : Phase::kDeclined;
 		return s;
 	}
 
@@ -1480,15 +1529,36 @@ namespace Crossfire::Core
 
 	float StepOf(float a_dt) noexcept { return std::isfinite(a_dt) && a_dt > 0.0f ? std::min(a_dt, kMaxStep) : 0.0f; }
 
+	namespace
+	{
+		// the lock ends when the front reaches a pair of hands, a side falls silent, or its time is up
+		void Conclude(Struggle& a_s, StruggleStep& a_step, const Caster& a, const Caster& b, const StruggleConfig& a_config) noexcept
+		{
+			const float maxTime = Clamped(a_config.maxTime, kStruggleDefaults.maxTime, 0.0f, 60.0f);
+			if (std::abs(a_s.balance) >= 1.0f) {
+				End(a_s, a_step, StruggleEvent::kOverwhelmed, a_s.balance > 0.0f, a_config);
+			} else if (a_s.quietA >= kGrace && a_s.quietB >= kGrace) {
+				End(a_s, a_step, StruggleEvent::kReleased, false, a_config);
+			} else if (a_s.quietA >= kGrace) {
+				// stopping while being pushed back is losing: it ran dry, or let go rather than be overwhelmed
+				End(a_s, a_step, -a_s.balance >= kOutlast ? StruggleEvent::kOverwhelmed : StruggleEvent::kGaveWay, false, a_config);
+			} else if (a_s.quietB >= kGrace) {
+				End(a_s, a_step, a_s.balance >= kOutlast ? StruggleEvent::kOverwhelmed : StruggleEvent::kGaveWay, true, a_config);
+			} else if (maxTime > 0.0f && a_s.age >= maxTime) {
+				// the less skilled caster ahead by a shove as the time runs out: a draw where skill always wins
+				if (std::abs(a_s.balance) > kDrawBand && SkillSide(a, b, a_config) * a_s.balance >= 0.0f) {
+					End(a_s, a_step, StruggleEvent::kOverwhelmed, a_s.balance > 0.0f, a_config);
+				} else {
+					End(a_s, a_step, StruggleEvent::kDraw, false, a_config);
+				}
+			}
+		}
+	}
+
 	StruggleStep Advance(Struggle& a_s, const Caster& a, const Caster& b, const Sight& a_sight, float a_dt, const StruggleConfig& a_config) noexcept
 	{
 		const float dt = StepOf(a_dt);
-		// only Begin and Advance write a struggle, but nothing that is not a number may stick
-		a_s.balance = WithinOne(a_s.balance);
-		for (float* f : { &a_s.age, &a_s.quietA, &a_s.quietB, &a_s.timer, &a_s.rallyA, &a_s.rallyB, &a_s.overA, &a_s.overB }) {
-			*f = std::isfinite(*f) ? std::clamp(*f, 0.0f, kNever) : 0.0f;
-		}
-		a_s.lead = WithinOne(a_s.lead);
+		Sane(a_s);
 
 		StruggleStep step;
 		step.lead = a_s.lead;
@@ -1508,8 +1578,7 @@ namespace Crossfire::Core
 			}
 			return step;
 		case Phase::kDeclined:
-			a_s.quietA = a_sight.seenA ? 0.0f : a_s.quietA + dt;
-			a_s.quietB = a_sight.seenB ? 0.0f : a_s.quietB + dt;
+			Listen(a_s, a_sight, dt);
 			if (a_s.quietA >= kGrace || a_s.quietB >= kGrace) {
 				step.event = StruggleEvent::kGone;
 			}
@@ -1538,23 +1607,10 @@ namespace Crossfire::Core
 		}
 		const float before = a_s.age;
 		a_s.age += dt;
-		a_s.quietA = a_sight.seenA ? 0.0f : a_s.quietA + dt;
-		a_s.quietB = a_sight.seenB ? 0.0f : a_s.quietB + dt;
+		Listen(a_s, a_sight, dt);
 		const bool both = a_sight.seenA && a_sight.seenB;
 
-		// a side pushed most of the way back rallies, once
-		a_s.rallyA = std::max(a_s.rallyA - dt, 0.0f);
-		a_s.rallyB = std::max(a_s.rallyB - dt, 0.0f);
-		if (a_config.rally) {
-			if (!a_s.ralliedA && a_s.balance <= -kRallyAt) {
-				a_s.ralliedA = step.rallyA = true;
-				a_s.rallyA = kRallyTime;
-			}
-			if (!a_s.ralliedB && a_s.balance >= kRallyAt) {
-				a_s.ralliedB = step.rallyB = true;
-				a_s.rallyB = kRallyTime;
-			}
-		}
+		RallyStep(a_s, step, dt, a_config);
 
 		// a Surge released during the lock pushes harder until its burst is over: a step it was alive at the start of pushes boosted,
 		// so its last fraction of a step is not lost
@@ -1576,28 +1632,12 @@ namespace Crossfire::Core
 			const auto is = static_cast<int>(std::floor(a_s.age / kSparkEvery));
 			if (is > was && is > 0) {
 				step.spark = true;
-				step.beat = is % 2 == 0;
+				// (a long step may end past the time a release still counts as on it: no pulse is shown then)
+				step.beat = is % 2 == 0 && OnTheBeat(a_s.age);
 			}
 		}
 
-		const float maxTime = Clamped(a_config.maxTime, kStruggleDefaults.maxTime, 0.0f, 60.0f);
-		if (std::abs(a_s.balance) >= 1.0f) {
-			End(a_s, step, StruggleEvent::kOverwhelmed, a_s.balance > 0.0f, a_config);
-		} else if (a_s.quietA >= kGrace && a_s.quietB >= kGrace) {
-			End(a_s, step, StruggleEvent::kReleased, false, a_config);
-		} else if (a_s.quietA >= kGrace) {
-			// stopping while being pushed back is losing: it ran dry, or let go rather than be overwhelmed
-			End(a_s, step, -a_s.balance >= kOutlast ? StruggleEvent::kOverwhelmed : StruggleEvent::kGaveWay, false, a_config);
-		} else if (a_s.quietB >= kGrace) {
-			End(a_s, step, a_s.balance >= kOutlast ? StruggleEvent::kOverwhelmed : StruggleEvent::kGaveWay, true, a_config);
-		} else if (maxTime > 0.0f && a_s.age >= maxTime) {
-			// the less skilled caster ahead by a shove as the time runs out: a draw where skill always wins
-			if (std::abs(a_s.balance) > kDrawBand && SkillSide(a, b, a_config) * a_s.balance >= 0.0f) {
-				End(a_s, step, StruggleEvent::kOverwhelmed, a_s.balance > 0.0f, a_config);
-			} else {
-				End(a_s, step, StruggleEvent::kDraw, false, a_config);
-			}
-		}
+		Conclude(a_s, step, a, b, a_config);
 		return step;
 	}
 
@@ -1622,6 +1662,17 @@ namespace Crossfire::Core
 			return false;
 		}
 		return a_point.along >= -kTubeBack && a_point.along <= a_length + kTubeBack && a_point.off <= TubeAt(a_point.along, SafeRadius(a_radius));
+	}
+
+	bool StandsInStream(Vec3 a_body, Vec3 a_from, Vec3 a_dir, float a_reach) noexcept
+	{
+		const Vec3 u = UnitOf(a_dir);
+		if (!OnMap(a_body) || !OnMap(a_from) || !Finite(u) || Length(u) < 0.5f || !(a_reach > 0.0f)) {
+			return false;
+		}
+		const Vec3  d = a_body - a_from;
+		const float along = Dot(d, u);
+		return along > 0.0f && along < a_reach && Length(d - u * along) <= 40.0f + 0.2f * along;
 	}
 
 	bool BeamAims(Vec3 a_from, Vec3 a_dir, Vec3 a_target, float a_radius) noexcept
@@ -1704,21 +1755,6 @@ namespace Crossfire::Core
 		return f;
 	}
 
-	bool PastFront(const Front& a_front, bool a_sideA, Vec3 a_point, float a_radius) noexcept
-	{
-		if (!a_front.valid || !OnMap(a_point)) {
-			return false;
-		}
-		const Vec3  d = a_point - a_front.from;
-		const float fromA = Dot(d, a_front.axis);
-		const float off = Length(d - a_front.axis * fromA);
-		// each side is measured from its own muzzle, in its own tube
-		const float along = a_sideA ? fromA : a_front.length - fromA;
-		const float at = a_sideA ? a_front.at : a_front.length - a_front.at;
-		const float r = SafeRadius(a_radius);
-		return InCorridor({ along, off }, a_front.length, r) && along + r > at;
-	}
-
 	float BeamCut(const Front& a_front, Vec3 a_origin, Vec3 a_dir, float a_full) noexcept
 	{
 		const float full = std::isfinite(a_full) ? std::clamp(a_full, 0.0f, kWorld) : 0.0f;
@@ -1771,6 +1807,18 @@ namespace Crossfire::Core
 		return std::clamp(Clamped(a_config.cameraShake, kStruggleDefaults.cameraShake, 0.0f, 1.0f) * base * fade, 0.0f, 1.0f);
 	}
 
+	float StaggerDirection(Vec3 a_at, float a_heading, Vec3 a_from) noexcept
+	{
+		constexpr float kTurn = 6.2831853f;
+		const float     dx = a_from.x - a_at.x, dy = a_from.y - a_at.y;
+		if (!std::isfinite(a_heading) || !std::isfinite(dx) || !std::isfinite(dy) || (dx == 0.0f && dy == 0.0f)) {
+			return 0.0f;
+		}
+		float turn = std::fmod(std::atan2(dx, dy) - a_heading, kTurn) / kTurn;
+		turn = turn < 0.0f ? turn + 1.0f : turn;
+		return turn >= 1.0f ? 0.0f : turn;  // a hair under a whole turn rounds up to one
+	}
+
 	float StaggerFor(float a_lead, const StruggleConfig& a_config) noexcept
 	{
 		return Clamped(a_config.staggerStrength, kStruggleDefaults.staggerStrength, 0.0f, 1.0f) * (0.5f + 0.5f * std::abs(WithinOne(a_lead)));
@@ -1812,37 +1860,47 @@ namespace Crossfire::Core
 	// ------------------------------------------------------------------ form references
 	bool ParseFormRef(std::string_view a_text, FormRef& a_out)
 	{
-		a_text = Trim(a_text);
-		if (a_text.empty()) {
+		const auto key = Po3TweaksText::ParseKey(a_text);
+		if (key.kind == Po3TweaksText::Key::kBad) {
 			return false;
 		}
-		const auto bar = a_text.find_first_of("|~");
-		if (bar == std::string_view::npos) {
-			// an editor ID: letters, digits and _ only
-			if (!std::ranges::all_of(a_text, [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; })) {
-				return false;
-			}
-			a_out = { {}, 0, std::string(a_text) };
-			return true;
-		}
-		const auto file = Trim(a_text.substr(0, bar));
-		auto       id = Trim(a_text.substr(bar + 1));
-		if (file.empty() || file.find_first_of("|~") != std::string_view::npos) {
-			return false;
-		}
-		if (id.size() > 2 && id[0] == '0' && (id[1] == 'x' || id[1] == 'X')) {
-			id.remove_prefix(2);
-		}
-		if (id.empty() || id.size() > 8) {
-			return false;
-		}
-		std::uint32_t value = 0;
-		const auto [end, ec] = std::from_chars(id.data(), id.data() + id.size(), value, 16);
-		if (ec != std::errc{} || end != id.data() + id.size()) {
-			return false;
-		}
-		a_out = { std::string(file), value, {} };
+		a_out = { std::string(key.plugin), key.local, std::string(key.editorID) };
 		return true;
+	}
+
+	std::vector<std::string_view> FormItems(std::string_view a_list)
+	{
+		std::vector<std::string_view> out;
+		// where the name of a plugin ends: behind its .esp, .esm or .esl, where a list goes on or stops
+		const auto plugin = [&a_list](std::size_t a_from) {
+			for (std::size_t i = a_from; i + 4 <= a_list.size(); ++i) {
+				const auto word = a_list.substr(i, 4);
+				if ((SameText(word, ".esp") || SameText(word, ".esm") || SameText(word, ".esl")) &&
+					(i + 4 == a_list.size() || std::string_view(" \t,;#").find(a_list[i + 4]) != std::string_view::npos)) {
+					return i + 4;
+				}
+			}
+			return std::string_view::npos;
+		};
+		while (!a_list.empty()) {
+			const auto start = a_list.find_first_not_of(" \t,");
+			if (start == std::string_view::npos || a_list[start] == ';' || a_list[start] == '#') {
+				break;
+			}
+			a_list.remove_prefix(start);
+			auto       end = a_list.find_first_of(",;#");
+			const auto tilde = a_list.substr(0, end).find('~');
+			if (tilde != std::string_view::npos) {
+				if (const auto name = plugin(tilde + 1); name != std::string_view::npos) {
+					end = name;
+				}
+			}
+			if (const auto item = Trim(a_list.substr(0, end)); !item.empty()) {
+				out.push_back(item);
+			}
+			a_list = end == std::string_view::npos ? std::string_view{} : a_list.substr(end);
+		}
+		return out;
 	}
 
 	// ------------------------------------------------------------------ the settings files
@@ -1855,8 +1913,18 @@ namespace Crossfire::Core
 			kFloat
 		};
 
+		// where a setting lives: the menu's file, or the Advanced Settings file (a common one is listed there under "most people only
+		// change these")
+		enum class Home : std::uint8_t
+		{
+			kMenu,
+			kNumbers,
+			kCommon
+		};
+
 		struct Setting
 		{
+			Home             home{};
 			std::string_view section{}, key{};
 			Type             type{};
 			float            lo{}, hi{};
@@ -1865,128 +1933,127 @@ namespace Crossfire::Core
 			std::string_view note{};
 		};
 
-#define CF_BOOL(sec, key, field, note)                                                                                                                  \
-	Setting                                                                                                                                             \
-	{                                                                                                                                                   \
-		sec, key, Type::kBool, 0.0f, 1.0f, [](const Config& c) { return c.field ? 1.0f : 0.0f; }, [](Config& c, float v) { c.field = v != 0.0f; }, note \
+#define CF_BOOL(home, sec, key, field, note)                                                                                                                  \
+	Setting                                                                                                                                                   \
+	{                                                                                                                                                         \
+		home, sec, key, Type::kBool, 0.0f, 1.0f, [](const Config& c) { return c.field ? 1.0f : 0.0f; }, [](Config& c, float v) { c.field = v != 0.0f; }, note \
 	}
-#define CF_INT(sec, key, field, lo, hi, note)                                                                                                                                   \
-	Setting                                                                                                                                                                     \
-	{                                                                                                                                                                           \
-		sec, key, Type::kInt, lo, hi, [](const Config& c) { return static_cast<float>(c.field); }, [](Config& c, float v) { c.field = static_cast<int>(std::lround(v)); }, note \
+#define CF_INT(home, sec, key, field, lo, hi, note)                                                                                                                                   \
+	Setting                                                                                                                                                                           \
+	{                                                                                                                                                                                 \
+		home, sec, key, Type::kInt, lo, hi, [](const Config& c) { return static_cast<float>(c.field); }, [](Config& c, float v) { c.field = static_cast<int>(std::lround(v)); }, note \
 	}
-#define CF_FLOAT(sec, key, field, lo, hi, note)                                                                                \
-	Setting                                                                                                                    \
-	{                                                                                                                          \
-		sec, key, Type::kFloat, lo, hi, [](const Config& c) { return c.field; }, [](Config& c, float v) { c.field = v; }, note \
+#define CF_FLOAT(home, sec, key, field, lo, hi, note)                                                                                \
+	Setting                                                                                                                          \
+	{                                                                                                                                \
+		home, sec, key, Type::kFloat, lo, hi, [](const Config& c) { return c.field; }, [](Config& c, float v) { c.field = v; }, note \
 	}
 
 		const std::array kSettings{
-			CF_BOOL("General", "Enabled", enabled, "0 turns the clashes off"),
-			CF_INT("General", "Who", who, 0.0f, 1.0f, "0: every projectile can clash; 1: only a clash that involves one of the player's"),
-			CF_BOOL("General", "IgnoreAllies", ignoreAllies, "projectiles of shooters who are not hostile to each other pass through each other"),
-			CF_FLOAT("General", "MaxDistance", maxDistance, 500.0f, 30000.0f, "projectiles further than this from the player are left alone (units; 70 is a metre)"),
-			CF_FLOAT("Hits", "RadiusScale", radiusScale, 0.1f, 10.0f, "times each projectile's own collision radius"),
-			CF_FLOAT("Hits", "RadiusBonus", radiusBonus, 0.0f, 200.0f, "units added to every projectile's radius, so a shot does not have to be perfect"),
-			CF_FLOAT("Hits", "MinRadius", minRadius, 0.0f, 100.0f, "no projectile is smaller than this"),
-			CF_FLOAT("Hits", "MaxRadius", maxRadius, 1.0f, 2000.0f, "no projectile is bigger than this (a cone keeps growing as it goes)"),
-			CF_FLOAT("Hits", "BarrierHeight", barrierHeight, 10.0f, 1000.0f, "how tall a wall spell stands, for catching projectiles"),
-			CF_FLOAT("Hits", "HeadOnCatch", headOnCatch, 0.0f, 300.0f, "percent: how much further two bolts flying head on at each other catch each other (100 = 40 units each, 0 = off), so a near miss still clashes"),
-			CF_FLOAT("Hits", "HeadOnCone", headOnCone, 0.0f, 60.0f, "degrees off straight at each other that still count as head on"),
-			CF_FLOAT("Clash", "OverpowerRatio", overpowerRatio, 1.0f, 100.0f, "a projectile this many times stronger than the other destroys it and flies on"),
-			CF_BOOL("Clash", "WeakenSurvivor", weakenSurvivor, "the one that flies on loses the strength it beat"),
-			CF_BOOL("Clash", "WeakenDamage", weakenDamage, "and does that much less when it lands"),
-			CF_BOOL("Clash", "BoltsMeet", boltsMeet, "two one-shot bolts (Lightning Bolt and its like) that cross burst and both go"),
-			CF_FLOAT("Clash", "BoltLinger", boltLinger, 0.0f, 1.0f, "seconds a fired bolt's line still clashes after its projectile is gone, so two bolts need not be cast in the same instant"),
-			CF_FLOAT("Clash", "StreamShare", tuning.streamShare, 0.0f, 10.0f, "a spray particle's strength, as a share of its spell's cost"),
-			CF_FLOAT("Clash", "ArrowScale", tuning.arrowScale, 0.0f, 100.0f, "an arrow's strength per point of its damage"),
-			CF_FLOAT("Clash", "ShoutStrength", tuning.shoutStrength, 0.0f, 100000.0f, "every shout's strength (shouts cost no magicka)"),
-			CF_FLOAT("Clash", "MinSpellStrength", tuning.minSpellStrength, 0.0f, 1000.0f, "no spell is weaker than this"),
-			CF_BOOL("Struggle", "Struggles", struggle.enabled, "when enemy sprays, held beams or breath meet, the two lock together and push (0: the streams pass through each other)"),
-			CF_BOOL("Struggle", "LockSprays", struggle.sprays, "Flames, Frostbite and other sprays lock"),
-			CF_BOOL("Struggle", "LockBeams", struggle.beams, "Sparks, Lightning Storm and other held beams lock (a one-shot bolt never does)"),
-			CF_BOOL("Struggle", "LockBreath", struggle.breath, "Fire and Frost Breath, the player's or a dragon's, lock with breath, sprays and beams"),
-			CF_BOOL("Struggle", "OppositesLock", struggle.opposites, "opposites that would cancel each other (Fire and Frost) lock like any other pair"),
-			CF_BOOL("Struggle", "BeamsStop", struggle.beamsStop, "a locked beam is cut short at the meeting point (experimental)"),
-			CF_BOOL("Struggle", "NPCStruggles", struggle.betweenOthers, "two enemies of each other (a follower and a necromancer) can lock too"),
-			CF_BOOL("Struggle", "CreatureStruggles", struggle.creatures, "atronachs, hagravens, draugr and other creatures that cast a spray or beam take part"),
-			CF_FLOAT("Struggle", "MinDistance", struggle.minGap, 0.0f, 300.0f, "casters whose hands are closer than this do not lock (units; 70 is a metre)"),
-			CF_FLOAT("Struggle", "StruggleChance", struggle.chance, 0.0f, 100.0f, "chance (percent) two casters lock when their streams meet, rolled once each time"),
-			CF_FLOAT("Struggle", "DragonChance", struggle.dragonChance, 0.0f, 100.0f, "the lock chance when one side is a dragon (0: never with dragons)"),
-			CF_FLOAT("Struggle", "PushTime", struggle.pushTime, 1.0f, 30.0f, "seconds for a caster twice as strong to push from where the streams met to the other's hands"),
-			CF_FLOAT("Struggle", "MaxStruggleTime", struggle.maxTime, 0.0f, 60.0f, "seconds; when time runs out, whoever is ahead breaks through (0: no limit)"),
-			CF_BOOL("Power", "SkillAlwaysWins", struggle.skillAlwaysWins, "when both cast from a school of magic, the higher skill always pushes through"),
-			CF_INT("Power", "SkillSource", struggle.skillSource, 0.0f, 2.0f, "which skill counts as a caster's magic level: 0 the spell's own school, 1 the best school, 2 the average of the five"),
-			CF_FLOAT("Power", "SkillWeight", struggle.skillWeight, 0.0f, 3.0f, "how much magic skill counts (at 1, each point over the other is worth 2% more push)"),
-			CF_FLOAT("Power", "LevelWeight", struggle.levelWeight, 0.0f, 3.0f, "how much character level counts (at 1, each level over the other is worth 2%)"),
-			CF_FLOAT("Power", "SpellWeight", struggle.spellWeight, 0.0f, 2.0f, "how much a costlier spell counts (0: only the caster matters)"),
-			CF_FLOAT("Power", "MagickaWeight", struggle.magickaWeight, 0.0f, 2.0f, "a caster low on magicka pushes less (0: magicka left does not matter)"),
-			CF_FLOAT("Power", "DualCastBonus", struggle.dualBonus, 1.0f, 3.0f, "extra push for a dual cast, a staff, or streaming with both hands at once"),
-			CF_FLOAT("Power", "BreathStrength", struggle.breathStrength, 1.0f, 500.0f, "what a breath counts as: a spell of this magicka cost (Flames is about 14)"),
-			CF_FLOAT("Power", "ShoutWordBonus", struggle.wordBonus, 0.0f, 1.0f, "each word of a breath shout past the first adds this share of push"),
-			CF_FLOAT("Power", "EnemyPower", struggle.enemyPower, 0.25f, 4.0f, "how hard whoever struggles against the player pushes (above 1 is harder)"),
-			CF_FLOAT("Power", "DragonPower", struggle.dragonPower, 0.25f, 4.0f, "how hard a dragon's breath pushes"),
-			CF_FLOAT("Power", "MagickaPressure", struggle.magickaPressure, 0.0f, 3.0f, "the caster being pushed back pays extra magicka, more the further back (0: only the spell's own cost)"),
-			CF_BOOL("Power", "Rally", struggle.rally, "once per struggle, a caster pushed most of the way back rallies for 3 seconds"),
-			CF_FLOAT("Power", "RallyPower", struggle.rallyPower, 1.0f, 3.0f, "how much harder a rallying caster pushes"),
-			CF_BOOL("Power", "Breakpoint", struggle.breakpoint, "Surge released during a lock shoves the meeting point toward the other caster (Surge Breakpoint)"),
-			CF_FLOAT("Power", "BreakpointShove", struggle.breakpointShove, 0.0f, 1.0f, "how far it moves: the share of the way from where the streams met to their hands"),
-			CF_FLOAT("Power", "BreakpointBeat", struggle.breakpointBeat, 1.0f, 3.0f, "times that, released on a pulse of the meeting point (the lock flashes and thumps on each pulse, and the struggle bar shows it too)"),
-			CF_FLOAT("Power", "BreakpointPower", struggle.breakpointPower, 1.0f, 4.0f, "how much harder the player pushes for the rest of that Surge"),
-			CF_BOOL("Aftermath", "BreakCast", struggle.breakCast, "the overwhelmed caster's spell is interrupted, in the hand that lost"),
-			CF_FLOAT("Aftermath", "BreakTime", struggle.breakTime, 0.0f, 5.0f, "seconds the overwhelmed caster reels: any spray or beam cast in that time fizzles"),
-			CF_BOOL("Aftermath", "StaggerLoser", struggle.stagger, "the overwhelmed caster staggers, with the game's own stagger (not dragons)"),
-			CF_BOOL("Aftermath", "StaggerPlayer", struggle.staggerPlayer, "the player staggers too when overwhelmed"),
-			CF_FLOAT("Aftermath", "StaggerStrength", struggle.staggerStrength, 0.0f, 1.0f, "how hard the stagger is (a clearer win staggers harder)"),
-			CF_FLOAT("Aftermath", "OverwhelmDamage", struggle.overwhelmDamage, 0.0f, 5.0f, "an extra hit on the overwhelmed caster, about two seconds of the winning stream (0: none)"),
-			CF_BOOL("Aftermath", "Finishers", struggle.finishers, "a breakthrough that kills throws the body away from the winner (experimental)"),
-			CF_FLOAT("Aftermath", "FinisherForce", struggle.finisherForce, 0.0f, 20.0f, "how hard the body is thrown"),
-			CF_BOOL("Aftermath", "Intimidate", struggle.intimidate, "when the player breaks through and kills, nearby enemies of lower level than the one killed are frightened"),
-			CF_FLOAT("Aftermath", "StruggleXP", struggle.xp, 0.0f, 200.0f, "skill experience in the spell's school each time the player overwhelms someone, doubled if it kills (0: none)"),
-			CF_BOOL("Aftermath", "StruggleMessages", struggle.messages, "a message when a lock of the player's ends"),
-			CF_BOOL("Show", "LockBursts", struggle.lockBursts, "bursts where streams lock, now and then while the two grind, and where one breaks"),
-			CF_FLOAT("Show", "CameraShake", struggle.cameraShake, 0.0f, 1.0f, "a kick when the player's stream locks, a rumble as the lock nears the player, a jolt on a breakthrough (0: off)"),
-			CF_BOOL("Show", "StruggleBar", struggle.bar, "during a lock of the player's, a bar shows who is pushing (needs SKSE Menu Framework)"),
-			CF_FLOAT("Show", "BarHeight", struggle.barHeight, 0.0f, 100.0f, "how far down the screen the bar sits (percent)"),
-			CF_FLOAT("Show", "BarScale", struggle.barScale, 0.5f, 2.0f, "how big the bar is"),
-			CF_FLOAT("Show", "BarOpacity", struggle.barOpacity, 0.1f, 1.0f, "how solid the bar is"),
-			CF_BOOL("Show", "BarNames", struggle.barNames, "both casters' names over the bar"),
-			CF_BOOL("Show", "BarSkills", struggle.barSkills, "both magic skills under the bar"),
-			CF_BOOL("Effects", "Explosions", explosions, "a destroyed projectile bursts where it was hit, with its own explosion"),
-			CF_BOOL("Effects", "SafeExplosionsOnly", safeExplosionsOnly, "skip an explosion that would do more than show (damage, an enchantment, a push, something it spawns)"),
-			CF_BOOL("Effects", "StandInBursts", standInBursts, "a spell with no explosion of its own (Firebolt, Ice Spike, Lightning Bolt) bursts as its element's spells do"),
-			CF_FLOAT("Effects", "BurstScale", burstScale, 0.5f, 3.0f, "how big a clash's burst is"),
-			CF_BOOL("Effects", "Designs", designs, "a clash's own effect, drawn for its kind of spell in its color, on top of its burst"),
-			CF_BOOL("Effects", "DesignsBySize", designsBySize, "a clash's own effect is bigger for stronger spells and smaller for weak ones"),
-			CF_BOOL("Effects", "PairsLead", pairsLead, "under a pair design the two spells' own bursts play smaller and dimmer, so the meeting itself is what you see"),
-			CF_BOOL("Effects", "GroundBursts", groundBursts, "the player's spell striking the ground or a wall bursts there in its own colors"),
-			CF_BOOL("Effects", "GroundSurfaces", groundSurfaces, "that burst answers the surface: stone throws grit, snow ice, water steams, wood splinters"),
-			CF_BOOL("Effects", "GroundSurge", groundSurge, "in Surge the ground burst is bigger"),
-			CF_FLOAT("Effects", "ClashLight", clashLight, 0.0f, 300.0f, "percent: the light a clash's design casts on the ground and on its smoke and pieces (0 = none)"),
-			CF_FLOAT("Effects", "ClashLightPreferred", clashLightPreferred, 0.0f, 300.0f, "percent the Visual preset gives the clash light back when it turns it on again (kept from the last time it was on)"),
-			CF_BOOL("Effects", "ParticleLights", particleLights, "the designs' bursts and flying pieces light their surroundings with ENB's or Community Shaders' particle lights"),
-			CF_INT("Effects", "MaxExplosionsPerFrame", maxExplosionsPerFrame, 0.0f, 32.0f, "at most this many bursts in one frame"),
-			CF_FLOAT("Effects", "ExplosionCooldown", explosionCooldown, 0.0f, 5.0f, "seconds between bursts for the same two shooters (sprays clash many times a second)"),
-			CF_INT("Effects", "MaxContactsPerFrame", maxContactsPerFrame, 1.0f, 512.0f, "at most this many clashes are settled in one frame"),
-			CF_FLOAT("Player", "SkillXP", skillXP, 0.0f, 1000.0f, "skill experience when one of the player's projectiles destroys an enemy's, at most once every half second (0: none)"),
-			CF_BOOL("AutoLock", "LockYours", lockYours, "the player's bolts fly at the enemy aimed near"),
-			CF_BOOL("AutoLock", "LockOthers", lockOthers, "every other caster's bolts fly at whoever it fights"),
-			CF_BOOL("AutoLock", "SteerIntoSpells", steer, "a bolt turns into an oncoming enemy spell that would nearly miss it"),
-			CF_BOOL("AutoLock", "LockArrows", lockArrows, "arrows lock and steer too"),
-			CF_FLOAT("AutoLock", "LockCone", lockCone, 1.0f, 60.0f, "degrees: a bolt aimed further off its target than this keeps its own aim"),
-			CF_FLOAT("AutoLock", "LockRange", lockRange, 200.0f, 10000.0f, "a target further away than this is not locked onto (units; 70 is a metre)"),
-			CF_FLOAT("AutoLock", "SteerRange", steerRange, 50.0f, 2000.0f, "how near an oncoming spell must be before a bolt turns into it"),
-			CF_FLOAT("AutoLock", "SteerCone", steerCone, 1.0f, 45.0f, "degrees: both spells must fly within this of the line joining the two"),
-			CF_FLOAT("AutoLock", "SteerTurn", steerTurn, 10.0f, 720.0f, "degrees a second a bolt can turn while it steers"),
-			CF_BOOL("Events", "ModEvents", modEvents, "send the Papyrus mod event Crossfire_Clash"),
-			CF_BOOL("Debug", "Log", debugLog, "write every clash to Crossfire.log"),
+			CF_BOOL(Home::kMenu, "Clashes", "Clashes", enabled, "spells and arrows that meet in the air clash"),
+			CF_INT(Home::kMenu, "Clashes", "Who", who, 0.0f, 1.0f, "0 everyone's projectiles, 1 only clashes with the player's"),
+			CF_BOOL(Home::kMenu, "Clashes", "IgnoreAllies", ignoreAllies, "projectiles of casters on the same side pass through each other"),
+			CF_FLOAT(Home::kNumbers, "Clashes", "MaxDistance", maxDistance, 500.0f, 30000.0f, "Projectiles further than this from the player are left alone, in units: 70 is a meter."),
+			CF_FLOAT(Home::kNumbers, "Hits", "RadiusScale", radiusScale, 0.1f, 10.0f, "How big each projectile counts, times its own collision size."),
+			CF_FLOAT(Home::kNumbers, "Hits", "RadiusBonus", radiusBonus, 0.0f, 200.0f, "Units added to every projectile's size, so a shot need not be perfect."),
+			CF_FLOAT(Home::kNumbers, "Hits", "MinRadius", minRadius, 0.0f, 100.0f, "No projectile counts smaller than this, in units."),
+			CF_FLOAT(Home::kNumbers, "Hits", "MaxRadius", maxRadius, 1.0f, 2000.0f, "No projectile counts bigger than this, in units. A shout's cone keeps growing as it goes."),
+			CF_FLOAT(Home::kNumbers, "Hits", "BarrierHeight", barrierHeight, 10.0f, 1000.0f, "How tall a wall spell stands for catching projectiles, in units."),
+			CF_FLOAT(Home::kMenu, "Clashes", "HeadOnCatch", headOnCatch, 0.0f, 300.0f, "percent, 0 to 300: how wide a near miss between two bolts flying head on still clashes"),
+			CF_FLOAT(Home::kNumbers, "Hits", "HeadOnCone", headOnCone, 0.0f, 60.0f, "How many degrees off straight at each other two bolts may fly and still count as head on."),
+			CF_FLOAT(Home::kCommon, "Clashes", "OverpowerRatio", overpowerRatio, 1.0f, 100.0f, "A projectile this many times stronger than the other destroys it and flies on. Closer than that, both go."),
+			CF_BOOL(Home::kMenu, "Clashes", "WeakenSurvivor", weakenSurvivor, "the one that flies on loses the strength it beat"),
+			CF_BOOL(Home::kNumbers, "Clashes", "WeakenDamage", weakenDamage, "1: a projectile that flies on weakened does that much less when it lands."),
+			CF_BOOL(Home::kMenu, "Clashes", "BoltsMeet", boltsMeet, "two lightning bolts that cross burst and both go"),
+			CF_FLOAT(Home::kNumbers, "Clashes", "BoltLinger", boltLinger, 0.0f, 1.0f, "Seconds a fired bolt's line can still clash after the bolt is gone, so two need not be cast in the same instant."),
+			CF_FLOAT(Home::kNumbers, "Clashes", "StreamShare", tuning.streamShare, 0.0f, 10.0f, "How strong a spray's particle counts, as a share of its spell's cost."),
+			CF_FLOAT(Home::kNumbers, "Clashes", "ArrowScale", tuning.arrowScale, 0.0f, 100.0f, "How strong an arrow counts for each point of its damage."),
+			CF_FLOAT(Home::kNumbers, "Clashes", "ShoutStrength", tuning.shoutStrength, 0.0f, 100000.0f, "How strong every shout counts, as shouts cost no magicka."),
+			CF_FLOAT(Home::kNumbers, "Clashes", "MinSpellStrength", tuning.minSpellStrength, 0.0f, 1000.0f, "No spell counts weaker than this."),
+			CF_BOOL(Home::kMenu, "Struggles", "Struggles", struggle.enabled, "enemy streams that meet lock together and push"),
+			CF_BOOL(Home::kMenu, "Struggles", "LockSprays", struggle.sprays, "Flames, Frostbite and other sprays"),
+			CF_BOOL(Home::kMenu, "Struggles", "LockBeams", struggle.beams, "Sparks, Lightning Storm and other held beams"),
+			CF_BOOL(Home::kMenu, "Struggles", "LockBreath", struggle.breath, "Fire and Frost Breath, the player's or a dragon's"),
+			CF_BOOL(Home::kMenu, "Struggles", "OppositesLock", struggle.opposites, "fire and frost lock like any other pair"),
+			CF_BOOL(Home::kNumbers, "Struggle", "BeamsStop", struggle.beamsStop, "1: a locked beam is cut short at the meeting point."),
+			CF_BOOL(Home::kMenu, "Struggles", "NPCStruggles", struggle.betweenOthers, "two other casters can lock too"),
+			CF_BOOL(Home::kNumbers, "Struggle", "CreatureStruggles", struggle.creatures, "1: atronachs, hagravens, draugr and other creatures that cast a spray or a beam take part."),
+			CF_FLOAT(Home::kNumbers, "Struggle", "MinDistance", struggle.minGap, 0.0f, 300.0f, "Casters whose hands are closer than this do not lock, in units: 70 is a meter."),
+			CF_FLOAT(Home::kNumbers, "Struggle", "StruggleChance", struggle.chance, 0.0f, 100.0f, "The chance that two casters lock when their streams meet, in percent, rolled once each time."),
+			CF_FLOAT(Home::kNumbers, "Struggle", "DragonChance", struggle.dragonChance, 0.0f, 100.0f, "The same chance when one side is a dragon. 0 is never with dragons."),
+			CF_FLOAT(Home::kCommon, "Struggle", "PushTime", struggle.pushTime, 1.0f, 30.0f, "Seconds a caster twice as strong needs to push from the meeting point to the other's hands."),
+			CF_FLOAT(Home::kNumbers, "Struggle", "MaxStruggleTime", struggle.maxTime, 0.0f, 60.0f, "Seconds before whoever is ahead breaks through. 0 is no limit."),
+			CF_BOOL(Home::kMenu, "Struggles", "SkillAlwaysWins", struggle.skillAlwaysWins, "the higher magic skill always pushes through"),
+			CF_INT(Home::kNumbers, "Power", "SkillSource", struggle.skillSource, 0.0f, 2.0f, "Which skill counts as a caster's magic level: 0 the spell's own school, 1 the best school, 2 the average of the five."),
+			CF_FLOAT(Home::kNumbers, "Power", "SkillWeight", struggle.skillWeight, 0.0f, 3.0f, "How much magic skill counts. At 1, each point over the other is worth 2 percent more push."),
+			CF_FLOAT(Home::kNumbers, "Power", "LevelWeight", struggle.levelWeight, 0.0f, 3.0f, "How much character level counts. At 1, each level over the other is worth 2 percent more push."),
+			CF_FLOAT(Home::kNumbers, "Power", "SpellWeight", struggle.spellWeight, 0.0f, 2.0f, "How much a costlier spell counts. At 0 only the caster matters."),
+			CF_FLOAT(Home::kNumbers, "Power", "MagickaWeight", struggle.magickaWeight, 0.0f, 2.0f, "How much less a caster low on magicka pushes. At 0 the magicka left does not matter."),
+			CF_FLOAT(Home::kNumbers, "Power", "DualCastBonus", struggle.dualBonus, 1.0f, 3.0f, "How much harder a dual cast, a staff or a stream from both hands pushes."),
+			CF_FLOAT(Home::kNumbers, "Power", "BreathStrength", struggle.breathStrength, 1.0f, 500.0f, "What a breath counts as: a spell of this magicka cost. Flames costs about 14."),
+			CF_FLOAT(Home::kNumbers, "Power", "ShoutWordBonus", struggle.wordBonus, 0.0f, 1.0f, "The share of push each word of a breath shout past the first adds."),
+			CF_FLOAT(Home::kCommon, "Power", "EnemyPower", struggle.enemyPower, 0.25f, 4.0f, "How hard whoever struggles against the player pushes. Above 1 is harder."),
+			CF_FLOAT(Home::kNumbers, "Power", "DragonPower", struggle.dragonPower, 0.25f, 4.0f, "How hard a dragon's breath pushes."),
+			CF_FLOAT(Home::kNumbers, "Power", "MagickaPressure", struggle.magickaPressure, 0.0f, 3.0f, "The extra magicka the caster being pushed back pays, more the further back. 0 is only the spell's own cost."),
+			CF_BOOL(Home::kMenu, "Struggles", "Rally", struggle.rally, "a side pushed far back rallies once"),
+			CF_FLOAT(Home::kNumbers, "Power", "RallyPower", struggle.rallyPower, 1.0f, 3.0f, "How much harder a rallying caster pushes."),
+			CF_BOOL(Home::kMenu, "Struggles", "Breakpoint", struggle.breakpoint, "Surge released in a lock shoves the meeting point"),
+			CF_FLOAT(Home::kNumbers, "Power", "BreakpointShove", struggle.breakpointShove, 0.0f, 1.0f, "How far Surge released in a lock shoves the meeting point: the share of the way to the other's hands."),
+			CF_FLOAT(Home::kNumbers, "Power", "BreakpointBeat", struggle.breakpointBeat, 1.0f, 3.0f, "Times that far when it is released on a pulse of the meeting point."),
+			CF_FLOAT(Home::kNumbers, "Power", "BreakpointPower", struggle.breakpointPower, 1.0f, 4.0f, "How much harder the player pushes for the rest of that Surge."),
+			CF_BOOL(Home::kMenu, "Struggles", "BreakCast", struggle.breakCast, "the overwhelmed caster's spell breaks"),
+			CF_FLOAT(Home::kNumbers, "Aftermath", "BreakTime", struggle.breakTime, 0.0f, 5.0f, "Seconds the overwhelmed caster reels. Any spray or beam cast in that time fizzles."),
+			CF_BOOL(Home::kMenu, "Struggles", "StaggerLoser", struggle.stagger, "the overwhelmed caster staggers"),
+			CF_BOOL(Home::kNumbers, "Aftermath", "StaggerPlayer", struggle.staggerPlayer, "1: the player staggers too when overwhelmed."),
+			CF_FLOAT(Home::kNumbers, "Aftermath", "StaggerStrength", struggle.staggerStrength, 0.0f, 1.0f, "How hard the stagger is. A clearer win staggers harder."),
+			CF_FLOAT(Home::kNumbers, "Aftermath", "OverwhelmDamage", struggle.overwhelmDamage, 0.0f, 5.0f, "The extra hit on the overwhelmed caster, times about two seconds of the winning stream. 0 is none."),
+			CF_BOOL(Home::kMenu, "Struggles", "Finishers", struggle.finishers, "a breakthrough that kills throws the body"),
+			CF_FLOAT(Home::kNumbers, "Aftermath", "FinisherForce", struggle.finisherForce, 0.0f, 20.0f, "How hard a finisher throws the body."),
+			CF_BOOL(Home::kNumbers, "Aftermath", "Intimidate", struggle.intimidate, "1: a breakthrough of the player's that kills frightens nearby enemies of a lower level than the one killed."),
+			CF_FLOAT(Home::kNumbers, "Aftermath", "StruggleXP", struggle.xp, 0.0f, 200.0f, "Skill experience each time the player overwhelms someone, doubled if it kills. 0 gives none."),
+			CF_BOOL(Home::kMenu, "Struggles", "StruggleMessages", struggle.messages, "a message when a lock of the player's ends"),
+			CF_BOOL(Home::kNumbers, "Show", "LockBursts", struggle.lockBursts, "1: bursts play where streams lock, now and then while they grind, and where one breaks."),
+			CF_FLOAT(Home::kNumbers, "Show", "CameraShake", struggle.cameraShake, 0.0f, 1.0f, "How hard the camera shakes when the player's stream locks, nears defeat and breaks through. 0 is off."),
+			CF_BOOL(Home::kMenu, "Struggles", "StruggleBar", struggle.bar, "a bar shows who is pushing"),
+			CF_FLOAT(Home::kCommon, "Show", "BarHeight", struggle.barHeight, 0.0f, 100.0f, "How far down the screen the struggle bar sits, in percent."),
+			CF_FLOAT(Home::kMenu, "Struggles", "BarScale", struggle.barScale, 0.5f, 2.0f, "0.5 to 2: how big the bar is"),
+			CF_FLOAT(Home::kNumbers, "Show", "BarOpacity", struggle.barOpacity, 0.1f, 1.0f, "How solid the struggle bar is."),
+			CF_BOOL(Home::kMenu, "Struggles", "BarNames", struggle.barNames, "both casters' names over the bar"),
+			CF_BOOL(Home::kMenu, "Struggles", "BarSkills", struggle.barSkills, "both magic skills under the bar"),
+			CF_BOOL(Home::kMenu, "Clashes", "Explosions", explosions, "a destroyed projectile bursts with its own explosion"),
+			CF_BOOL(Home::kMenu, "Clashes", "SafeExplosionsOnly", safeExplosionsOnly, "skip a burst that would do more than show"),
+			CF_BOOL(Home::kMenu, "Clashes", "StandInBursts", standInBursts, "a spell with no explosion of its own bursts as its element's spells do"),
+			CF_FLOAT(Home::kNumbers, "Effects", "BurstScale", burstScale, 0.5f, 3.0f, "How big a clash's burst is."),
+			CF_BOOL(Home::kMenu, "Clashes", "Designs", designs, "a clash's own effect on top of its burst"),
+			CF_BOOL(Home::kNumbers, "Effects", "DesignsBySize", designsBySize, "1: a clash's own effect is bigger for strong spells and smaller for weak ones."),
+			CF_BOOL(Home::kMenu, "Clashes", "PairsLead", pairsLead, "under a pair design both spells' own bursts play smaller and dimmer"),
+			CF_BOOL(Home::kMenu, "Clashes", "GroundBursts", groundBursts, "a spell striking the ground or a wall bursts there"),
+			CF_BOOL(Home::kMenu, "Clashes", "GroundSurfaces", groundSurfaces, "that burst answers the surface: grit, ice, steam, splinters"),
+			CF_BOOL(Home::kMenu, "Clashes", "GroundSurge", groundSurge, "in Surge the ground burst is bigger"),
+			CF_FLOAT(Home::kMenu, "Clashes", "ClashLight", clashLight, 0.0f, 300.0f, "percent, 0 to 300: the light a clash casts"),
+			CF_FLOAT(Home::kMenu, "Clashes", "ClashLightPreferred", clashLightPreferred, 0.0f, 300.0f, "percent, 0 to 300: the light a Visual preset gives back when it turns it on again"),
+			CF_BOOL(Home::kMenu, "Clashes", "ParticleLights", particleLights, "a burst's flying pieces light the ground"),
+			CF_INT(Home::kNumbers, "Effects", "MaxExplosionsPerFrame", maxExplosionsPerFrame, 0.0f, 32.0f, "The most bursts that may start in one frame."),
+			CF_FLOAT(Home::kNumbers, "Effects", "ExplosionCooldown", explosionCooldown, 0.0f, 5.0f, "Seconds between bursts for the same two casters, as sprays clash many times a second."),
+			CF_INT(Home::kNumbers, "Effects", "MaxContactsPerFrame", maxContactsPerFrame, 1.0f, 512.0f, "The most clashes settled in one frame."),
+			CF_FLOAT(Home::kNumbers, "Clashes", "SkillXP", skillXP, 0.0f, 1000.0f, "Skill experience for destroying an enemy's projectile, at most once each half second. 0 gives none."),
+			CF_BOOL(Home::kMenu, "Clashes", "LockYours", lockYours, "the player's bolts fly at the enemy aimed near"),
+			CF_BOOL(Home::kMenu, "Clashes", "LockOthers", lockOthers, "every other caster's bolts fly at whoever it fights"),
+			CF_BOOL(Home::kMenu, "Clashes", "SteerIntoSpells", steer, "a bolt turns into an enemy spell that would nearly miss it"),
+			CF_BOOL(Home::kMenu, "Clashes", "LockArrows", lockArrows, "arrows lock and steer too"),
+			CF_FLOAT(Home::kNumbers, "Auto lock", "LockCone", lockCone, 1.0f, 60.0f, "A bolt aimed further off its target than this many degrees keeps its own aim."),
+			CF_FLOAT(Home::kNumbers, "Auto lock", "LockRange", lockRange, 200.0f, 10000.0f, "A target further away than this is not locked onto, in units: 70 is a meter."),
+			CF_FLOAT(Home::kNumbers, "Auto lock", "SteerRange", steerRange, 50.0f, 2000.0f, "How near a spell coming at a bolt must be before the bolt turns into it, in units."),
+			CF_FLOAT(Home::kNumbers, "Auto lock", "SteerCone", steerCone, 1.0f, 45.0f, "Both spells must fly within this many degrees of the line joining them."),
+			CF_FLOAT(Home::kNumbers, "Auto lock", "SteerTurn", steerTurn, 10.0f, 720.0f, "How many degrees a second a bolt can turn while it steers."),
+			CF_BOOL(Home::kNumbers, "Clashes", "ModEvents", modEvents, "1: each clash sends the Papyrus event Crossfire_Clash for other mods."),
+			CF_BOOL(Home::kMenu, "Clashes", "LogClashes", debugLog, "write every clash to Crossfire.log, where that log is on"),
 		};
 #undef CF_BOOL
 #undef CF_INT
 #undef CF_FLOAT
 
-		constexpr std::array<std::string_view, 12> kSettingSections{ "General", "Hits", "Clash", "Struggle", "Power", "Aftermath", "Show",
-			"Effects", "Player", "AutoLock", "Events", "Debug" };
+		constexpr std::array<std::string_view, 2> kMenuSections{ "Clashes", "Struggles" };  // in the menu's file, after its [Settings]
 
 		[[nodiscard]] bool ParseNumber(std::string_view a_text, float& a_out) noexcept
 		{
@@ -2022,6 +2089,24 @@ namespace Crossfire::Core
 				}
 			}
 			return false;
+		}
+
+		// a setting's value as its text gives it, a whole number rounded; its range is the caller's to hold it to, and to tell of
+		[[nodiscard]] bool ReadValue(const Setting& a_setting, std::string_view a_text, float& a_out) noexcept
+		{
+			if (!(a_setting.type == Type::kBool ? ParseBool(a_text, a_out) : ParseNumber(a_text, a_out))) {
+				return false;
+			}
+			a_out = a_setting.type == Type::kInt ? std::round(a_out) : a_out;
+			return true;
+		}
+
+		[[nodiscard]] std::string_view NotAValue(const Setting& a_setting) noexcept { return a_setting.type == Type::kBool ? "not 0 or 1" : "not a number"; }
+
+		// a UTF-8 byte order mark, as Notepad writes, is no part of the text
+		[[nodiscard]] std::string_view WithoutMark(std::string_view a_text) noexcept
+		{
+			return a_text.starts_with("\xEF\xBB\xBF") ? a_text.substr(3) : a_text;
 		}
 
 		[[nodiscard]] std::string FormatNumber(float a_value)
@@ -2103,6 +2188,12 @@ namespace Crossfire::Core
 		return out;
 	}
 
+	float BarSize(float a_scale, float a_lines) noexcept
+	{
+		const float lines = std::isfinite(a_lines) && a_lines > 0.0f ? std::clamp(a_lines, 480.0f, 4320.0f) : 1080.0f;
+		return Clamped(a_scale, 1.0f, 0.5f, 2.0f) * lines / 1080.0f;
+	}
+
 	Range RangeOf(std::string_view a_key) noexcept
 	{
 		for (const auto& s : kSettings) {
@@ -2113,200 +2204,302 @@ namespace Crossfire::Core
 		return { 0.0f, 0.0f };
 	}
 
-	void ParseIni(std::string_view a_text, Config& a_config, std::vector<std::string>& a_warnings)
+	namespace
 	{
-		const auto warn = [&](std::size_t a_line, std::string_view a_what, std::string_view a_detail) {
-			if (a_warnings.size() < 200) {  // a garbage file must not flood the log
-				a_warnings.push_back("line " + std::to_string(a_line) + ": " + std::string(a_what) + " '" +
-									 std::string(a_detail.substr(0, 80)) + "'");
-			}
-		};
-		if (a_text.starts_with("\xEF\xBB\xBF")) {
-			a_text.remove_prefix(3);  // a UTF-8 byte order mark, as Notepad writes
-		}
-		enum class Where : std::uint8_t
+		// the lines of the rules file or a patch: each kind of line has its reader, all tell their line
+		class RulesReader
 		{
-			kNone,
-			kSettings,
-			kElementLists,
-			kReactions,
-			kExclude,
-			kUnknown
-		};
-		Where                where = Where::kNone;
-		std::string          section;
-		std::size_t          lineNo = 0;
-		std::vector<Element> left, right;
-		while (!a_text.empty()) {
-			const auto nl = a_text.find_first_of("\r\n");
-			auto       line = a_text.substr(0, nl);
-			if (nl == std::string_view::npos) {
-				a_text = {};
-			} else {
-				// \r\n is one line end
-				const std::size_t skip = (a_text[nl] == '\r' && nl + 1 < a_text.size() && a_text[nl + 1] == '\n') ? 2 : 1;
-				a_text.remove_prefix(nl + skip);
-			}
-			++lineNo;
-			line = Trim(line);
-			if (line.empty() || line.front() == ';' || line.front() == '#') {
-				continue;
-			}
-			if (line.front() == '[') {
-				const auto close = line.find(']');
-				if (close == std::string_view::npos) {
-					warn(lineNo, "a section with no ]", line);
-					where = Where::kUnknown;
-					continue;
-				}
-				section = std::string(Trim(line.substr(1, close - 1)));
-				where = Where::kUnknown;
-				for (const auto s : kSettingSections) {
-					if (SameText(section, s)) {
-						where = Where::kSettings;
-						section = std::string(s);
-					}
-				}
-				if (SameText(section, "Elements")) {
-					where = Where::kElementLists;
-				} else if (SameText(section, "Reactions")) {
-					where = Where::kReactions;
-				} else if (SameText(section, "Exclude")) {
-					where = Where::kExclude;
-				}
-				if (where == Where::kUnknown) {
-					warn(lineNo, "an unknown section", section);
-				}
-				continue;
-			}
-			const auto eq = line.find('=');
-			if (eq == std::string_view::npos) {
-				warn(lineNo, "no = in", line);
-				continue;
-			}
-			const auto key = Trim(line.substr(0, eq));
-			auto       value = line.substr(eq + 1);
-			if (const auto comment = value.find_first_of(";#"); comment != std::string_view::npos) {
-				value = value.substr(0, comment);
-			}
-			value = Trim(value);
-			if (key.empty()) {
-				warn(lineNo, "no key before =", line);
-				continue;
-			}
-			switch (where) {
-			case Where::kNone:
-				warn(lineNo, "a setting before any section", key);
-				break;
-			case Where::kUnknown:
-				break;  // said once, at the section
-			case Where::kSettings:
-				{
-					const Setting* found = nullptr;
-					for (const auto& s : kSettings) {
-						if (SameText(s.section, section) && SameText(s.key, key)) {
-							found = &s;
-						}
-					}
-					if (!found) {
-						warn(lineNo, "an unknown setting", key);
-						break;
-					}
-					float v = 0.0f;
-					if (!(found->type == Type::kBool ? ParseBool(value, v) : ParseNumber(value, v))) {
-						warn(lineNo, found->type == Type::kBool ? "not 0 or 1" : "not a number", value);
-						break;
-					}
-					if (found->type == Type::kInt) {
-						v = std::round(v);
-					}
-					if (v < found->lo || v > found->hi) {
-						warn(lineNo, "out of range, clamped", key);
-						v = std::clamp(v, found->lo, found->hi);
-					}
-					found->set(a_config, v);
-					break;
-				}
-			case Where::kElementLists:
-				{
-					Element e{};
-					if (!ParseElement(key, e)) {
-						warn(lineNo, "not an element", key);
-						break;
-					}
-					auto& list = a_config.keywords[static_cast<std::size_t>(e)];
-					if (!value.empty() && value.front() == '+') {
-						value.remove_prefix(1);
+		public:
+			RulesReader(Config& a_config, std::vector<std::string>& a_warnings) :
+				_config(a_config), _warnings(a_warnings) {}
+
+			void Read(std::string_view a_text)
+			{
+				a_text = WithoutMark(a_text);
+				while (!a_text.empty()) {
+					const auto nl = a_text.find_first_of("\r\n");
+					const auto line = Trim(a_text.substr(0, nl));
+					if (nl == std::string_view::npos) {
+						a_text = {};
 					} else {
-						list.clear();
+						// \r\n is one line end
+						a_text.remove_prefix(nl + (a_text[nl] == '\r' && nl + 1 < a_text.size() && a_text[nl + 1] == '\n' ? 2 : 1));
 					}
-					ForEachItem(value, [&](std::string_view a_kw) {
-						if (std::ranges::none_of(list, [&](const std::string& s) { return SameText(s, a_kw); })) {
-							list.emplace_back(a_kw);
-						}
-					});
+					++_line;
+					if (line.empty() || line.front() == ';' || line.front() == '#') {
+						continue;
+					}
+					if (line.front() == '[') {
+						Section(line);
+					} else {
+						Pair(line);
+					}
+				}
+			}
+
+		private:
+			enum class Where : std::uint8_t
+			{
+				kNone,
+				kElementLists,
+				kReactions,
+				kExclude,
+				kUnknown
+			};
+
+			static constexpr std::size_t kMostWarnings = 200;  // a garbage file must not flood the log
+
+			void Warn(std::string_view a_what, std::string_view a_detail)
+			{
+				if (_warnings.size() < kMostWarnings) {
+					_warnings.push_back("line " + std::to_string(_line) + ": " + std::string(a_what) + " '" + std::string(a_detail.substr(0, 80)) + "'");
+				}
+			}
+
+			void Section(std::string_view a_text)
+			{
+				_where = Where::kUnknown;
+				const auto close = a_text.find(']');
+				if (close == std::string_view::npos) {
+					Warn("a section with no ]", a_text);
+					return;
+				}
+				const auto section = Trim(a_text.substr(1, close - 1));
+				if (SameText(section, "Elements")) {
+					_where = Where::kElementLists;
+				} else if (SameText(section, "Reactions")) {
+					_where = Where::kReactions;
+				} else if (SameText(section, "Exclude")) {
+					_where = Where::kExclude;
+				} else {
+					// a patch brings rules; what a player sets is the player's
+					Warn("only [Elements], [Reactions] and [Exclude] are read from this file; passed over", section);
+				}
+			}
+
+			void Pair(std::string_view a_text)
+			{
+				const auto eq = a_text.find('=');
+				if (eq == std::string_view::npos) {
+					Warn("no = in", a_text);
+					return;
+				}
+				const auto key = Trim(a_text.substr(0, eq));
+				const auto whole = Trim(a_text.substr(eq + 1));  // a plugin's name may hold a ; or a # ([Exclude])
+				const auto value = Trim(whole.substr(0, whole.find_first_of(";#")));
+				if (key.empty()) {
+					Warn("no key before =", a_text);
+					return;
+				}
+				switch (_where) {
+				case Where::kNone:
+					Warn("a line before any section", key);
+					break;
+				case Where::kUnknown:
+					break;  // said once, at the section
+				case Where::kElementLists:
+					TakeKeywords(key, value);
+					break;
+				case Where::kReactions:
+					TakeReaction(key, value);
+					break;
+				case Where::kExclude:
+					TakeExcluded(whole);
 					break;
 				}
-			case Where::kReactions:
-				{
-					std::string_view l, r;
-					Action           action{};
-					if (!SplitPair(key, l, r) || !ElementsOf(l, left) || !ElementsOf(r, right)) {
-						warn(lineNo, "not a pair of elements", key);
-						break;
-					}
-					if (!ParseAction(value, action)) {
-						warn(lineNo, "not Clash, Annihilate, Pass, Wins or Loses", value);
-						break;
-					}
-					for (const auto a : left) {
-						for (const auto b : right) {
-							// "Force.*=Wins" must not turn Force against itself into a contest it then loses
-							if (a == b && left.size() * right.size() > 1 && (action == Action::kWins || action == Action::kLoses)) {
-								continue;
-							}
-							SetReaction(a_config.reactions, a, b, action);
-						}
-					}
-					break;
+			}
+
+			// Fire=a, b replaces the element's keywords, Fire=+a adds to them
+			void TakeKeywords(std::string_view a_key, std::string_view a_value)
+			{
+				Element e{};
+				if (!ParseElement(a_key, e)) {
+					Warn("not an element", a_key);
+					return;
 				}
-			case Where::kExclude:
-				ForEachItem(value, [&](std::string_view a_item) {
-					FormRef ref;
-					if (!ParseFormRef(a_item, ref)) {
-						warn(lineNo, "not Plugin.esp|0x123456 or an editor ID", a_item);
-					} else if (std::ranges::find(a_config.exclude, ref) == a_config.exclude.end()) {
-						a_config.exclude.push_back(std::move(ref));
+				auto& list = _config.keywords[static_cast<std::size_t>(e)];
+				if (a_value.starts_with('+')) {
+					a_value.remove_prefix(1);
+				} else {
+					list.clear();
+				}
+				ForEachItem(a_value, [&](std::string_view a_kw) {
+					if (std::ranges::none_of(list, [&](const std::string& s) { return SameText(s, a_kw); })) {
+						list.emplace_back(a_kw);
 					}
 				});
-				break;
+			}
+
+			void TakeReaction(std::string_view a_key, std::string_view a_value)
+			{
+				std::string_view     l, r;
+				std::vector<Element> left, right;
+				Action               action{};
+				if (!SplitPair(a_key, l, r) || !ElementsOf(l, left) || !ElementsOf(r, right)) {
+					Warn("not a pair of elements", a_key);
+					return;
+				}
+				if (!ParseAction(a_value, action)) {
+					Warn("not Clash, Annihilate, Pass, Wins or Loses", a_value);
+					return;
+				}
+				const bool many = left.size() * right.size() > 1;
+				for (const auto a : left) {
+					for (const auto b : right) {
+						// "Force.*=Wins" must not turn Force against itself into a contest it then loses
+						if (!(many && a == b && (action == Action::kWins || action == Action::kLoses))) {
+							SetReaction(_config.reactions, a, b, action);
+						}
+					}
+				}
+			}
+
+			void TakeExcluded(std::string_view a_list)
+			{
+				for (const auto item : FormItems(a_list)) {
+					FormRef ref;
+					if (!ParseFormRef(item, ref)) {
+						Warn("not 0x123456~Plugin.esp or an editor ID", item);
+					} else if (std::ranges::find(_config.exclude, ref) == _config.exclude.end()) {
+						_config.exclude.push_back(std::move(ref));
+					}
+				}
+			}
+
+			Config&                   _config;
+			std::vector<std::string>& _warnings;
+			Where                     _where{ Where::kNone };
+			std::size_t               _line{ 0 };
+		};
+	}
+
+	void ParseRules(std::string_view a_text, Config& a_config, std::vector<std::string>& a_warnings)
+	{
+		RulesReader(a_config, a_warnings).Read(a_text);
+	}
+
+	const std::array<Number, kNumbers>& Numbers()
+	{
+		static const auto all = [] {
+			std::array<Number, kNumbers> out{};
+			const Config                 fresh;
+			std::size_t                  n = 0;
+			for (const auto& s : kSettings) {
+				if (s.home != Home::kMenu) {
+					out.at(n++) = { s.section, s.key, s.note, s.get(fresh), s.lo, s.hi, s.type != Type::kFloat, s.home == Home::kCommon };
+				}
+			}
+			return out;
+		}();
+		return all;
+	}
+
+	std::vector<float> NumbersOf(const Config& a_config)
+	{
+		std::vector<float> out;
+		out.reserve(kNumbers);
+		for (const auto& s : kSettings) {
+			if (s.home != Home::kMenu) {
+				out.push_back(s.get(a_config));
+			}
+		}
+		return out;
+	}
+
+	void SetNumbers(Config& a_config, std::span<const float> a_values)
+	{
+		std::size_t n = 0;
+		for (const auto& s : kSettings) {
+			if (s.home == Home::kMenu) {
+				continue;
+			}
+			if (n < a_values.size() && std::isfinite(a_values[n])) {
+				s.set(a_config, std::clamp(a_values[n], s.lo, s.hi));
+			}
+			++n;
+		}
+	}
+
+	void TakeMenu(Config& a_to, const Config& a_edited, const Config& a_before)
+	{
+		for (const auto& s : kSettings) {
+			if (const float v = s.get(a_edited); s.home == Home::kMenu && v != s.get(a_before)) {
+				s.set(a_to, v);
 			}
 		}
 	}
 
-	std::string WriteSettings(const Config& a_config)
+	std::string WriteMenu(const Config& a_config)
 	{
-		std::string out =
-			"; Crossfire's clashes and spell struggles - written by its menu (SKSE Menu Framework). Rules (elements,\n"
-			"; reactions, exclusions) are in Crossfire Clash Rules.ini, which the menu never writes.\n";
-		for (const auto sec : kSettingSections) {
+		std::string out;
+		for (const std::string_view section : kMenuSections) {
 			out += "\n[";
-			out += sec;
+			out += section;
 			out += "]\n";
 			for (const auto& s : kSettings) {
-				if (s.section != sec) {
+				if (s.home != Home::kMenu || s.section != section) {
 					continue;
 				}
+				const float v = s.get(a_config);
 				out += "; ";
 				out += s.note;
 				out += '\n';
 				out += s.key;
 				out += '=';
-				const float v = s.get(a_config);
 				out += s.type == Type::kFloat ? FormatNumber(v) : std::to_string(static_cast<int>(std::lround(v)));
 				out += '\n';
 			}
 		}
 		return out;
+	}
+
+	bool ReadMenu(std::string_view a_text, Config& a_config, std::vector<std::string>& a_warnings)
+	{
+		bool             any = false, ours = false;
+		std::string_view section;
+		const auto       warn = [&a_warnings](std::string a_what) {
+			if (a_warnings.size() < IniText::kMostProblems) {
+				a_warnings.push_back(std::move(a_what));
+			}
+		};
+		a_text = WithoutMark(a_text);
+		while (!a_text.empty()) {
+			const auto cut = a_text.find_first_of("\r\n");
+			auto       line = a_text.substr(0, cut);
+			a_text = cut == std::string_view::npos ? std::string_view{} : a_text.substr(cut + 1);
+			line = Trim(line.substr(0, line.find_first_of(";#")));
+			if (line.empty()) {
+				continue;
+			}
+			if (line.front() == '[') {
+				section = Trim(line.substr(1, line.find(']') - 1));
+				ours = line.back() == ']' && std::ranges::any_of(kMenuSections, [section](std::string_view s) { return SameText(s, section); });
+				any = any || ours;
+				continue;
+			}
+			const auto eq = line.find('=');
+			if (!ours || eq == std::string_view::npos) {
+				continue;
+			}
+			const auto key = Trim(line.substr(0, eq)), value = Trim(line.substr(eq + 1));
+			// in either of the two sections, so a line moved between them still counts
+			const auto found = std::ranges::find_if(kSettings, [key](const Setting& s) { return s.home == Home::kMenu && SameText(s.key, key); });
+			if (found == std::ranges::end(kSettings)) {
+				const bool number = std::ranges::any_of(kSettings, [key](const Setting& s) { return s.home != Home::kMenu && SameText(s.key, key); });
+				warn(IniText::Quoted(key) + (number ? ": a number of Crossfire - Advanced Settings.ini (or its Custom file), not of this file; skipped" : ": not a setting"));
+				continue;
+			}
+			float v = 0.0f;
+			if (!ReadValue(*found, value, v)) {
+				warn(IniText::Quoted(key) + "=" + IniText::Quoted(value) + ": " + std::string(NotAValue(*found)) + "; the default stays");
+				continue;
+			}
+			if (v < found->lo || v > found->hi) {
+				v = std::clamp(v, found->lo, found->hi);
+				warn(IniText::Quoted(key) + "=" + IniText::Quoted(value) + ": not a value it takes; " + FormatNumber(v) + " is used");
+			}
+			found->set(a_config, v);
+		}
+		return any;
 	}
 }

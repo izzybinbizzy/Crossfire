@@ -122,7 +122,7 @@ namespace Heat
 		float sameSchool{ 0.5f };   // extra gain for the same school as the last cast
 		float switchLoss{ 25.0f };  // charge lost on casting another school
 		bool  perSchool{ false };   // one charge per school, else one shared charge
-		bool  wardsFeed{ true };    // a spell the player's ward stops feeds the bar (Absorb; his roadmap's ward interaction)
+		bool  wardsFeed{ true };    // a spell the player's ward stops feeds the bar (Absorb)
 		float wardFeed{ 0.5f };     // charge for each point of a spell the ward stops
 		// the Heat bar
 		float                heatPerCast{ 1.5f };        // x the cast gain
@@ -201,10 +201,31 @@ namespace Heat
 		if (!a_t.bonusOn) {
 			return 1.0f;
 		}
+		// it goes into a spell's magnitude: a number that is none gives no bonus, never a spell with no strength at all
+		const auto real = [](float a_v) { return std::isfinite(a_v) ? std::max(a_v, 0.0f) : 0.0f; };
 		if (a_stage == Stage::kSurge) {
-			return 1.0f + std::max(a_t.surgeBonus, 0.0f);
+			return 1.0f + real(a_t.surgeBonus);
 		}
-		return 1.0f + std::max(a_t.bonusPerStage, 0.0f) * static_cast<float>(static_cast<int>(a_stage));
+		return 1.0f + real(a_t.bonusPerStage) * static_cast<float>(static_cast<int>(a_stage));
+	}
+
+	// the Heat bar cut into four equal pieces (Reticle Arcs draws no other kind), each piece one stage: 0 to 1, a quarter at the line where
+	// Warm starts, a half at Hot and three quarters at Overheating, wherever a player set those lines
+	[[nodiscard]] inline float StageShare(float a_heat, const Tuning& a_t) noexcept
+	{
+		const auto at = ThresholdsOf(a_t);
+		if (!std::isfinite(a_heat) || a_heat <= 0.0f) {
+			return 0.0f;
+		}
+		float from = 0.0f, piece = 0.0f;
+		for (const float line : { at[0], at[1], at[2], kFull }) {
+			if (a_heat < line) {
+				return (piece + (a_heat - from) / (line - from)) * 0.25f;
+			}
+			from = std::max(from, line);
+			piece += 1.0f;
+		}
+		return 1.0f;
 	}
 
 	// the hand lights' multiplier at a stage: Light growth per stage, Surge counting as a fourth stage
@@ -716,18 +737,23 @@ namespace Heat
 	}
 
 	// ------------------------------------------------------------------ slow magicka, without changing anything that lasts
-	// During the cooldown, part of each frame's natural regeneration is taken back: a rise no bigger than regeneration
-	// could give in that time (a_cap) is regeneration; a bigger one (a potion, a spell) is left alone. Returns how much to
-	// take back. Nothing on the actor is changed for longer than a frame, so a crash or a load leaves nothing behind.
-	[[nodiscard]] inline float TakeBack(float a_before, float a_now, float a_cap, float a_regen) noexcept
+	// During the cooldown, part of each frame's natural regeneration is taken back. What the game itself gives in that time is worked out
+	// from its own numbers: the pool, the rate (percent of it a second), the rate's multiplier (percent) and, in a fight, the game's own
+	// share of it. Nothing on the actor is changed for longer than a frame, so a crash or a load leaves nothing behind.
+	[[nodiscard]] inline float NaturalRegen(float a_pool, float a_rate, float a_rateMult, float a_combat, float a_seconds) noexcept
 	{
-		if (!std::isfinite(a_before) || !std::isfinite(a_now) || !std::isfinite(a_cap) || !std::isfinite(a_regen)) {
+		const auto real = [](float a_v) { return std::isfinite(a_v) ? std::max(a_v, 0.0f) : 0.0f; };
+		return real(a_pool) * real(a_rate) / 100.0f * real(a_rateMult) / 100.0f * real(a_combat) * real(a_seconds);
+	}
+
+	// how much of a rise to take back: never more than the rise seen nor than regeneration gives (a_natural), so what a potion or a spell
+	// restores beside it stays whole, however it is spread over time
+	[[nodiscard]] inline float TakeBack(float a_before, float a_now, float a_natural, float a_regen) noexcept
+	{
+		if (!std::isfinite(a_before) || !std::isfinite(a_now) || !std::isfinite(a_natural) || !std::isfinite(a_regen) || a_regen >= 1.0f) {
 			return 0.0f;
 		}
-		const float rise = a_now - a_before;
-		if (rise <= 0.0f || rise > a_cap || a_regen >= 1.0f) {
-			return 0.0f;
-		}
+		const float rise = std::clamp(a_now - a_before, 0.0f, std::max(a_natural, 0.0f));
 		return rise * (1.0f - std::clamp(a_regen, 0.0f, 1.0f));
 	}
 }

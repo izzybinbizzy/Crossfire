@@ -48,6 +48,8 @@ namespace Crossfire
 		};
 
 		std::unordered_map<Key, Info, KeyHash> gCache;
+		// a record made in play was deleted since: its address and its id may be given to another, so what is kept by them is worked out anew
+		std::atomic<bool> gFormGone{ false }, gSpellGone{ false };
 		// each spell's look for the effects of ours that are no clash (hand effects, afterglows), kept with the cache above
 		std::unordered_map<RE::FormID, SpellLook> gSpellLooks;
 
@@ -212,6 +214,7 @@ namespace Crossfire
 			info.skill = voice ? RE::ActorValue::kNone : spell->GetAssociatedSkill();
 			const bool concentration = spell->GetCastingType() == RE::MagicSystem::CastingType::kConcentration;
 			info.staff = spell->GetSpellType() == RE::MagicSystem::SpellType::kStaffEnchantment;
+			info.scroll = spell->GetSpellType() == RE::MagicSystem::SpellType::kScroll;
 			info.absorb = effect && effect->data.archetype == RE::EffectArchetypes::ArchetypeID::kAbsorb;
 			info.resist = effect ? effect->data.resistVariable : RE::ActorValue::kNone;
 			if (const auto* top = spell->GetCostliestEffectItem(); top && std::isfinite(top->effectItem.magnitude)) {
@@ -275,11 +278,36 @@ namespace Crossfire
 		gSpellLooks.clear();
 	}
 
+	void FormGone(RE::FormID a_form) noexcept
+	{
+		// a plugin's own records stay for the session; the ones the game makes in play are numbered from FF000000
+		if ((a_form >> 24) == 0xFF) {
+			gFormGone.store(true, std::memory_order_relaxed);
+			gSpellGone.store(true, std::memory_order_relaxed);
+		}
+	}
+
+	void DropGone()
+	{
+		if (gFormGone.load(std::memory_order_relaxed) && gFormGone.exchange(false)) {
+			gCache.clear();
+		}
+	}
+
+	bool MayClash(const RE::MagicItem* a_spell)
+	{
+		const auto* effect = a_spell ? MainEffect(a_spell) : nullptr;
+		return effect && !Excluded(a_spell) && !Excluded(effect) && !Excluded(effect->data.projectileBase) && Hostile(a_spell, effect);
+	}
+
 	SpellLook LookOfSpell(const RE::MagicItem* a_spell)
 	{
 		const RE::EffectSetting* effect = a_spell ? MainEffect(a_spell) : nullptr;
 		if (!effect) {
 			return {};
+		}
+		if (gSpellGone.load(std::memory_order_relaxed) && gSpellGone.exchange(false)) {
+			gSpellLooks.clear();
 		}
 		if (const auto it = gSpellLooks.find(a_spell->GetFormID()); it != gSpellLooks.end()) {
 			return it->second;
@@ -324,6 +352,8 @@ namespace Crossfire
 	namespace
 	{
 		RE::SpellItem*                                 gFear = nullptr;
+		std::atomic<bool>                              gFearFound{ true };  // for the menu's thread
+		std::atomic<unsigned>                          gArtMissing{ 0 };    // our designs whose mesh is not installed
 		std::array<RE::BGSExplosion*, Core::kElements> gStandIn{};
 		std::array<std::string, Core::kLooks>          gClashArt{};  // meshes\Crossfire\Clash<Look>.nif, when there is one
 		// a pair's name looked up as given, no string made for it (each special-pair clash asks)
@@ -345,10 +375,9 @@ namespace Crossfire
 
 	// For each element, the burst a clash shows for a spell that has none of its own (Firebolt, Ice Spike, Lightning
 	// Bolt): the explosion of the costliest aimed spell of that element. Skyrim.esm's own spells first, so the look is the
-	// game's; any plugin's when the game has none. Most spell explosions carry the spell's harm (82 of 102 in his order),
+	// game's; any plugin's when the game has none. Most spell explosions carry the spell's harm,
 	// so one that does, pushes or flashes the screen is shown by its MODEL only (StandInModel) - never the explosion itself.
-	// ⛔ PAID FOR 2026-10-02: a runtime copy of the explosion with the harm taken out (IFormFactory::Create) crashed the
-	// game a few seconds after every load (0xc0000409 in ucrtbase, no crash log) - no forms are made at run time.
+	// No copy of the explosion with the harm taken out is made at run time: forms made there crash the game after a load.
 	void FindStandInBursts()
 	{
 		gStandIn = {};
@@ -403,11 +432,13 @@ namespace Crossfire
 	// the burst, and `ClashPair<Pair>.nif` where a special pair meets; a mesh that is not there is simply not shown
 	void FindClashArt()
 	{
+		std::size_t there = 0;
 		for (std::size_t l = 0; l < Core::kLooks; ++l) {
 			const auto look = Core::LookName(static_cast<Core::Look>(l));
 			gClashArt[l] = ArtIfThere(std::format("Clash{}", look));
 			if (!gClashArt[l].empty()) {
 				SKSE::log::info("clash art for {}: meshes\\{}", look, gClashArt[l]);
+				++there;
 			}
 		}
 		gPairArt.clear();
@@ -422,6 +453,7 @@ namespace Crossfire
 			look(d.name);
 		}
 		look("Resonance");
+		gArtMissing = static_cast<unsigned>(Core::kLooks + Core::PairDesigns().size() + 1 - there - found);
 		SKSE::log::info("pair art: {} of {} designs found", found, Core::PairDesigns().size() + 1);
 		// the same spell meeting itself may have a design of its own look (lightning's Resonance has no rings)
 		for (std::size_t l = 0; l < Core::kLooks; ++l) {
@@ -435,6 +467,14 @@ namespace Crossfire
 	}
 
 	bool ClashArtReady() { return gArtReady.load(); }
+
+	MissingParts Missing()
+	{
+		if (!ClashArtReady()) {
+			return {};
+		}
+		return { gArtMissing.load(), static_cast<unsigned>(Core::kLooks + Core::PairDesigns().size() + 1), !gFearFound.load(), !Po3Tweaks::KeepsEditorIDs() };
+	}
 
 	const char* ClashArt(Core::Look a_look)
 	{
@@ -504,6 +544,7 @@ namespace Crossfire
 				break;
 			}
 		}
+		gFearFound = gFear != nullptr;
 		if (gFear) {
 			const auto* from = gFear->GetFile(0);
 			SKSE::log::info("struggles: the fear spell for Intimidate is {:08X} {} ({})", gFear->GetFormID(), gFear->GetName(),

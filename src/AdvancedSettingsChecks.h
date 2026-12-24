@@ -122,14 +122,14 @@ namespace AdvancedSettingsChecks
 		ADVANCED_CHECK(good.complete && good.read == 3 && good.warnings.empty());
 		ADVANCED_CHECK(good.values[0] == 8.0f && good.values[1] == 0.5f && good.values[2] == 2.25f);
 		// out of range: clamped and named; not a number: named, the value it had stays until a later line of the same key gives one; the same
-		// key twice with a number: the first
+		// key twice with a number: the last
 		const auto bad = ReadText("[Lights]\nCount=99\nCount=4\nSwing=fast\nSwing=1.5\n[Fade]\nSeconds=-3\n");
-		ADVANCED_CHECK(bad.values[0] == 32.0f && bad.values[1] == 1.5f && bad.values[2] == 0.5f);
+		ADVANCED_CHECK(bad.values[0] == 4.0f && bad.values[1] == 1.5f && bad.values[2] == 0.5f);
 		ADVANCED_CHECK(bad.warnings.size() == 4 && bad.read == 3 && ReadText("[Lights]\nSwing=fast\n").values[1] == 1.0f);
 		// a key in the wrong section (read where it belongs, the same key again later is written twice), and a line with no =: named, and
 		// the file is written again
 		const auto odd = ReadText("[Fade]\nCount=3\n[Lights]\nCount=5\nSwing=1\nWhat\n[Fade]\nSeconds=4\n");
-		ADVANCED_CHECK(!odd.complete && odd.warnings.size() == 3 && odd.values[0] == 3.0f);
+		ADVANCED_CHECK(!odd.complete && odd.warnings.size() == 3 && odd.values[0] == 5.0f);
 		// an older file's section (renamed or misspelled): its keys still read, each named, and the file written again in today's sections
 		const auto moved = ReadText("[Old Lights]\nCount=5\nSwing=0.5\n[Fade]\nSeconds=4\n");
 		ADVANCED_CHECK(!moved.complete && moved.read == 3 && moved.values[0] == 5.0f && moved.values[1] == 0.5f && moved.warnings.size() == 2);
@@ -195,6 +195,23 @@ namespace AdvancedSettingsChecks
 		// a quote cut short ends at a whole letter: an e with an accent after 63 letters is left out whole, never half
 		const auto accent = ReadText("[Lights]\nSwing=" + std::string(63, 'a') + "\xC3\xA9x\n");
 		ADVANCED_CHECK(accent.warnings.size() == 1 && accent.warnings[0].find(std::string(63, 'a') + "...") != std::string::npos);
+		// a value of 0 or 1 takes the words people write for it, in any case; a number that is more than a switch does not
+		constexpr std::array<AdvancedSettings::Knob, 2> kSwitch{ { { "Lights", "Lit", "1 is on, 0 off.", 0.0f, 0.0f, 1.0f, true, false }, { "Lights", "Many", "How many.", 2.0f, 0.0f, 9.0f, true, false } } };
+		const auto                                      lit = [&kSwitch](const char* a_text) {
+			std::istringstream in(a_text);
+			return AdvancedSettings::Read(in, kSwitch);
+		};
+		for (const char* on : { "1", "true", "TRUE", "yes", "On" }) {
+			ADVANCED_CHECK(lit(("[Lights]\nLit=" + std::string(on) + "\n").c_str()).values[0] == 1.0f);
+		}
+		for (const char* off : { "0", "false", "No", "off" }) {
+			ADVANCED_CHECK(lit(("[Lights]\nLit=1\nLit=" + std::string(off) + "\n").c_str()).values[0] == 0.0f);
+		}
+		ADVANCED_CHECK(lit("[Lights]\nMany=yes\n").values[1] == 2.0f && lit("[Lights]\nMany=yes\n").warnings.size() == 1 && lit("[Lights]\nLit=maybe\n").warnings.size() == 1);
+		// the last of two lines is what holds, its clamping with it: an earlier line out of range no longer marks the value
+		const auto last = ReadText("[Lights]\nCount=99\nCount=4\n");
+		ADVANCED_CHECK(last.values[0] == 4.0f && last.read == 1 && !last.clamped.at(0));
+		ADVANCED_CHECK(ReadText("[Lights]\nCount=4\nCount=x\n").values[0] == 4.0f);
 		// past the warning cap a key written twice makes no more warnings
 		std::string twice = "[Lights]\nCount=3\n";
 		for (int i = 0; i < 200; ++i) {
@@ -280,7 +297,7 @@ namespace AdvancedSettingsChecks
 		const auto again = AdvancedSettings::Load(dir, "A Mod", kSample, wrote);
 		ADVANCED_CHECK(!wrote && again.values[2] == 12.5f && Detail::FileText(main) == edited);
 		// the shipped file sets Seconds itself (2) and lacks Swing: the Custom file's 6 still wins, Swing keeps its default and is named,
-		// and the shipped file is left exactly as it is (never completed by a rewrite, his checklist 1308)
+		// and the shipped file is left exactly as it is (never completed by a rewrite)
 		Detail::Put(main, "[Lights]\nCount=3\n[Fade]\nSeconds=2\n");
 		Detail::Put(custom, "[Fade]\nSeconds=6\n[Lights]\nNope=1\n");
 		const auto mixed = AdvancedSettings::Load(dir, "A Mod", kSample, wrote);

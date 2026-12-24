@@ -78,7 +78,13 @@ namespace Plugin
 			}
 			const auto spell = [player](bool a_left) {
 				const auto* held = player->GetEquippedObject(a_left);
-				return held && held->Is(RE::FormType::Spell);
+				if (!held) {
+					return false;
+				}
+				// a staff and a scroll are a spell in hand while they count
+				const auto* weapon = held->As<RE::TESObjectWEAP>();
+				const bool  item = (weapon && weapon->IsStaff()) || held->Is(RE::FormType::Scroll);
+				return held->Is(RE::FormType::Spell) || (item && ConfigNow().counts.stavesAndScrolls);
 			};
 			return spell(true) || spell(false);
 		}
@@ -134,8 +140,8 @@ namespace Plugin
 			}
 			a_state.active = true;
 			a_state.segments = 4;
-			a_state.percent = std::clamp(v.heat / Heat::kFull, 0.0f, 1.0f);
-			a_state.drain = v.state == State::kSurge;  // spent as power
+			a_state.percent = Heat::StageShare(v.heat, s.tuning);  // each piece a stage
+			a_state.drain = v.state == State::kSurge;              // spent as power
 			a_state.low = v.redZone;
 			a_state.alarm = v.redZone;
 			a_state.motion = v.stage == Heat::Stage::kOverheating                          ? Motion::kPulse :

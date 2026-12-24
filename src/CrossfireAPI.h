@@ -17,6 +17,8 @@
 //       // Crossfire is not installed
 //   }
 //
+// The message, and what data points to, live for that call only: copy what you keep.
+//
 // Papyrus gets the mod event "Crossfire_Clash" (see README.md).
 
 #pragma once

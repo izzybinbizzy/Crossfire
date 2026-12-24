@@ -4,16 +4,16 @@
 //
 // The settings, the settings files' keys and the three presets, with nothing of the game in it (tests/test_heat.cpp reads
 // and writes them off the game; IniText.h does the menu file's reading and writing). Settings.cpp only opens the files and
-// keeps the one shared copy. His answer to the update plan: "functional absolutes will be put in skse menu while everything
-// else will be placed in advanced config" - so the menu's file and the Advanced Settings file every mod of ours has:
+// keeps the one shared copy. What is on or off and what is picked is in the menu and its file, every
+// number in the Advanced Settings file:
 //
-//   Crossfire.ini                                 [Settings]: what the menu sets - every part on or off, the preset
-//                                                        picked, the bars
+//   Crossfire.ini                                 what the menu sets: [Settings] - every part on or off, the preset
+//                                                        picked, the bars - and the clash pages' [Clashes] and [Struggles]
 //   Crossfire - Advanced Settings.ini             every number, in sections, each explained (kAdvancedKnobs), laid
 //                                                        out by the shared AdvancedLayout.h and read by AdvancedSettings.h
 //   Crossfire - Advanced Settings - Custom.ini    the player's own lines; no download carries it, its lines win
 //
-// The presets (his names, easy to hard): Milk Drinker, Dragonborn (the defaults), Aedra. A preset is a set of key values;
+// The presets (easy to hard): Milk Drinker, Dragonborn (the defaults), Aedra. A preset is a set of key values;
 // the menu shows the one every value matches, else Custom. The order a number is settled in (the master's ruling, framework
 // section 8): the shipped default, then the preset picked in the menu, then the player's own line - one in the
 // Custom file, or one changed from its default in the Advanced Settings file - so a player's line always wins.
@@ -21,6 +21,7 @@
 #pragma once
 
 #include "AdvancedSettings.h"
+#include "ClashCore.h"
 #include "Heat.h"
 #include "IniText.h"
 
@@ -36,11 +37,16 @@
 #include <utility>
 #include <vector>
 
+// a line the translation file carries (MenuParts.h)
+#ifndef TR_MARK
+#	define TR_MARK(x) x
+#endif
+
 namespace Plugin
 {
 	// The effects the Visuals presets cover: Full turns every one on; Performance turns off those whose bit is set in
-	// Settings::performanceOff, which the advanced file's [Performance] section sets, one line each. The last six are the
-	// clashes' (their own file); the rest are this file's switches.
+	// Settings::performanceOff, which the advanced file's [Performance Preset] section sets, one line each. The last six are the
+	// clashes'; the rest are these settings'.
 	struct Visual
 	{
 		const char* key;
@@ -84,7 +90,7 @@ namespace Plugin
 		bool         smoulder{ true };           // whoever a spell hits smoulders a moment (smoke, frost, sparks)
 		bool         arcHeat{ false };           // both bars as Reticle Arcs arcs too (Arcs.cpp)
 		bool         arcColors{ false };         // Reticle Arcs' own spell arcs in the Heat's color (Reticle Arcs 2.0+, Arcs.cpp)
-		// the Reticle Arcs bars only while a spell is drawn (Surge and the burnout always) - Foxybizzle's note
+		// the Reticle Arcs bars only while a spell is drawn (Surge and the burnout always)
 		bool          arcOnlyDrawn{ false };
 		bool          marks{ true };              // Overheating fire / frost / shock spells leave scorch / frost / shock marks (Marks.cpp)
 		bool          markHurt{ true };           // ... and they hurt who stands in them
@@ -94,7 +100,7 @@ namespace Plugin
 		bool          markKillCredit{ false };    // a mark's kill is the player's, not nobody's
 		Heat::Counts  counts{};
 		bool          enemies{ false };
-		bool          enemySpellsGrow{ false };  // with Enemies on, their spells grow with their own Surge bar (his roadmap's NPC parity)
+		bool          enemySpellsGrow{ false };  // with Enemies on, their spells grow with their own Surge bar
 		bool          debugLog{ false };
 		std::uint32_t performanceOff{ kPerformanceDefault };  // a bit per kVisuals entry: the Performance preset turns it off
 		// the Surge cycle's sounds (Cues.cpp), each its own switch, and how loud they are
@@ -107,9 +113,6 @@ namespace Plugin
 		// the Difficulty preset picked in the menu (0 Milk Drinker, 1 Dragonborn, 2 Aedra): its numbers go over the shipped
 		// defaults at every start, under the player's own lines
 		int preset{ 1 };
-		// a Visual preset picked and saved here (1 Full, 2 Performance) while the clashes' half of it, in Crossfire Clashes.ini, is not
-		// saved yet; 0 for none. A start that finds one finishes it, so a stop between the two files never leaves half a preset
-		int visualsToFinish{ 0 };
 
 		bool operator==(const Settings&) const = default;
 	};
@@ -161,7 +164,7 @@ namespace Plugin
 			{ "LightGrowth", [](const Settings& s) { return On(s.lightGrowth); }, [](Settings& s, int v) { s.lightGrowth = v != 0; } },
 			{ "HandGlow", [](const Settings& s) { return On(s.handGlow); }, [](Settings& s, int v) { s.handGlow = v != 0; } },
 			{ "SpellGrowth", [](const Settings& s) { return On(s.spellGrowth); }, [](Settings& s, int v) { s.spellGrowth = v != 0; } },
-			// his roadmap's first-person cap, a slider in the menu (the one number this file holds): how much bigger the spell in
+			// the first-person cap, a slider in the menu (the one number this file holds): how much bigger the spell in
 			// hand grows at most in first person, in percent - 200 caps nothing (GrowthMax goes no higher)
 			{ "FirstPersonGrowth", [](const Settings& s) { return ToPct(s.firstPersonGrowth); }, [](Settings& s, int v) { s.firstPersonGrowth = Pct(v, 0, 200); } },
 			{ "ImpactsGrow", [](const Settings& s) { return On(s.impactsGrow); }, [](Settings& s, int v) { s.impactsGrow = v != 0; } },
@@ -192,11 +195,6 @@ namespace Plugin
 			{ "SoundShove", [](const Settings& s) { return On(s.soundShove); }, [](Settings& s, int v) { s.soundShove = v != 0; } },
 			// the Debug page's switch
 			{ "DebugLog", [](const Settings& s) { return On(s.debugLog); }, [](Settings& s, int v) { s.debugLog = v != 0; } },
-		};
-
-		// in the menu's file only while there is one to finish (WriteMenu)
-		inline constexpr Key kFinishKey[]{
-			{ "VisualPresetToFinish", [](const Settings& s) { return s.visualsToFinish; }, [](Settings& s, int v) { s.visualsToFinish = std::clamp(v, 0, 2); } },
 		};
 
 		template <std::uint32_t B>
@@ -291,7 +289,6 @@ namespace Plugin
 			return all;
 		}
 		inline constexpr auto kKeys = Joined(kMenuKeys, kAdvancedKeys);
-		inline constexpr auto kFileKeys = Joined(kMenuKeys, kFinishKey);  // every key the menu's file may hold
 
 		[[nodiscard]] inline std::span<const Key> Keys() noexcept { return kKeys; }
 
@@ -301,7 +298,7 @@ namespace Plugin
 		// the menu's file: its [Settings] lines, the menu's keys only. A number put there is reported with the file it belongs in
 		inline IniText::ReadResult Read(std::istream& a_in, Settings& a_s)
 		{
-			auto r = IniText::Read(a_in, a_s, std::span<const Key>(kFileKeys));
+			auto r = IniText::Read(a_in, a_s, std::span<const Key>(kMenuKeys));
 			for (auto& p : r.problems) {
 				const auto key = std::string_view(p).substr(0, p.find(':'));
 				if (p.ends_with(": not a setting") && IniText::Find(std::span<const Key>(kAdvancedKeys), key)) {
@@ -311,14 +308,16 @@ namespace Plugin
 			return r;
 		}
 
+		// the menu's own half of its file; the clash pages' two sections follow it (Crossfire::Core::WriteMenu)
 		inline void WriteMenu(std::ostream& a_out, const Settings& a_s)
 		{
 			IniText::Write(a_out, a_s, std::span<const Key>(kMenuKeys),
-				"; Crossfire - written by its menu (SKSE Menu Framework). Every number but the first-person spell size is in\n"
-				"; Crossfire - Advanced Settings.ini.\n");
-			if (a_s.visualsToFinish != 0) {
-				a_out << kFinishKey[0].name << '=' << a_s.visualsToFinish << '\n';
-			}
+				"; Crossfire - the menu's own settings. Crossfire writes this file when it is missing and at every change in the\n"
+				"; menu; no download holds it. Without the menu (Skyrim VR) it is edited here and read when the game starts.\n"
+				"; 1 is on and 0 off; yes / no, true / false and on / off are read too. Every number is in\n"
+				"; Crossfire - Advanced Settings.ini.\n"
+				"; Preset: 0 Milk Drinker, 1 Dragonborn, 2 Aedra. Surge: 0 by itself when the bar is full, 1 the Surge key, 2 never.\n"
+				"; SurgeKey: a key's DirectX scan code (34 is G). Boost: 0 damage, 1 everything. FirstPersonGrowth: percent, 0 to 200.\n");
 		}
 
 		// ------------------------------------------------------------------ the Advanced Settings file (AdvancedSettings.h)
@@ -407,6 +406,22 @@ namespace Plugin
 			{ "Performance Preset", "PerformanceGroundSurge", "1: it turns off the bigger ground burst in Surge.", 1, 0, 1, true, false },
 		} };
 		inline constexpr std::size_t          kKnobCount = kAdvancedKnobs.size();
+		inline constexpr std::size_t          kLineCount = kKnobCount + Crossfire::Core::kNumbers;
+
+		// every line of the Advanced Settings file: the numbers above, then the clashes' (ClashCore.cpp). A value list read from the files
+		// has them in this order, so the first kKnobCount of it are these settings' and the rest the clashes'
+		[[nodiscard]] inline const std::array<Knob, kLineCount>& Lines()
+		{
+			static const auto all = [] {
+				std::array<Knob, kLineCount> out{};
+				auto                         at = std::ranges::copy(kAdvancedKnobs, out.begin()).out;
+				for (const auto& n : Crossfire::Core::Numbers()) {
+					*at++ = { n.section, n.key, n.note, n.def, n.lo, n.hi, n.whole, n.common };
+				}
+				return out;
+			}();
+			return all;
+		}
 
 		// a knob's place in the table by its key (any case); kKnobCount when the key is no number of the advanced file
 		[[nodiscard]] inline std::size_t KnobIndex(std::string_view a_key) noexcept
@@ -441,26 +456,14 @@ namespace Plugin
 			}
 		}
 
-		// which knobs the player's Custom file sets: read over a base of no number, so a knob it leaves out stays none
-		[[nodiscard]] inline std::vector<bool> CustomSet(std::istream& a_in)
-		{
-			const std::vector<float> none(kKnobCount, std::numeric_limits<float>::quiet_NaN());
-			const auto               r = AdvancedSettings::Read(a_in, kAdvancedKnobs, none);
-			std::vector<bool>        out(kKnobCount, false);
-			for (std::size_t i = 0; i < kKnobCount && i < r.values.size(); ++i) {
-				out[i] = !r.failed && std::isfinite(r.values[i]);
-			}
-			return out;
-		}
-
 		// the Custom file's values laid over a_values, and which knobs it sets, from ONE read: a file changed between two reads
 		// can never give values of one version and the set of another
 		[[nodiscard]] inline std::vector<bool> CustomOver(std::string_view a_text, std::vector<float>& a_values)
 		{
-			const std::vector<float> none(kKnobCount, std::numeric_limits<float>::quiet_NaN());
-			const auto               r = AdvancedSettings::ReadBytes(std::string(a_text), kAdvancedKnobs, none);
-			std::vector<bool>        out(kKnobCount, false);
-			for (std::size_t i = 0; !r.failed && i < kKnobCount && i < r.values.size() && i < a_values.size(); ++i) {
+			const std::vector<float> none(kLineCount, std::numeric_limits<float>::quiet_NaN());
+			const auto               r = AdvancedSettings::ReadBytes(std::string(a_text), Lines(), none);
+			std::vector<bool>        out(kLineCount, false);
+			for (std::size_t i = 0; !r.failed && i < kLineCount && i < r.values.size() && i < a_values.size(); ++i) {
 				if (std::isfinite(r.values[i])) {
 					a_values[i] = r.values[i];
 					out[i] = true;
@@ -477,7 +480,7 @@ namespace Plugin
 		};
 
 		// the same keys in all three, so picking one always lands on it; the damage bonuses are equal in all of them (the
-		// presets change how hard the bars are to ride, not the reward). Each carries a size tier too (his roadmap): the spells
+		// presets change how hard the bars are to ride, not the reward). Each carries a size tier too: the spells
 		// grow at most a quarter (Subtle), three quarters (Balanced) or one and a half times (Intense) bigger
 		inline constexpr Preset kPresets[]{
 			{ "Milk Drinker",
@@ -493,7 +496,6 @@ namespace Plugin
 					{ "HeatDown", 80 }, { "ChargeSpeed", 80 }, { "BurstSeconds", 5 }, { "CooldownSeconds", 14 }, { "SlowMagicka", 1 }, { "SlowMagickaTo", 25 },
 					{ "WeakerSpells", 1 }, { "WeakerBy", 15 }, { "Enemies", 1 }, { "GrowthMax", 150 } } } },
 		};
-		inline constexpr int kDefaultPreset = 1;
 		static_assert(std::size(kPresets) == kPresetCount);
 
 		// the advanced files' values (one per knob: the shipped file's, the Custom file's over them) with a preset's numbers over
@@ -521,6 +523,39 @@ namespace Plugin
 			return out;
 		}
 
+		// what the settings were as a reload of the advanced files began, and what they are as it ends: picks and direct edits counted
+		// together, so their order is known
+		struct Reload
+		{
+			std::vector<float>         now, before;                 // each knob's value
+			std::vector<std::uint64_t> edits, editsBefore;          // the count at each knob's last direct edit
+			std::uint64_t              pick{ 0 }, pickBefore{ 0 };  // the count at the last preset pick
+		};
+
+		// each knob after the reload: the new files' value (a_new, the preset over them), but one edited straight while they were read stays
+		// as it was set, even set back to the value the read began with - unless a preset that sets it was picked after that edit.
+		// a_old: what the preset gave over the old files
+		[[nodiscard]] inline std::vector<float> AfterReload(const Reload& a_r, std::vector<float> a_new, std::span<const float> a_old)
+		{
+			const bool picked = a_r.pick != a_r.pickBefore;
+			// every preset names the same knobs; one no preset names is never a pick's doing
+			const auto presetSets = [](std::size_t a_i) {
+				return std::ranges::any_of(kPresets[0].values, [a_i](const auto& a_kv) { return KnobIndex(a_kv.first) == a_i; });
+			};
+			const auto count = std::min({ a_new.size(), a_r.now.size(), a_r.before.size(), a_r.edits.size(), a_r.editsBefore.size() });
+			for (std::size_t i = 0; i < count; ++i) {
+				const bool byPick = picked && presetSets(i);
+				const bool edited = a_r.edits[i] != a_r.editsBefore[i];
+				const bool editStands = edited && !(byPick && a_r.pick > a_r.edits[i]);
+				// changed, and not to what the pick alone gives: set by something that counts no edit (SetConfig)
+				const bool changed = a_r.now[i] != a_r.before[i] && !(byPick && i < a_old.size() && a_r.now[i] == a_old[i]);
+				if (editStands || changed) {
+					a_new[i] = a_r.now[i];
+				}
+			}
+			return a_new;
+		}
+
 		// a preset picked: its menu switches set, its numbers as WithPreset settles them over the advanced files' values
 		// (a_files, a_custom: as last read); the choice kept for the next start
 		inline void ApplyPreset(Settings& a_s, std::size_t a_preset, std::span<const float> a_files, const std::vector<bool>& a_custom)
@@ -546,8 +581,8 @@ namespace Plugin
 			ApplyPreset(a_s, a_preset, defaults, std::vector<bool>(kKnobCount, false));
 		}
 
-		// the Visuals presets (kVisuals): Full, or Performance. This file's switches only - the clashes' six are set by the
-		// caller in their own file (ClashVisuals)
+		// the Visuals presets (kVisuals): Full, or Performance. These settings' switches only - the clashes' six are set by the
+		// caller (ClashVisuals)
 		[[nodiscard]] inline bool OffInPerformance(const Settings& a_s, std::size_t a_visual)
 		{
 			return ((a_s.performanceOff >> a_visual) & 1u) != 0;
@@ -604,42 +639,75 @@ namespace Plugin
 			return std::nullopt;
 		}
 
+		// the first setting that is not as the preset picked sets it, by its name in the files; null when every one is
+		[[nodiscard]] inline const char* FirstOff(const Settings& a_s)
+		{
+			for (const auto& [name, value] : kPresets[std::clamp(a_s.preset, 0, kPresetCount - 1)].values) {
+				if (const auto* k = IniText::Find(std::span<const Key>(kKeys), name); k && k->get(a_s) != value) {
+					return k->name;
+				}
+			}
+			return nullptr;
+		}
+
 		// a gamepad button's code in the numbering SKSE plugins share (SKSE's InputMap::GamepadMaskToKeycode): the game hands
 		// a button its XInput mask - the d-pad, Start, Back, the sticks and the shoulders 266-275, A B X Y 276-279 - and a
 		// trigger an id of its own, 9 and 10 (280 / 281). -1: not a button SKSE numbers
-		[[nodiscard]] constexpr int GamepadCode(std::uint32_t a_id) noexcept
+		inline constexpr std::array<std::uint32_t, 14> kPadMasks{ 0x0001, 0x0002, 0x0004, 0x0008, 0x0010, 0x0020, 0x0040, 0x0080, 0x0100, 0x0200,
+			0x1000, 0x2000, 0x4000, 0x8000 };
+		[[nodiscard]] constexpr int                    GamepadCode(std::uint32_t a_id) noexcept
 		{
-			constexpr std::array<std::uint32_t, 14> kMasks{ 0x0001, 0x0002, 0x0004, 0x0008, 0x0010, 0x0020, 0x0040, 0x0080, 0x0100, 0x0200,
-				0x1000, 0x2000, 0x4000, 0x8000 };
-			for (std::size_t i = 0; i < kMasks.size(); ++i) {
-				if (kMasks[i] == a_id) {
+			for (std::size_t i = 0; i < kPadMasks.size(); ++i) {
+				if (kPadMasks[i] == a_id) {
 					return 266 + static_cast<int>(i);
 				}
 			}
 			return a_id == 0x0009 ? 280 : a_id == 0x000A ? 281 :
 			                                               -1;
 		}
+		// ... and back: the game's own mask or trigger id of a code, 0 for one that is no pad's
+		[[nodiscard]] constexpr std::uint32_t GamepadId(int a_code) noexcept
+		{
+			if (a_code >= 266 && a_code < 266 + static_cast<int>(kPadMasks.size())) {
+				return kPadMasks[static_cast<std::size_t>(a_code - 266)];
+			}
+			return a_code == 280 ? 0x0009u : a_code == 281 ? 0x000Au :
+			                                                 0u;
+		}
 
-		// a key's name for the menu: keyboard scan codes, then mouse buttons, then gamepad buttons
+		// a key's name for the menu: keyboard scan codes, then mouse buttons, then gamepad buttons in SKSE's numbering
+		struct NamedKey
+		{
+			int         code;
+			const char* name;
+		};
+		inline constexpr NamedKey kKeyNames[]{
+			{ 1, TR_MARK("Esc") }, { 12, "-" }, { 13, "=" }, { 14, TR_MARK("Backspace") }, { 15, TR_MARK("Tab") }, { 16, "Q" }, { 17, "W" }, { 18, "E" },
+			{ 19, "R" }, { 20, "T" }, { 21, "Y" }, { 22, "U" }, { 23, "I" }, { 24, "O" }, { 25, "P" }, { 26, "[" }, { 27, "]" }, { 28, TR_MARK("Enter") },
+			{ 29, TR_MARK("Left Ctrl") }, { 30, "A" }, { 31, "S" }, { 32, "D" }, { 33, "F" }, { 34, "G" }, { 35, "H" }, { 36, "J" }, { 37, "K" }, { 38, "L" },
+			{ 39, ";" }, { 40, "'" }, { 41, "~" }, { 42, TR_MARK("Left Shift") }, { 43, "\\" }, { 44, "Z" }, { 45, "X" }, { 46, "C" }, { 47, "V" },
+			{ 48, "B" }, { 49, "N" }, { 50, "M" }, { 51, "," }, { 52, "." }, { 53, "/" }, { 54, TR_MARK("Right Shift") }, { 55, TR_MARK("Num *") },
+			{ 56, TR_MARK("Left Alt") }, { 57, TR_MARK("Space") }, { 58, TR_MARK("Caps Lock") }, { 59, "F1" }, { 60, "F2" }, { 61, "F3" }, { 62, "F4" },
+			{ 63, "F5" }, { 64, "F6" }, { 65, "F7" }, { 66, "F8" }, { 67, "F9" }, { 68, "F10" }, { 69, TR_MARK("Num Lock") }, { 70, TR_MARK("Scroll Lock") },
+			{ 71, TR_MARK("Num 7") }, { 72, TR_MARK("Num 8") }, { 73, TR_MARK("Num 9") }, { 74, TR_MARK("Num -") }, { 75, TR_MARK("Num 4") },
+			{ 76, TR_MARK("Num 5") }, { 77, TR_MARK("Num 6") }, { 78, TR_MARK("Num +") }, { 79, TR_MARK("Num 1") }, { 80, TR_MARK("Num 2") },
+			{ 81, TR_MARK("Num 3") }, { 82, TR_MARK("Num 0") }, { 83, TR_MARK("Num .") }, { 87, "F11" }, { 88, "F12" }, { 156, TR_MARK("Num Enter") },
+			{ 157, TR_MARK("Right Ctrl") }, { 181, TR_MARK("Num /") }, { 183, TR_MARK("Print Screen") }, { 184, TR_MARK("Right Alt") },
+			{ 197, TR_MARK("Pause") }, { 199, TR_MARK("Home") }, { 200, TR_MARK("Up") }, { 201, TR_MARK("Page Up") }, { 203, TR_MARK("Left") },
+			{ 205, TR_MARK("Right") }, { 207, TR_MARK("End") }, { 208, TR_MARK("Down") }, { 209, TR_MARK("Page Down") }, { 210, TR_MARK("Insert") },
+			{ 211, TR_MARK("Delete") }, { 219, TR_MARK("Left Win") }, { 220, TR_MARK("Right Win") }, { 256, TR_MARK("Left Mouse Button") },
+			{ 257, TR_MARK("Right Mouse Button") }, { 258, TR_MARK("Middle Mouse Button") }, { 266, TR_MARK("D-Pad Up") }, { 267, TR_MARK("D-Pad Down") },
+			{ 268, TR_MARK("D-Pad Left") }, { 269, TR_MARK("D-Pad Right") }, { 270, TR_MARK("Start") }, { 271, TR_MARK("Back") },
+			{ 272, TR_MARK("Left Stick") }, { 273, TR_MARK("Right Stick") }, { 274, TR_MARK("Left Shoulder") }, { 275, TR_MARK("Right Shoulder") },
+			{ 276, TR_MARK("A Button") }, { 277, TR_MARK("B Button") }, { 278, TR_MARK("X Button") }, { 279, TR_MARK("Y Button") },
+			{ 280, TR_MARK("Left Trigger") }, { 281, TR_MARK("Right Trigger") }
+		};
 		[[nodiscard]] inline std::string KeyName(int a_code)
 		{
-			struct Named
-			{
-				int         code;
-				const char* name;
-			};
-			static constexpr Named kNames[]{ { 1, "Esc" }, { 14, "Backspace" }, { 15, "Tab" }, { 16, "Q" }, { 17, "W" }, { 18, "E" }, { 19, "R" },
-				{ 20, "T" }, { 21, "Y" }, { 22, "U" }, { 23, "I" }, { 24, "O" }, { 25, "P" }, { 28, "Enter" }, { 29, "Left Ctrl" }, { 30, "A" },
-				{ 31, "S" }, { 32, "D" }, { 33, "F" }, { 34, "G" }, { 35, "H" }, { 36, "J" }, { 37, "K" }, { 38, "L" }, { 41, "~" },
-				{ 42, "Left Shift" }, { 44, "Z" }, { 45, "X" }, { 46, "C" }, { 47, "V" }, { 48, "B" }, { 49, "N" }, { 50, "M" },
-				{ 54, "Right Shift" }, { 56, "Left Alt" }, { 57, "Space" }, { 58, "Caps Lock" }, { 59, "F1" }, { 60, "F2" }, { 61, "F3" },
-				{ 62, "F4" }, { 63, "F5" }, { 64, "F6" }, { 65, "F7" }, { 66, "F8" }, { 67, "F9" }, { 68, "F10" }, { 87, "F11" }, { 88, "F12" },
-				{ 157, "Right Ctrl" }, { 184, "Right Alt" }, { 199, "Home" }, { 200, "Up" }, { 201, "Page Up" }, { 203, "Left" },
-				{ 205, "Right" }, { 207, "End" }, { 208, "Down" }, { 209, "Page Down" }, { 210, "Insert" }, { 211, "Delete" } };
 			if (a_code <= kNoKey) {
 				return "none";
 			}
-			for (const auto& n : kNames) {
+			for (const auto& n : kKeyNames) {
 				if (n.code == a_code) {
 					return n.name;
 				}

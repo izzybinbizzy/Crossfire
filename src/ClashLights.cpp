@@ -9,6 +9,7 @@
 // Main thread only.
 
 #include "ClashShared.h"
+#include "Kept.h"
 #include "LightCurve.h"
 #include "LightWords.h"
 #include "SceneTakeOff.h"
@@ -36,7 +37,7 @@ namespace Crossfire
 			bool                                  glow{ false };   // an afterglow: it starts at its peak and only fades
 			const RE::NiAVObject*                 top{ nullptr };  // an afterglow: the top of its node's tree when hung, only compared
 		};
-		std::vector<Lit>         gLit;
+		auto&                    gLit = Kept::Make<std::vector<Lit>>();
 		std::atomic<std::size_t> gLitCount{ 0 };  // gLit's size, for DevBench's thread
 
 		using LightWords::Scene;
@@ -133,54 +134,78 @@ namespace Crossfire
 			if (a_lit.dimmer) {
 				a_lit.dimmer->Stop();
 			}
-			// by its NiLight (his 582): a light Open Shaders' Promote made a shadow caster leaves no caster behind
+			// by its NiLight: a light Open Shaders' Promote made a shadow caster leaves no caster behind
 			SceneTakeOff::TakeOff(a_scene, a_lit.bs);
 			if (a_lit.light && a_lit.light->parent) {
 				a_lit.light->parent->DetachChild(a_lit.light.get());
 			}
 		}
-	}
 
-	namespace
-	{
-		// one light hung on a node: a_reach units, a_peak at its brightest, the node's own scale a_nodeScale undone. An afterglow on a
-		// node that already has one starts that one again instead: one per hand and per target. True when a light was hung or renewed
-		bool Hang(RE::NiNode* a_root, Core::Rgb a_color, float a_reach, float a_peak, float a_nodeScale, float a_life, bool a_glow)
+		// a light to hang on a node
+		struct Ask
+		{
+			Core::Rgb    color;
+			float        reach{ 0.0f };      // units
+			float        peak{ 0.0f };       // at its brightest
+			float        nodeScale{ 1.0f };  // the node's own scale, undone
+			float        life{ 0.0f };       // seconds
+			bool         glow{ false };      // an afterglow, else a clash's flash
+			RE::NiPoint3 at{};               // where on the node, in its own units
+		};
+
+		// a color at full strength: its brightest channel 1
+		[[nodiscard]] RE::NiColor Full(Core::Rgb a_c)
+		{
+			const float top = static_cast<float>((std::max)({ a_c.r, a_c.g, a_c.b }));
+			return top > 0.0f ? RE::NiColor{ a_c.r / top, a_c.g / top, a_c.b / top } : RE::NiColor{ 1.0f, 1.0f, 1.0f };
+		}
+
+		// an afterglow on a node that already has one: that one starts again, so there is one per hand and per target. False: it has none
+		bool Renew(RE::NiNode* a_root, const Ask& a_ask)
+		{
+			const auto color = Full(a_ask.color);
+			// renewed in place only while the node still hangs in the tree it was hung in (UpdateLights ends a light whose tree changed)
+			const auto* tree = TopOf(a_root);
+			const auto  same = std::ranges::find_if(gLit, [a_root, tree](const Lit& a_lit) { return a_lit.glow && a_lit.root.get() == a_root && a_lit.top == tree; });
+			if (same == gLit.end() || !same->light) {
+				return false;
+			}
+			// a renewal not shown yet (age still 0: no fade update since) keeps its peak, so two in one frame keep the brighter
+			same->peak = std::max({ a_ask.peak, same->light->GetLightRuntimeData().fade, same->age == 0.0f ? same->peak : 0.0f });
+			same->age = 0.0f;
+			same->life = a_ask.life;
+			auto&       was = same->light->GetLightRuntimeData();
+			const float reach = std::max(a_ask.reach, was.radius.x);  // the hotter of the two casts
+			was.diffuse = color;
+			was.radius = { reach, reach, LightWords::kSize };
+			same->light->SetLightAttenuation(reach);
+			if (LightWords::LightLimitFix()) {
+				LightWords::Write(same->light.get(), same->peak, was.radius.x);
+			} else {
+				was.ambient = { color.red * 0.1f, color.green * 0.1f, color.blue * 0.1f };
+			}
+			Dimmer::Play(same->dimmer.get(), LightCurve::GlowKeys(same->peak, a_ask.life));
+			return true;
+		}
+
+		// one light hung on a node. True when a light was hung or renewed
+		bool Hang(RE::NiNode* a_root, const Ask& a_ask)
 		{
 			auto* scene = Scene();
-			if (!a_root || !scene || !(a_peak > 0.0f) || !(a_life > 0.0f)) {
+			if (!a_root || !scene || !(a_ask.peak > 0.0f) || !(a_ask.life > 0.0f)) {
 				return false;
 			}
 			// the clash pass fades it (UpdateLights), and sleeps on otherwise
 			Wake();
-			const float       top = static_cast<float>((std::max)({ a_color.r, a_color.g, a_color.b }));
-			const RE::NiColor color = top > 0.0f ? RE::NiColor{ a_color.r / top, a_color.g / top, a_color.b / top } : RE::NiColor{ 1.0f, 1.0f, 1.0f };
-			if (a_glow) {
-				// renewed in place only while the node still hangs in the tree it was hung in (UpdateLights ends a light whose tree changed)
-				const auto* tree = TopOf(a_root);
-				const auto  same = std::ranges::find_if(gLit, [a_root, tree](const Lit& a_lit) { return a_lit.glow && a_lit.root.get() == a_root && a_lit.top == tree; });
-				if (same != gLit.end() && same->light) {
-					// a renewal not shown yet (age still 0: no fade update since) keeps its peak, so two in one frame keep the brighter
-					same->peak = std::max({ a_peak, same->light->GetLightRuntimeData().fade, same->age == 0.0f ? same->peak : 0.0f });
-					same->age = 0.0f;
-					same->life = a_life;
-					auto&       was = same->light->GetLightRuntimeData();
-					const float reach = std::max(a_reach, was.radius.x);  // the hotter of the two casts
-					was.diffuse = color;
-					was.radius = { reach, reach, LightWords::kSize };
-					same->light->SetLightAttenuation(reach);
-					if (LightWords::LightLimitFix()) {
-						LightWords::Write(same->light.get(), same->peak, was.radius.x);
-					} else {
-						was.ambient = { color.red * 0.1f, color.green * 0.1f, color.blue * 0.1f };
-					}
-					Dimmer::Play(same->dimmer.get(), LightCurve::GlowKeys(same->peak, a_life));
+			if (a_ask.glow) {
+				if (Renew(a_root, a_ask)) {
 					return true;
 				}
 				if (std::ranges::count_if(gLit, [](const Lit& a_lit) { return a_lit.glow; }) >= static_cast<std::ptrdiff_t>(kMostGlows)) {
 					return false;
 				}
 			}
+			const auto color = Full(a_ask.color);
 			if (gLit.size() >= kMostLights) {
 				return false;
 			}
@@ -193,31 +218,31 @@ namespace Crossfire
 			auto& data = light->GetLightRuntimeData();
 			data.diffuse = color;
 			data.fade = 0.0f;
-			data.radius = { a_reach, a_reach, LightWords::kSize };
-			light->SetLightAttenuation(a_reach);
+			data.radius = { a_ask.reach, a_ask.reach, LightWords::kSize };
+			light->SetLightAttenuation(a_ask.reach);
 			if (LightWords::LightLimitFix()) {
-				LightWords::Write(light, a_peak, a_reach);
+				LightWords::Write(light, a_ask.peak, a_ask.reach);
 			} else {
 				data.ambient = { color.red * 0.1f, color.green * 0.1f, color.blue * 0.1f };  // RE::Light's rule: a tenth of the diffuse
 			}
 			// the node (a design's mesh, a hand, a body) may be scaled and the light hangs inside it: its own scale undoes that
-			light->local.translate = {};
-			light->local.scale = 1.0f / a_nodeScale;
+			light->local.translate = a_ask.at;
+			light->local.scale = 1.0f / a_ask.nodeScale;
 			a_root->AttachChild(light, true);
 			RE::NiUpdateData update{};
 			light->Update(update);
-			auto* bs = LightWords::Register(light, !a_glow);
+			auto* bs = LightWords::Register(light, !a_ask.glow);
 			if (!bs) {
 				a_root->DetachChild(light);
 				return false;
 			}
-			if (a_glow) {
-				light->GetLightRuntimeData().fade = a_peak;
+			if (a_ask.glow) {
+				light->GetLightRuntimeData().fade = a_ask.peak;
 			}
-			auto dimmer = Dimmer::Hang(light, a_glow ? LightCurve::GlowKeys(a_peak, a_life) : LightCurve::FlashKeys(a_peak));
+			auto dimmer = Dimmer::Hang(light, a_ask.glow ? LightCurve::GlowKeys(a_ask.peak, a_ask.life) : LightCurve::FlashKeys(a_ask.peak));
 			gLit.push_back({ RE::NiPointer<RE::NiNode>(a_root), RE::NiPointer<RE::NiPointLight>(light), RE::NiPointer<RE::BSLight>(bs), std::move(dimmer),
-				a_peak, 0.0f,
-				a_root->parent != nullptr, a_life, a_glow, a_glow ? TopOf(a_root) : nullptr });
+				a_ask.peak, 0.0f,
+				a_root->parent != nullptr, a_ask.life, a_ask.glow, a_ask.glow ? TopOf(a_root) : nullptr });
 			gLitCount = gLit.size();
 			return true;
 		}
@@ -226,13 +251,13 @@ namespace Crossfire
 	void LightDesign(RE::NiAVObject* a_root, Core::Rgb a_color, float a_scale, float a_percent)
 	{
 		const float scale = std::isfinite(a_scale) && a_scale > 0.0f ? a_scale : 1.0f;
-		Hang(a_root ? a_root->AsNode() : nullptr, a_color, kReach * scale, kFade * a_percent / 100.0f, scale, kLife, false);
+		Hang(a_root ? a_root->AsNode() : nullptr, { .color = a_color, .reach = kReach * scale, .peak = kFade * a_percent / 100.0f, .nodeScale = scale, .life = kLife });
 	}
 
-	bool LightAfterglow(RE::NiNode* a_node, Core::Rgb a_color, float a_reach, float a_fade, float a_seconds)
+	bool LightAfterglow(RE::NiNode* a_node, Core::Rgb a_color, float a_reach, float a_fade, float a_seconds, const RE::NiPoint3& a_at)
 	{
 		const float nodeScale = a_node && std::isfinite(a_node->world.scale) && a_node->world.scale > 0.0f ? a_node->world.scale : 1.0f;
-		return Hang(a_node, a_color, a_reach, a_fade, nodeScale, std::clamp(a_seconds, 0.1f, 10.0f), true);
+		return Hang(a_node, { .color = a_color, .reach = a_reach, .peak = a_fade, .nodeScale = nodeScale, .life = std::clamp(a_seconds, 0.1f, 10.0f), .glow = true, .at = a_at });
 	}
 
 	void UpdateLights(float a_delta)

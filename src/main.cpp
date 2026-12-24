@@ -6,8 +6,8 @@
 // or (at your option) any later version. See LICENSE.txt.
 //
 // Two bars. Casting fills the Surge bar (faster in one school; switching school costs some; it drains a few seconds
-// after your last cast). Casting FAST builds Heat, which cools when you ease off: its stages - Warm, Hot, Overheating -
-// each give your spells a little more power and the lights on your casting hands a little more reach. A full Surge
+// after the last cast). Casting FAST builds Heat, which cools as the casting eases off: its stages - Warm, Hot, Overheating -
+// each give the player's spells a little more power and the lights on the casting hands a little more reach. A full Surge
 // bar goes when Heat lets it (by default only in the sweet spot: too cold does nothing, too hot misfires): a short burst
 // at the top bonus, then a cooldown with slower magicka. It needs no plugin (.esp) and no script, and writes nothing
 // into the save.
@@ -56,7 +56,12 @@
 #include "Plugin.h"
 #include "ClashShared.h"
 #include "EngineFixesCheck.h"
+#include "Faults.h"
 #include "Guarded.h"
+#include "KeyCapture.h"
+#include "LightWords.h"
+#include "LoadSteps.h"
+#include "PluginLog.h"
 #include "Po3Tweaks.h"
 #include "RuntimeGuard.h"
 #include "Translation.h"
@@ -64,6 +69,8 @@
 namespace
 {
 	using Safe::Guarded;
+
+	Faults gMeterFaults, gClashFaults;  // main thread: each pass stands down after three stops in a row (Faults.h)
 
 	// ------------------------------------------------------------------ the player's update, while a pass is awake
 	struct PlayerUpdate
@@ -77,20 +84,34 @@ namespace
 			if (armed == 0) {
 				return;
 			}
-			// the meters asleep on a timer and nothing else: one add and one compare a frame until it is up (ME1)
+			// the meters asleep on a timer and nothing else: one add and one compare a frame until it is up
 			const bool meters = Plugin::MetersDue(armed, a_delta);
 			if (!meters && (armed & ~std::uint32_t{ Plugin::kMetersTimed }) == 0) {
 				return;
 			}
 			const auto start = std::chrono::steady_clock::now();
-			if (meters) {
-				Guarded("the meters", [&] { Plugin::Frame(a_delta); });
+			if (meters && !gMeterFaults.down) {
+				const bool whole = Safe::Guarded("the meters", false, [&] { Plugin::Frame(a_delta); return true; });
+				if (gMeterFaults.Ran(whole)) {
+					SKSE::log::error("the meters: stopped by an error {} frames in a row, off until the next game load", Faults::kInARow);
+					Guarded("the meters let go", [] { Plugin::ReleaseAll(); });
+				}
+			}
+			if (gMeterFaults.down) {
+				Plugin::gArmed.fetch_and(~std::uint32_t{ Plugin::kMetersWoken | Plugin::kMetersRunning | Plugin::kMetersTimed }, std::memory_order_relaxed);
 			}
 			// asked again after the meters: they may have just hung an afterglow, which this pass fades (ClashLights.cpp)
-			if (Crossfire::Awake()) {
+			if (Crossfire::Awake() && !gClashFaults.down) {
 				// the clashes and spell struggles (ClashPass.cpp)
 				const ::FrameCost::Scope cost{ 5, "the clashes and spell struggles" };
-				Guarded("the clashes", [&] { Crossfire::Update(a_delta); });
+				const bool               whole = Safe::Guarded("the clashes", false, [&] { Crossfire::Update(a_delta); return true; });
+				if (gClashFaults.Ran(whole)) {
+					SKSE::log::error("the clashes: stopped by an error {} frames in a row, off until the next game load", Faults::kInARow);
+					Guarded("the clashes let go", [] { Crossfire::Reset(); });
+				}
+			}
+			if (gClashFaults.down) {
+				Plugin::gArmed.fetch_and(~std::uint32_t{ Plugin::kClashesWoken | Plugin::kClashesRunning }, std::memory_order_relaxed);
 			}
 			Plugin::NoteFrameCost(std::chrono::duration<float, std::micro>(std::chrono::steady_clock::now() - start).count());
 		}
@@ -102,11 +123,11 @@ namespace
 		}
 	};
 
-	// ------------------------------------------------------------------ her hands coming out (a spell's draw sends no SKSE draw)
-	// every draw of hers passes PlayerCharacter::DrawWeaponMagicHands (slot 0xA6; the plugin framework's 7a row, proven in Dynamic
+	// ------------------------------------------------------------------ the player's hands coming out (a spell's draw sends no SKSE draw)
+	// every draw of the player's passes PlayerCharacter::DrawWeaponMagicHands (slot 0xA6, proven in Dynamic
 	// Wards): it wakes a sleeping meters' pass, so a hand glow of ours comes with the hands, never up to a second later. Not on VR,
 	// whose slot is not read here: there the pass's own timer (at most a second) brings it
-	struct HerDraw
+	struct HandsDrawn
 	{
 		static void thunk(RE::PlayerCharacter* a_self, bool a_draw)
 		{
@@ -214,7 +235,7 @@ namespace
 
 	// ------------------------------------------------------------------ each art object's model as the game copies it
 	// BGSArtObject::Clone3D (0x40), as Dynamic Wards' CloneHook (hooks there chain: each calls the one before): a new copy of the
-	// casting art in her hands is made at the spells' size before the game shows it, so a spell drawn between two runs of the
+	// casting art in the player's hands is made at the spells' size before the game shows it, so a spell drawn between two runs of the
 	// pass never shows small for a frame
 	struct ArtCopied
 	{
@@ -254,8 +275,21 @@ namespace
 		}
 	};
 
-	// ------------------------------------------------------------------ a loading screen ending
-	// it empties the scene's lists: a light of ours left hanging lights nothing and holds its entry, so each is let go and made again
+	// everything of ours that holds something of the world let go: each projectile, caster, node, light and effect belongs to the world
+	// going away, every meter with them, and the hands' lights go back as they were found
+	void LetTheWorldGo()
+	{
+		gMeterFaults.Reset();
+		gClashFaults.Reset();
+		Crossfire::Reset();
+		Plugin::ReleaseAll();
+		Plugin::ForgetTrueHud();
+		::FrameCost::Reset();  // each pass's worst time, and the whole frame's, starts again with each game
+	}
+
+	// ------------------------------------------------------------------ a loading screen ending, and the main menu
+	// a loading screen empties the scene's lists: a light of ours left hanging lights nothing and holds its entry, so each is let go and
+	// made again. The main menu opens as the game takes its world down, and SKSE sends no word of it
 	class LoadingSink final : public RE::BSTEventSink<RE::MenuOpenCloseEvent>
 	{
 	public:
@@ -266,8 +300,16 @@ namespace
 		}
 		RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* a_event, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override
 		{
-			Guarded("a loading screen", [&] {
-				if (a_event && !a_event->opening && std::string_view(a_event->menuName.c_str()) == RE::LoadingMenu::MENU_NAME) {
+			Guarded("a loading screen or the main menu", [&] {
+				const std::string_view menu(a_event ? a_event->menuName.c_str() : "");
+				if (a_event && a_event->opening && menu == RE::MainMenu::MENU_NAME) {
+					// menus open on the main thread, where all of it is held; no pass runs at the main menu, so none can be handed the work
+					if (Crossfire::OnMainThread()) {
+						LetTheWorldGo();
+						LightWords::ForgetMaster();
+					}
+				}
+				if (a_event && !a_event->opening && menu == RE::LoadingMenu::MENU_NAME) {
 					Crossfire::NextPass([] {
 						Guarded("a loading screen ended", [] {
 							Plugin::RenewHandGlow();
@@ -337,7 +379,7 @@ namespace
 		}
 	};
 
-	// ------------------------------------------------------------------ her hand beginning or firing a spell (SKSE's own event)
+	// ------------------------------------------------------------------ the player's hand beginning or firing a spell (SKSE's own event)
 	// the earliest word of a cast, a held spell's too: it wakes the meters' pass. A sink only notes (it may be an animation thread)
 	class ActionSink final : public RE::BSTEventSink<SKSE::ActionEvent>
 	{
@@ -377,6 +419,8 @@ namespace
 		{
 			if (a_event && a_event->actor && a_event->newState.get() == RE::ACTOR_COMBAT_STATE::kNone) {
 				Guarded("an actor leaving combat", [&] { Plugin::NoteActorLeft(a_event->actor->GetFormID()); });
+			} else if (a_event && Crossfire::ClashesOn()) {
+				Crossfire::Wake();  // two whose spells passed through each other may be enemies now, with no new projectile to say so
 			}
 			return RE::BSEventNotifyControl::kContinue;
 		}
@@ -403,7 +447,31 @@ namespace
 	// Any key: keyboard keys by their DirectInput scan code, mouse buttons from 256, gamepad buttons 266-281 (the
 	// numbering SKSE plugins share - SettingsText::GamepadCode). While the menu waits for a key ("Set the key"), the next key pressed becomes it
 	// (Esc cancels); otherwise the set key starts Surge when the meter is ready.
-	std::atomic<bool> gCapture{ false };
+	KeyCapture gCapture;
+
+	[[nodiscard]] std::int64_t NowMs() noexcept
+	{
+		return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+	}
+
+	// the player could cast now: the game's own controls are the player's, and its fighting ones are on. In a dialogue, a scene or any
+	// menu that takes the controls the game has put another context on top, or switched those off
+	[[nodiscard]] bool CouldCast(const RE::ControlMap* a_controls)
+	{
+		if (!a_controls) {
+			return true;
+		}
+		const auto& c = a_controls->GetRuntimeData();
+		if (c.textEntryCount > 0 || !a_controls->IsFightingControlsEnabled()) {
+			return false;
+		}
+		if (c.contextPriorityStack.empty()) {
+			return true;
+		}
+		// play itself, or a follower waiting for an order (one number further on 1.6, which put the Creation Club's menu before it)
+		const auto top = static_cast<std::uint32_t>(c.contextPriorityStack.back());
+		return top == RE::UserEvents::INPUT_CONTEXT_ID::kGameplay || top == (REL::Module::IsAE() ? 17u : 16u);
+	}
 
 	int CodeOf(const RE::ButtonEvent& a_button)
 	{
@@ -454,13 +522,19 @@ namespace
 			if (code < 0) {
 				return;
 			}
-			if (a_button.IsDown() && gCapture.exchange(false)) {
-				if (code != 1) {  // Esc cancels
+			if (a_button.IsDown()) {
+				switch (gCapture.Press(code, NowMs())) {
+				case KeyCapture::Result::kTaken:
 					Plugin::ApplySetting("SurgeKey", code);
 					Plugin::SaveSettings();
 					SKSE::log::info("Surge key set: {} ({})", Plugin::SettingsText::KeyName(code), code);
+					return;
+				case KeyCapture::Result::kCancelled:
+				case KeyCapture::Result::kPassed:
+					return;
+				case KeyCapture::Result::kNotWaiting:
+					break;
 				}
-				return;
 			}
 			// a release always lets go, whatever the settings say now, so the focus gate cannot stay held
 			if (a_button.IsUp()) {
@@ -470,12 +544,13 @@ namespace
 				}
 				return;
 			}
+			const auto s = Plugin::Config();
+			if (!s.enabled || s.tuning.mode != Heat::SurgeMode::kKey || code != s.surgeKey) {
+				return;
+			}
 			// a press in a pausing menu (the console, the map) would fire Surge as the menu closes, and one in a text box is typing
-			auto*       ui = RE::UI::GetSingleton();
-			const auto* controls = RE::ControlMap::GetSingleton();
-			const auto  s = Plugin::Config();
-			if (!ui || ui->GameIsPaused() || (controls && controls->GetRuntimeData().textEntryCount > 0) || !s.enabled ||
-				s.tuning.mode != Heat::SurgeMode::kKey || code != s.surgeKey) {
+			auto* ui = RE::UI::GetSingleton();
+			if (!ui || ui->GameIsPaused() || !CouldCast(RE::ControlMap::GetSingleton())) {
 				return;
 			}
 			held = code;
@@ -483,6 +558,18 @@ namespace
 			Plugin::PressSurgeKey();
 		}
 	};
+
+	// an impact the game has just added, told to what listens: the marks only while they are open (Overheating or Surge, marks on), the
+	// ground clash only while any of its switches is on
+	void Landed(RE::Projectile* a_projectile, RE::Projectile::ImpactData* a_impact)
+	{
+		if (a_impact && Plugin::MarksOpen()) {
+			Guarded("an impact", [&] { Plugin::NoteImpact(a_projectile, a_impact); });
+		}
+		if (a_impact && Crossfire::GroundOn()) {
+			Guarded("a ground hit", [&] { Crossfire::NoteGroundHit(a_projectile, a_impact); });
+		}
+	}
 
 	// a spray's hits (FlameProjectile::AddImpact, vfunc 0xBD): while it is locked in a struggle, a hit past the meeting point
 	// is dropped - the foe's spray stops where the two meet. The slot returns the impact it added, or null, and the game's caller
@@ -501,14 +588,7 @@ namespace
 				return nullptr;
 			}
 			auto* impact = func(a_this, a_ref, a_at, a_velocity, a_collidable, a_arg6, a_arg7);
-			// the marks hear an impact only while they are open (Overheating or Surge, marks on)
-			if (impact && Plugin::MarksOpen()) {
-				Guarded("an impact", [&] { Plugin::NoteImpact(a_this, impact); });
-			}
-			// the ground clash: only while any of its switches is on
-			if (impact && Crossfire::GroundOn()) {
-				Guarded("a ground hit", [&] { Crossfire::NoteGroundHit(a_this, impact); });
-			}
+			Landed(a_this, impact);
 			return impact;
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -522,14 +602,7 @@ namespace
 			std::int32_t a_arg6, std::uint32_t a_arg7)
 		{
 			auto* impact = func(a_this, a_ref, a_at, a_velocity, a_collidable, a_arg6, a_arg7);
-			// the marks hear an impact only while they are open (Overheating or Surge, marks on)
-			if (impact && Plugin::MarksOpen()) {
-				Guarded("an impact", [&] { Plugin::NoteImpact(a_this, impact); });
-			}
-			// the ground clash: only while any of its switches is on
-			if (impact && Crossfire::GroundOn()) {
-				Guarded("a ground hit", [&] { Crossfire::NoteGroundHit(a_this, impact); });
-			}
+			Landed(a_this, impact);
 			return impact;
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -551,7 +624,7 @@ namespace
 			if (Crossfire::ClashesOn()) {
 				Crossfire::Wake();
 			}
-			// her spells grow: hers are noted here, so the pass never walks every projectile in the world for them
+			// the player's spells grow: theirs are noted here, so the pass never walks every projectile in the world for them
 			if (Plugin::NotingSpells()) {
 				Guarded("a projectile loaded", [&] { Plugin::NoteProjectileLoaded(a_this); });
 			}
@@ -573,13 +646,13 @@ namespace
 	}
 
 	// a concentration spray hurts what its target pick finds (FlameProjectile::RunTargetPick, vfunc 0xB7; measured in
-	// Crossfire: its damage does not come through AddImpact). While the spray is locked the only thing past the meeting point
-	// is the other caster, so a locked spray picks no target at all
+	// Crossfire: its damage does not come through AddImpact). A locked spray with nobody in it could only pick the other caster, past the
+	// meeting point, so it picks nobody; with someone standing in it the game picks as ever
 	struct FlameTargetPick
 	{
 		static bool thunk(RE::FlameProjectile* a_this)
 		{
-			return Crossfire::Struggles::Cutting() && Guarded("a spray's target pick", false, [&] { return Crossfire::Struggles::FlameLocked(a_this); }) ? false : func(a_this);
+			return Crossfire::Struggles::Cutting() && Guarded("a spray's target pick", false, [&] { return Crossfire::Struggles::FlamePicksNone(a_this); }) ? false : func(a_this);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
@@ -597,83 +670,163 @@ namespace
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
 
-	void OnDataLoaded()
+	// ------------------------------------------------------------------ a record made in play deleted (a spell of the player's own making)
+	class FormSink final : public RE::BSTEventSink<RE::TESFormDeleteEvent>
 	{
-		// powerofthree's Tweaks keeps the editor IDs the clash designs read: judged once, a log line when it does not (no box)
-		Po3Tweaks::Judge(Plugin::SettingsText::kAdvancedTitle);
-		Plugin::ReadLighting();
-		Plugin::FindHandLightOwners();
-		// optional models: a scan that fails leaves them missing (asked for again later) and never stops the rest of data load
-		Guarded("the effect models looked for", [] { Plugin::FindEffectModels(); });
-		Plugin::LoadSettings();
-		PlayerUpdate::Install();
-		HerDraw::Install();
-		// the value modifiers, then the rest of "All harmful spell effects": fear, frenzy, calm, paralysis, stagger, disarm, turn
-		// undead, banish. A fear spell's level cap is checked before this, so the bonus never raises it (measured in game)
-		InstallPerksAdjusted<RE::ValueModifierEffect, RE::DualValueModifierEffect, RE::AbsorbEffect, RE::AccumulatingValueModifierEffect,
-			RE::PeakValueModifierEffect, RE::TargetValueModifierEffect, RE::DemoralizeEffect, RE::FrenzyEffect, RE::CalmEffect,
-			RE::ParalysisEffect, RE::StaggerEffect, RE::DisarmEffect, RE::TurnUndeadEffect, RE::BanishEffect>();
-		Made<RE::Explosion>::Install();
-		Made<RE::Hazard>::Install();
-		ArtStarted::Install();
-		ArtCopied::Install();
-		InstallProjectiles<RE::MissileProjectile, RE::ArrowProjectile, RE::ConeProjectile, RE::BeamProjectile, RE::BarrierProjectile, RE::GrenadeProjectile>();
-		Loaded<RE::FlameProjectile>::Install();  // its impacts are FlameAddImpact's, below
-		if (auto* holder = RE::ScriptEventSourceHolder::GetSingleton()) {
+	public:
+		static FormSink* Get()
+		{
+			static FormSink sink;
+			return &sink;
+		}
+		RE::BSEventNotifyControl ProcessEvent(const RE::TESFormDeleteEvent* a_event, RE::BSTEventSource<RE::TESFormDeleteEvent>*) override
+		{
+			if (a_event) {
+				Crossfire::FormGone(a_event->formID);
+			}
+			return RE::BSEventNotifyControl::kContinue;
+		}
+	};
+
+	template <class Event, class Sink>
+	[[nodiscard]] bool Listen(RE::BSTEventSource<Event>* a_source, Sink* a_sink)
+	{
+		if (a_source) {
+			a_source->AddEventSink(a_sink);
+		}
+		return a_source != nullptr;
+	}
+
+	// the game's and SKSE's own events; one whose source is missing is named, and the rest are still heard
+	void ListenToEvents()
+	{
+		auto* holder = RE::ScriptEventSourceHolder::GetSingleton();
+		auto* ui = RE::UI::GetSingleton();
+		if (holder) {
 			holder->AddEventSink<RE::TESSpellCastEvent>(CastSink::Get());
 			holder->AddEventSink<RE::TESHitEvent>(HitSink::Get());
 			holder->AddEventSink<RE::TESMagicWardHitEvent>(WardHitSink::Get());
 			holder->AddEventSink<RE::TESCombatEvent>(CombatSink::Get());
 			holder->AddEventSink<RE::TESDeathEvent>(DeathSink::Get());
+			holder->AddEventSink<RE::TESFormDeleteEvent>(FormSink::Get());
 		}
-		if (auto* actions = SKSE::GetActionEventSource()) {
-			actions->AddEventSink(ActionSink::Get());
-		}
-		if (auto* input = RE::BSInputDeviceManager::GetSingleton()) {
-			input->AddEventSink(InputSink::Get());
-		}
-		if (auto* nodes = SKSE::GetNiNodeUpdateEventSource()) {
-			nodes->AddEventSink(NodeSink::Get());
-		}
-		if (auto* ui = RE::UI::GetSingleton()) {
+		if (ui) {
 			ui->AddEventSink<RE::MenuOpenCloseEvent>(LoadingSink::Get());
 		}
-		SKSE::log::info("hooked the player update, each effect as it lands, each explosion / hazard as it is made, each art effect as it starts, each art model as it is copied, each projectile as it loads and hits; listening for spell casts, the player's hits, leaving combat, deaths, the player's 3D rebuilt and the Surge key");
-		// the clashes and spell struggles
-		Crossfire::LoadSettings();
-		Plugin::FinishVisualPreset();
-		Crossfire::Survey();
-		Crossfire::FindFearSpell();
-		Crossfire::FindStandInBursts();
-		Crossfire::FindClashArt();
+		auto*                                  input = RE::BSInputDeviceManager::GetSingleton();
+		const std::array<LoadSteps::Source, 5> kSources{ {
+			{ "the game's script events (casts, hits, wards, combat, deaths, deleted forms)", holder != nullptr },
+			{ "SKSE's spell actions", Listen(SKSE::GetActionEventSource(), ActionSink::Get()) },
+			{ "the game's input (the Surge key)", Listen<RE::InputEvent*>(input, InputSink::Get()) },
+			{ "SKSE's rebuilt player model", Listen(SKSE::GetNiNodeUpdateEventSource(), NodeSink::Get()) },
+			{ "the game's menus (loading screens)", ui != nullptr },
+		} };
+		const auto                             heard = LoadSteps::Heard(kSources, [](const char* a_name) { SKSE::log::error("not heard: {}; what needs it stays off", a_name); });
+		SKSE::log::info("listening to {} of {} event sources", heard, kSources.size());
+	}
+
+	void HookEffects()
+	{
+		// the value modifiers, then the rest of "All harmful spell effects": fear, frenzy, calm, paralysis, stagger, disarm, turn
+		// undead, banish. A fear spell's level cap is checked before this, so the bonus never raises it (measured in game)
+		InstallPerksAdjusted<RE::ValueModifierEffect, RE::DualValueModifierEffect, RE::AbsorbEffect, RE::AccumulatingValueModifierEffect,
+			RE::PeakValueModifierEffect, RE::TargetValueModifierEffect, RE::DemoralizeEffect, RE::FrenzyEffect, RE::CalmEffect,
+			RE::ParalysisEffect, RE::StaggerEffect, RE::DisarmEffect, RE::TurnUndeadEffect, RE::BanishEffect>();
+	}
+
+	void HookProjectiles()
+	{
+		InstallProjectiles<RE::MissileProjectile, RE::ArrowProjectile, RE::ConeProjectile, RE::BeamProjectile, RE::BarrierProjectile, RE::GrenadeProjectile>();
+		Loaded<RE::FlameProjectile>::Install();  // its impacts are FlameAddImpact's
 		REL::Relocation<std::uintptr_t> flame{ RE::FlameProjectile::VTABLE[0] };
 		FlameAddImpact::func = flame.write_vfunc(REL::Relocate(0xBD, 0xBD, 0xBE), FlameAddImpact::thunk);    // SE/AE 0xBD, VR 0xBE
 		FlameTargetPick::func = flame.write_vfunc(REL::Relocate(0xB7, 0xB7, 0xB8), FlameTargetPick::thunk);  // SE/AE 0xB7, VR 0xB8
 		REL::Relocation<std::uintptr_t> beam{ RE::BeamProjectile::VTABLE[0] };
 		BeamTargetPick::func = beam.write_vfunc(REL::Relocate(0xB7, 0xB7, 0xB8), BeamTargetPick::thunk);
-		SKSE::log::info("{}", Translation::Load("Crossfire"));
+	}
+
+	// in this order: what a hook reads is there before the hook is. One part that throws is logged by its name and the rest still run
+	constexpr LoadSteps::Step kDataLoad[]{
+		// powerofthree's Tweaks keeps the editor IDs the clash designs read: judged once, a log line when it does not (no box)
+		{ "powerofthree's Tweaks looked for", [] { Po3Tweaks::Judge(Plugin::SettingsText::kAdvancedTitle); } },
+		{ "the lighting read", [] { Plugin::ReadLighting(); } },
+		{ "Illuminated and RELight looked for", [] { Plugin::FindHandLightOwners(); } },
+		{ "the effect models looked for", [] { Plugin::FindEffectModels(); } },
+		{ "the settings read", [] { Plugin::LoadSettings(); } },
+		{ "the clash settings read", [] { Crossfire::LoadSettings(); } },
+		{ "the projectiles counted", [] { Crossfire::Survey(); } },
+		{ "the fear spell looked for", [] { Crossfire::FindFearSpell(); } },
+		{ "the stand-in bursts looked for", [] { Crossfire::FindStandInBursts(); } },
+		{ "the clash designs looked for", [] { Crossfire::FindClashArt(); } },
+		{ "the player's update hooked", [] { PlayerUpdate::Install(); } },
+		{ "the player's hands hooked", [] { HandsDrawn::Install(); } },
+		{ "the harmful effects hooked", HookEffects },
+		{ "explosions and hazards hooked", [] { Made<RE::Explosion>::Install(); Made<RE::Hazard>::Install(); } },
+		{ "art effects hooked", [] { ArtStarted::Install(); ArtCopied::Install(); } },
+		{ "projectiles hooked", HookProjectiles },
+		{ "the events listened to", ListenToEvents },
+		{ "the translation read", [] { SKSE::log::info("{}", Translation::Load("Crossfire")); } },
+	};
+	static_assert(LoadSteps::Whole(kDataLoad), "a data load step without a name or without its work");
+
+	void OnDataLoaded()
+	{
+		LoadSteps::Run(kDataLoad, [](const char* a_name, void (*a_run)()) { Guarded(a_name, a_run); });
 		// the page names are translated on the main thread, which runs no task during data load: never waited for here
-		Translation::WhenReady([] {
-			Guarded("the menu pages", [] {
-				Plugin::RegisterMenu();
-				Crossfire::RegisterMenu();  // its two pages in Crossfire's section
+		Guarded("the menu pages asked for", [] {
+			Translation::WhenReady([] {
+				// in the order a player reads them: Settings, Clashes, Spell struggles, Debug
+				Guarded("the Settings page added", [] { Plugin::RegisterMenu(); });
+				Guarded("the clash pages added", [] { Crossfire::RegisterMenu(); });
+				Guarded("the Debug page added", [] { Plugin::RegisterDebugPage(); });
 			});
 		});
+	}
+
+	// each of SKSE's messages under a name of its own, so an error at one never hides one at another
+	[[nodiscard]] constexpr const char* MessageName(std::uint32_t a_type) noexcept
+	{
+		switch (a_type) {
+		case SKSE::MessagingInterface::kPostLoad:
+			return "SKSE's post-load message";
+		case SKSE::MessagingInterface::kPostPostLoad:
+			return "SKSE's post-post-load message";
+		case SKSE::MessagingInterface::kDataLoaded:
+			return "SKSE's data-loaded message";
+		case SKSE::MessagingInterface::kPreLoadGame:
+			return "SKSE's message before a save loads";
+		case SKSE::MessagingInterface::kPostLoadGame:
+			return "SKSE's message after a save loaded";
+		case SKSE::MessagingInterface::kNewGame:
+			return "SKSE's new-game message";
+		default:
+			return "SKSE's message";
+		}
 	}
 }
 
 namespace Plugin
 {
-	void CaptureKey(bool a_on) { gCapture = a_on; }
-	bool CapturingKey() { return gCapture.load(); }
+	void CaptureKey(bool a_on)
+	{
+		if (a_on) {
+			gCapture.Begin(NowMs());
+		} else {
+			gCapture.End();
+		}
+	}
+	bool CapturingKey() { return gCapture.Drawn(NowMs()); }
 }
 
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	// no trampoline: every hook is a vtable slot; a call hook would ask SKSE for its 14 bytes here (trampoline check.py counts them)
-	SKSE::Init(a_skse);
+	SKSE::InitInfo info{};
+	info.log = false;  // PluginLog opens it, where it is wanted
+	SKSE::Init(a_skse, info);
+	PluginLog::Open();
 	// the wrong game: loaded but idle - a false here makes SKSE add its own "exit game?" box over the guard's
-	if (!RuntimeGuard::RightGame("Crossfire", "Crossfire", "Crossfire - VR")) {
+	if (!RuntimeGuard::RightGame("Crossfire", "Crossfire - Spell Clashes and Heat", "Crossfire - Spell Clashes and Heat - VR")) {
 		return true;
 	}
 	SKSE::log::info("Crossfire {} loading", SKSE::PluginDeclaration::GetSingleton()->GetVersion().string());
@@ -681,18 +834,18 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 		if (!a_msg) {
 			return;
 		}
-		Guarded("SKSE's message", [&] {
+		Guarded(MessageName(a_msg->type), [&] {
 			switch (a_msg->type) {
 			case SKSE::MessagingInterface::kPostLoad:
 				EngineFixesCheck::Judge("Crossfire");
-				Crossfire::FindTdm();
-				Plugin::FindTrueHud();
-				Plugin::RegisterArcBar();  // Reticle Arcs takes add-on bars now or never
+				Guarded("True Directional Movement looked for", [] { Crossfire::FindTdm(); });
+				Guarded("TrueHUD looked for", [] { Plugin::FindTrueHud(); });
+				Guarded("the Reticle Arcs bars offered", [] { Plugin::RegisterArcBar(); });  // Reticle Arcs takes add-on bars now or never
 				break;
 			case SKSE::MessagingInterface::kPostPostLoad:
 				// devbench sets its interface up in its own kPostLoad, and Crossfire.dll loads before it: ask once every plugin has had its
-				Plugin::OfferToDevBench();
-				Crossfire::OfferToDevBench();
+				Guarded("DevBench offered the meters", [] { Plugin::OfferToDevBench(); });
+				Guarded("DevBench offered the clashes", [] { Crossfire::OfferToDevBench(); });
 				break;
 			case SKSE::MessagingInterface::kDataLoaded:
 				OnDataLoaded();
@@ -700,17 +853,14 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 			case SKSE::MessagingInterface::kPreLoadGame:
 			case SKSE::MessagingInterface::kPostLoadGame:
 			case SKSE::MessagingInterface::kNewGame:
-				Crossfire::Reset();  // every projectile and caster handle belongs to the world going away
+				if (a_msg->type == SKSE::MessagingInterface::kPostLoadGame) {
+					Crossfire::Reset();  // what was seen of the projectiles while the save was read
+				} else {
+					LetTheWorldGo();
+				}
 				// each pass runs once after a load (the bars take their place), then sleeps until something happens
 				Crossfire::Wake();
 				Plugin::WakeMeters();
-				if (a_msg->type == SKSE::MessagingInterface::kPostLoadGame) {
-					break;
-				}
-				// every meter belongs to the world going away; hand lights go back as they were found
-				Plugin::ReleaseAll();
-				Plugin::ForgetTrueHud();
-				::FrameCost::Reset();  // each pass's worst time, and the whole frame's, starts again with each game
 				break;
 			default:
 				break;

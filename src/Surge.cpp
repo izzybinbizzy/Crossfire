@@ -29,8 +29,10 @@
 // is taken as the new base, and a node or controller no longer ours is put back as it was found.
 
 #include "ClashShared.h"
+#include "Kept.h"
 #include "Surge.h"
 #include "Plugin.h"
+#include "Wait.h"
 
 #include <chrono>
 #include <array>
@@ -41,11 +43,11 @@ namespace Plugin
 {
 	namespace
 	{
-		constexpr std::uint32_t kKeepFrames = 2;  // a node or controller not seen for this many frames is put back
+		constexpr std::uint32_t kKeepFrames = 2;  // a node or controller not met in this pass or the last is put back (which pass, not how long)
 		constexpr float         kEaseRate = 6.0f;
 		constexpr float         kWildEaseRate = 8.0f;
 		constexpr std::size_t   kMostSpawned = 32;
-		constexpr std::uint32_t kWait3D = 120;      // frames an explosion or hazard may take to get its model
+		constexpr std::size_t   kMostGrown = 64;    // the player's spells in flight grown in a frame
 		constexpr float         kSparkGap = 0.3f;   // a hand spits sparks at most this often, seconds
 		constexpr float         kFlareLife = 1.0f;  // how long the game keeps each effect: past its last particle
 		constexpr float         kSparkLife = 0.8f;
@@ -100,13 +102,13 @@ namespace Plugin
 			float               size{ 1.0f };
 			bool                hazard{ false };
 			bool                owned{ false };  // read as the player's
-			std::uint32_t       waited{ 0 };     // frames without its model
+			Wait                wait{};          // for its model
 		};
 
-		std::unordered_map<RE::NiAVObject*, Grown>      gNodes;
-		std::unordered_map<RE::NiTimeController*, Sped> gControllers;
-		std::uint32_t                                   gFrame = 1;
-		float                                           gPower = 1.0f;  // eased
+		auto&         gNodes = Kept::Make<std::unordered_map<RE::NiAVObject*, Grown>>();
+		auto&         gControllers = Kept::Make<std::unordered_map<RE::NiTimeController*, Sped>>();
+		std::uint32_t gFrame = 1;
+		float         gPower = 1.0f;  // eased
 		// the growth's target last frame, and a timed sleep just ended (main thread)
 		float        gTarget = 1.0f;
 		bool         gSnap = false;
@@ -124,7 +126,7 @@ namespace Plugin
 		std::mutex              gNoteLock;
 		std::vector<NotedSpawn> gNoted;
 		std::vector<Spawned>    gSpawned;            // main thread
-		std::atomic<float>      gImpactNow{ 1.0f };  // the size an explosion or hazard of hers made now takes (Surge::ImpactSize)
+		std::atomic<float>      gImpactNow{ 1.0f };  // the size an explosion or hazard of the player's made now takes (Surge::ImpactSize)
 
 		float                      gSparkAt[2]{ -10.0f, -10.0f };  // when each hand last spat sparks
 		std::uint32_t              gSparkTick[2]{ 0, 0 };          // the red zone's step each hand last looked at
@@ -173,7 +175,7 @@ namespace Plugin
 			float                           until{ 0.0f };
 			RE::NiPointer<RE::NiAVObject>   follow;  // a hit target's node it rides with instead of a hand
 		};
-		std::vector<Riding> gRiding;  // main thread
+		auto& gRiding = Kept::Make<std::vector<Riding>>();  // main thread
 
 		[[nodiscard]] bool Finite(const RE::NiPoint3& a_p) { return std::isfinite(a_p.x) && std::isfinite(a_p.y) && std::isfinite(a_p.z); }
 
@@ -190,23 +192,32 @@ namespace Plugin
 			return caster->GetMagicNode();
 		}
 
-		// one of our effects played once where a hand is, at a_scale, as the game plays an impact, then kept on the hand (unless
-		// a_rides is false: it stays where it rose) and tinted with a_color (the spell's, when given) once its mesh is in
-		bool PlayAt(RE::PlayerCharacter* a_player, std::size_t a_hand, const RE::NiAVObject* a_at, Effect a_effect, std::size_t a_look, float a_scale,
-			float a_life, std::optional<Crossfire::Core::Rgb> a_color, RE::NiAVObject* a_follow = nullptr, bool a_rides = true)
+		// one of our effects as it is to play
+		struct Showing
 		{
-			const auto& model = gModels[a_effect][a_look];
+			Effect                              effect{};
+			std::size_t                         look{ 0 };
+			float                               scale{ 1.0f }, life{ 1.0f };
+			std::optional<Crossfire::Core::Rgb> color{};            // the spell's, taken once its mesh is in
+			RE::NiAVObject*                     follow{ nullptr };  // a hit target's node it rides with instead of the hand
+			bool                                rides{ true };      // false: it stays where it rose
+		};
+
+		// an effect played once where a hand is, as the game plays an impact, then kept on what it rides with. False: nothing was played
+		bool PlayAt(RE::PlayerCharacter* a_player, std::size_t a_hand, const RE::NiAVObject* a_at, const Showing& a_what)
+		{
+			const auto& model = gModels[a_what.effect][a_what.look];
 			auto*       cell = a_player->GetParentCell();
 			const auto& at = a_at->world.translate;
 			if (model.empty() || !cell || !Finite(at)) {
 				return false;
 			}
-			auto* shown = RE::BSTempEffectParticle::Spawn(cell, a_life, model.c_str(), RE::NiPoint3{}, at, a_scale, kSpawnFlags, nullptr);
-			if (shown && a_color) {
-				Crossfire::TintArt(shown, *a_color);
+			auto* shown = RE::BSTempEffectParticle::Spawn(cell, a_what.life, model.c_str(), RE::NiPoint3{}, at, a_what.scale, kSpawnFlags, nullptr);
+			if (shown && a_what.color) {
+				Crossfire::TintArt(shown, *a_what.color);
 			}
-			if (shown && a_rides && gRiding.size() < 32) {
-				gRiding.push_back({ RE::NiPointer<RE::BSTempEffect>(shown), a_hand, gTime + a_life, RE::NiPointer<RE::NiAVObject>(a_follow) });
+			if (shown && a_what.rides && gRiding.size() < 32) {
+				gRiding.push_back({ RE::NiPointer<RE::BSTempEffect>(shown), a_hand, gTime + a_what.life, RE::NiPointer<RE::NiAVObject>(a_what.follow) });
 			}
 			return shown != nullptr;
 		}
@@ -252,23 +263,23 @@ namespace Plugin
 			RE::FormID target{ 0 };
 			float      at{ 0.0f };
 		};
-		std::vector<Lingering>     gLingering;  // main thread
+		auto&                      gLingering = Kept::Make<std::vector<Lingering>>();  // main thread
 		std::vector<RecentHit>     gRecentHits;
 		RE::FormID                 gCasting[2]{ 0, 0 };  // each hand's spell being cast last frame, by form id (a spell made in play can go)
 		std::mutex                 gHitLock;
 		std::vector<NotedHit>      gNotedHits;  // from the hit event, any thread
 		std::atomic<std::uint32_t> gEmbers{ 0 }, gAfterglows{ 0 }, gHitGlows{ 0 }, gSmoulders{ 0 };
 
-		// 0 at a_from, 1 at a full Heat bar
-		[[nodiscard]] float HeatShare(float a_heat, float a_from) noexcept
+		// Surge::Lingers from one of the Heat bar's stages up, as the bar shows it
+		[[nodiscard]] float LingersNow(Heat::Meter::State a_state, float a_heat, float a_from) noexcept
 		{
-			return a_from < Heat::kFull ? std::clamp((a_heat - a_from) / (Heat::kFull - a_from), 0.0f, 1.0f) : 0.0f;
+			return Surge::Lingers(a_state == Heat::Meter::State::kSurge ? Surge::Phase::kSurge : Surge::Phase::kBuilding, a_heat / Heat::kFull, a_from / Heat::kFull);
 		}
 
 		// a hand's cast just ended: from Hot up its embers keep falling and its light fades out
-		void CastEnded(RE::PlayerCharacter* a_player, std::size_t a_hand, const RE::MagicItem* a_spell, float a_heat, const Settings& a_s)
+		void CastEnded(RE::PlayerCharacter* a_player, std::size_t a_hand, const RE::MagicItem* a_spell, const MeterView& a_v, const Settings& a_s)
 		{
-			const float k = HeatShare(a_heat, Heat::ThresholdsOf(a_s.tuning)[1]);  // from Hot, as the stage shown reads it
+			const float k = LingersNow(a_v.state, a_v.heat, Heat::ThresholdsOf(a_s.tuning)[1]);  // from Hot, as the stage shown reads it
 			if (k <= 0.0f) {
 				return;
 			}
@@ -284,8 +295,8 @@ namespace Plugin
 			}
 			// on the third-person hand in both views: the caster's own node is the first-person one in first person
 			if (a_s.handAfterglow) {
-				if (auto* node = HandLightNode(a_player, a_hand)) {
-					if (Crossfire::LightAfterglow(node, sl.color, 180.0f + 120.0f * k, 0.8f + 0.8f * k, 0.8f + 1.4f * k)) {
+				if (const auto spot = HandLightSpot(a_player, a_hand); spot.node) {
+					if (Crossfire::LightAfterglow(spot.node, sl.color, 180.0f + 120.0f * k, 0.8f + 0.8f * k, 0.8f + 1.4f * k, spot.at)) {
 						++gAfterglows;
 					}
 				}
@@ -321,7 +332,13 @@ namespace Plugin
 				auto*       target = RE::TESForm::LookupByID<RE::Actor>(h.target);
 				const auto* spell = RE::TESForm::LookupByID<RE::MagicItem>(h.source);
 				auto*       root = target ? target->Get3D() : nullptr;
-				if (!spell || !root || target->IsDead()) {
+				if (!Counted(spell) || !root || target->IsDead()) {
+					continue;
+				}
+				// an afterglow and a smoulder are a harmful spell's, on someone who is no friend: a heal cast on a follower leaves neither
+				const auto* effect = MainEffect(spell);
+				auto*       player = RE::PlayerCharacter::GetSingleton();
+				if (!effect || !(effect->IsHostile() || effect->IsDetrimental()) || !player || !target->IsHostileToActor(player)) {
 					continue;
 				}
 				auto* at = root->GetObjectByName(chest);
@@ -355,7 +372,7 @@ namespace Plugin
 				l.next = gTime + kEmberGap;
 				const bool            hand = !l.on;
 				const RE::NiAVObject* at = hand ? HandNode(a_player, l.hand) : l.on.get();
-				if (at && PlayAt(a_player, hand ? l.hand : 0, at, kSparks, l.look, l.scale, kSparkLife, l.color, hand ? nullptr : l.on.get())) {
+				if (at && PlayAt(a_player, hand ? l.hand : 0, at, { .effect = kSparks, .look = l.look, .scale = l.scale, .life = kSparkLife, .color = l.color, .follow = l.on.get() })) {
 					++(hand ? gEmbers : gSmoulders);
 				}
 				return false;
@@ -473,14 +490,14 @@ namespace Plugin
 			});
 		}
 
-		// her hit art in the scene, sped at its 1 % step (SpeedHits): found once, held while it hangs there
+		// the player's hit art in the scene, sped at its 1 % step (SpeedHits): found once, held while it hangs there
 		struct HitRoot
 		{
 			RE::NiPointer<RE::NiAVObject> root;
 			int                           speedStep{ -1 };
 		};
 		constexpr std::size_t kMostHitRoots = 32;
-		std::vector<HitRoot>  gHitRoots;  // main thread
+		auto&                 gHitRoots = Kept::Make<std::vector<HitRoot>>();  // main thread
 
 		// the model already holds this size, speed and showing, to 1 % (Surge::SizeStep): nothing is written or walked, it is only
 		// kept from being put back (its controllers stay held with it, PutBack)
@@ -570,17 +587,17 @@ namespace Plugin
 		}
 
 		// the player's spell projectiles this frame (PlayerSpellsNow); the lists are kept from frame to frame so a frame allocates nothing
-		std::vector<RE::NiPointer<RE::Projectile>> gSpellProjectiles;  // let go at the end of every frame (ReleaseSpellsNow)
-		std::uint32_t                              gSpellsFrame{ 0 };  // the frame they were gathered in; 0: none
-		constexpr std::size_t                      kMostSpells = 128;  // the player's own; more is a modded storm, not a look
-		// her spell projectiles as their 3D loads (main.cpp's Load3D hook, any thread): form ids only, never a handle made there
+		auto&                 gSpellProjectiles = Kept::Make<std::vector<RE::NiPointer<RE::Projectile>>>();  // let go at the end of every frame (ReleaseSpellsNow)
+		std::uint32_t         gSpellsFrame{ 0 };                                                             // the frame they were gathered in; 0: none
+		constexpr std::size_t kMostSpells = 128;                                                             // the player's own; more is a modded storm, not a look
+		// the player's spell projectiles as their 3D loads (main.cpp's Load3D hook, any thread): form ids only, never a handle made there
 		std::mutex                 gSpellLock;
 		std::vector<RE::FormID>    gNotedSpells;  // gSpellLock
 		std::vector<RE::FormID>    gMySpells;     // main thread: the noted ones still flying
 		std::atomic<bool>          gNoteSpells{ false };
-		std::atomic<std::uint32_t> gMyNative{ 0 };  // her handle, for the hook's thread
+		std::atomic<std::uint32_t> gMyNative{ 0 };  // the player's handle, for the hook's thread
 		// Enemy spells grow: the growing enemies' handles for the hook's thread (published each pass, 0 = none), their projectiles
-		// noted there as hers are, and kept here while they fly
+		// noted there as the player's are, and kept here while they fly
 		std::array<std::atomic<std::uint32_t>, kMostEnemiesGrowing> gShooters{};
 		std::size_t                                                 gShootersShown = 0;  // main thread: how many the last pass published
 		std::vector<RE::FormID>                                     gNotedTheirs;        // gSpellLock
@@ -611,7 +628,7 @@ namespace Plugin
 			for (const auto& e : a_growing) {
 				for (std::size_t hand = 0; e.actor && hand < 2; ++hand) {
 					auto* caster = e.actor->GetActorRuntimeData().magicCasters[hand];
-					if (auto* art = caster ? caster->castingArtData.attachedArt.get() : nullptr) {
+					if (auto* art = caster && (!caster->currentSpell || Counted(caster->currentSpell)) ? caster->castingArtData.attachedArt.get() : nullptr) {
 						GrowModel(art, e.size, Surge::Ferocity(e.size), true);
 						++arts;
 					}
@@ -641,7 +658,7 @@ namespace Plugin
 				const auto it = std::ranges::find(a_growing, shooter, &EnemyGrowth::handle);
 				// its shooter not growing now: kept, but not grown (PutBack gives its model back), so it grows again with its shooter -
 				// its loaded 3D sends no second Load3D
-				if (it == a_growing.end()) {
+				if (it == a_growing.end() || !Counted(proj->GetProjectileRuntimeData().spell)) {
 					return false;
 				}
 				if (auto* root = proj->Get3D()) {
@@ -654,27 +671,24 @@ namespace Plugin
 			return arts;
 		}
 
-		// the casting art in her hands as the game copies it (NoteArtCopy, any thread): the art objects her hands hold and the size
+		// the casting art in the player's hands as the game copies it (NoteArtCopy, any thread): the art objects those hands hold and the size
 		// a new copy is made at, both published by the pass; the copies sized there wait, locked, for the pass to take them
 		struct Copied
 		{
 			RE::NiPointer<RE::NiAVObject> node;
 			float                         base{ 1.0f }, written{ 1.0f };
-			// pass frames it has not been seen in a hand
-			std::uint32_t waited{ 0 };
+			Wait                          wait{};  // to be seen in a hand
 		};
-		constexpr std::size_t kMostCopies = 8;
-		// a copy is attached to a hand within a frame or two of being made; one never attached is put back after this many pass frames
-		constexpr std::uint32_t    kCopyWait = 30;
+		constexpr std::size_t      kMostCopies = 8;
 		std::atomic<bool>          gSizeArt{ false };
 		std::atomic<float>         gCopySize{ 1.0f };
 		std::atomic<bool>          gCopiesWaiting{ false };
 		std::atomic<std::uint32_t> gCopiesSized{ 0 };
 		std::mutex                 gCopyLock;
 		// under gCopyLock
-		std::vector<Copied> gCopies;
+		auto& gCopies = Kept::Make<std::vector<Copied>>();
 		// main thread: taken from gCopies, not yet seen in a hand
-		std::vector<Copied> gUnattached;
+		auto& gUnattached = Kept::Make<std::vector<Copied>>();
 
 		// one of the two is above the other in the scene (a few levels at most: an art copy and the node it is attached as)
 		[[nodiscard]] bool Related(const RE::NiAVObject* a_one, const RE::NiAVObject* a_two) noexcept
@@ -704,9 +718,9 @@ namespace Plugin
 
 		// main thread, before the hands are grown: a sized copy a hand holds now is taken as grown, with the size the game made it at
 		// as its base, so the pass never grows it twice; one inside a hand's art (or holding it), or never attached, is put back
-		// a_leftCaster, a_rightCaster: hers
+		// a_leftCaster, a_rightCaster: the player's
 		void TakeCopies(const RE::ActorMagicCaster* a_leftCaster, const RE::ActorMagicCaster* a_rightCaster, std::uint32_t a_frame,
-			std::unordered_map<RE::NiAVObject*, Grown>& a_nodes)
+			std::unordered_map<RE::NiAVObject*, Grown>& a_nodes, float a_delta)
 		{
 			const auto attached = [](const RE::ActorMagicCaster* a_caster) -> RE::NiAVObject* { return a_caster ? a_caster->castingArtData.attachedArt.get() : nullptr; };
 			// a hand still waiting for its art's copy: with none waiting, a copy no hand holds is another caster's of the same art
@@ -730,7 +744,7 @@ namespace Plugin
 					}
 					return true;
 				}
-				if (!node || Related(node, left) || Related(node, right) || !waiting || ++a_c.waited > kCopyWait) {
+				if (!node || Related(node, left) || Related(node, right) || !waiting || a_c.wait.Over(a_delta, Wait::kInHand)) {
 					PutCopyBack(a_c);
 					return true;
 				}
@@ -759,7 +773,7 @@ namespace Plugin
 
 		// the explosions and hazards made since the last frame take the size they were made at (only while it is over 1 and impacts
 		// grow); the player's are grown until they are gone, the rest dropped. -> how many were grown this frame
-		std::size_t GrowSpawned(RE::PlayerCharacter* a_player, bool a_on)
+		std::size_t GrowSpawned(RE::PlayerCharacter* a_player, bool a_on, float a_delta)
 		{
 			{
 				std::scoped_lock lock(gNoteLock);
@@ -790,7 +804,12 @@ namespace Plugin
 					// the owner handle is typed Actor but may hold an Activator (Helgen's meteors): an actor only by its form
 					const auto asActor = [](RE::Actor* a_owner) { return a_owner ? static_cast<RE::TESForm*>(a_owner)->As<RE::Actor>() : nullptr; };
 					if (auto* x = skyrim_cast<RE::Explosion*>(ref.get())) {
-						owner = asActor(x->GetExplosionRuntimeData().actorOwner.get().get());
+						auto& xd = x->GetExplosionRuntimeData();
+						owner = asActor(xd.actorOwner.get().get());
+						// a spell's explosion says which spell; one that does not count stays as it was made
+						if (const auto* from = xd.magicCaster ? xd.magicCaster->currentSpell : nullptr; from && !Counted(from)) {
+							return true;
+						}
 					} else if (auto* z = ref->As<RE::Hazard>()) {
 						owner = asActor(z->GetHazardRuntimeData().ownerActor.get().get());
 						a_sp.hazard = true;
@@ -803,7 +822,7 @@ namespace Plugin
 				}
 				auto* root = ref->Get3D();
 				if (!root) {
-					return ++a_sp.waited > kWait3D;
+					return a_sp.wait.Over(a_delta, Wait::kModel);
 				}
 				// a hazard's art loops, so faster reads fiercer; an explosion would only end sooner
 				GrowModel(root, a_sp.size, a_sp.hazard ? Surge::Ferocity(a_sp.size) : 1.0f, true);
@@ -815,26 +834,26 @@ namespace Plugin
 
 		// The hit art the player's spells leave on their targets: its start only arms the walk (ModelReferenceEffect::Init, main.cpp -
 		// Light Placer by powerof3, GPL-3.0, finds effect art the same way); the effects come from the game's own list and are never
-		// kept, as one kept from Init can die under its reference. The walk ends itself when none of hers is left.
+		// kept, as one kept from Init can die under its reference. The walk ends itself when none of the player's is left.
 		std::atomic<bool> gNoteHitArt{ false };
 		std::atomic<bool> gHitArtStarted{ false };
 		bool              gHitArtAlive{ false };
-		// main thread: a model still on its way is looked for again next frame - for kWait3D frames at most (an effect on a target
+		// main thread: a model still on its way is looked for again next frame - for two seconds at most (an effect on a target
 		// that never gets its 3D would keep the walk running every frame for its whole life)
-		bool          gHitArtRetry{ false };
-		std::uint32_t gHitArtWaited{ 0 };
+		bool gHitArtRetry{ false };
+		Wait gHitArtWait{};
 
 		void ClearHitArt()
 		{
 			gHitArtStarted = false;
 			gHitArtRetry = false;
-			gHitArtWaited = 0;
+			gHitArtWait = {};
 			gHitArtAlive = false;
 			gHitRoots.clear();
 		}
 
 		// the hit art runs as fiercely as the spells. -> how many were sped
-		std::size_t SpeedHits(float a_ferocity)
+		std::size_t SpeedHits(float a_ferocity, float a_delta)
 		{
 			if (a_ferocity == 1.0f) {
 				// let go: PutBack gives their controllers back once nothing holds them. An art still on someone is looked for
@@ -853,7 +872,7 @@ namespace Plugin
 			// frame with none
 			const bool fresh = gHitArtStarted.exchange(false);
 			if (fresh) {
-				gHitArtWaited = 0;
+				gHitArtWait = {};
 			}
 			if (fresh || gHitArtRetry) {
 				auto* lists = RE::ProcessLists::GetSingleton();
@@ -877,7 +896,7 @@ namespace Plugin
 						return RE::BSContainer::ForEachResult::kContinue;
 					});
 				}
-				gHitArtRetry = waiting && ++gHitArtWaited <= kWait3D;
+				gHitArtRetry = waiting && !gHitArtWait.Over(a_delta, Wait::kModel);
 			}
 			// sped once, and again only when the ferocity's 1 % step changes
 			const int step = Surge::SizeStep(a_ferocity);
@@ -919,7 +938,7 @@ namespace Plugin
 			gMySpells.clear();
 			return out;
 		}
-		// each noted one while it lives and is still hers (a form id of a dead projectile may be given to another)
+		// each noted one while it lives and is still the player's (a form id of a dead projectile may be given to another)
 		std::erase_if(gMySpells, [&](RE::FormID a_id) {
 			auto* proj = RE::TESForm::LookupByID<RE::Projectile>(a_id);
 			if (!proj || proj->IsDeleted() || proj->IsDisabled()) {
@@ -928,6 +947,10 @@ namespace Plugin
 			auto& rd = proj->GetProjectileRuntimeData();
 			if (!rd.spell || rd.shooter.get().get() != a_player) {
 				return true;
+			}
+			// kept, not handed on, while it does not count (a switch may be turned on while it flies)
+			if (!Counted(rd.spell)) {
+				return false;
 			}
 			out.push_back(RE::NiPointer<RE::Projectile>(proj));
 			return false;
@@ -942,7 +965,7 @@ namespace Plugin
 	void NoteArtCopy(const RE::BGSArtObject* a_art, RE::TESObjectREFR* a_ref, RE::NiAVObject* a_copy)
 	{
 		// off the main thread only the art is known, and an NPC casting the same art makes a copy that matches it too: such a copy is
-		// left as the game made it, and the pass grows it once it is seen in her hand (GrowModel), a frame later at most
+		// left as the game made it, and the pass grows it once it is seen in the hand (GrowModel), a frame later at most
 		if (!a_art || !a_copy || !Crossfire::OnMainThread()) {
 			return;
 		}
@@ -950,17 +973,17 @@ namespace Plugin
 		if (a_ref && !a_ref->IsPlayerRef()) {
 			return;
 		}
-		// the game passes NO reference with a hand's casting art (A6 2026-12-01, read in game): a copy is hers when its art is the
-		// one a hand of hers holds now AND that hand still awaits its copy, read off her casters on the main thread (the caster's own
+		// the game passes NO reference with a hand's casting art (read in game): a copy is the player's when its art is the
+		// one a hand of theirs holds now AND that hand still awaits its copy, read off their casters on the main thread (the caster's own
 		// update) - the copy can come in the same frame the art is set. Another caster's copy of the same art at that moment is put back
-		// by the pass (TakeCopies: as soon as no hand of hers waits for one)
-		bool  hers = false;
+		// by the pass (TakeCopies: as soon as no hand of the player's waits for one)
+		bool  mine = false;
 		auto* player = RE::PlayerCharacter::GetSingleton();
-		for (std::size_t hand = 0; player && hand < 2 && !hers; ++hand) {
+		for (std::size_t hand = 0; player && hand < 2 && !mine; ++hand) {
 			const auto* caster = player->GetActorRuntimeData().magicCasters[hand];
-			hers = caster && caster->castingArt == a_art && !caster->castingArtData.attachedArt;
+			mine = caster && caster->castingArt == a_art && !caster->castingArtData.attachedArt && Counted(SpellOfHand(player, hand, caster));
 		}
-		if (!hers) {
+		if (!mine) {
 			return;
 		}
 		const float size = gCopySize.load(std::memory_order_relaxed);
@@ -977,7 +1000,7 @@ namespace Plugin
 		// the copy is this thread's alone until the game attaches it: written before anyone shows it
 		const float want = base * size;
 		// remembered before it is sized: a failed insert leaves the copy as the game made it, never sized with no record
-		gCopies.push_back({ RE::NiPointer<RE::NiAVObject>(a_copy), base, want, 0 });
+		gCopies.push_back({ RE::NiPointer<RE::NiAVObject>(a_copy), base, want, {} });
 		a_copy->local.scale = want;
 		gCopiesWaiting.store(true, std::memory_order_release);
 		gCopiesSized.fetch_add(1, std::memory_order_relaxed);
@@ -1048,188 +1071,241 @@ namespace Plugin
 			return;
 		}
 		// the Heat and the Warm it is judged against, both of this moment
-		const float      share = HeatShare(PlayerView().heat, Heat::ThresholdsOf(ConfigNow().tuning)[0]);
+		const auto       view = PlayerView();
+		const float      share = LingersNow(view.state, view.heat, Heat::ThresholdsOf(ConfigNow().tuning)[0]);
 		std::scoped_lock lock(gHitLock);
 		if (gNotedHits.size() < 64) {
 			gNotedHits.push_back({ a_target->GetFormID(), a_source, share });
 		}
 	}
 
+	namespace
+	{
+		// one frame of the bars as the spells show it
+		struct Moment
+		{
+			RE::PlayerCharacter* player{ nullptr };
+			const MeterView&     v;
+			const Settings&      s;
+			Surge::Phase         phase{};
+			bool                 growing{ false };  // Spell growth is on
+			bool                 fired{ false };    // Surge began this frame
+			bool                 sputter{ false };  // the burnout's flicker, or a misfire's
+			float                flicker{ 0.0f };   // how far along that sputter is
+			float                pull{ 1.0f };      // the focus as Surge fires
+			float                ferocity{ 1.0f };
+			float                dip{ 1.0f };  // of the hand lights in the burnout
+			bool                 firstPerson{ false };
+			// anything at all acts on the spells now
+			[[nodiscard]] bool Active() const { return gPower != 1.0f || sputter || gWild > 0.0f || pull != 1.0f; }
+			// one hand or projectile, by its own seed, is not sputtered out right now
+			[[nodiscard]] bool Lit(std::uint32_t a_seed) const { return !sputter || Surge::Shows(gTime, flicker, a_seed); }
+		};
+
+		// the clocks and the eased values moved on by a frame, and what they make of the bars
+		[[nodiscard]] Moment NextMoment(RE::PlayerCharacter* a_player, const MeterView& a_v, const Settings& a_s, float a_dt)
+		{
+			++gFrame;
+			gTime += std::isfinite(a_dt) ? std::clamp(a_dt, 0.0f, 0.25f) : 0.0f;
+			Moment m{ .player = a_player, .v = a_v, .s = a_s };
+			m.phase = Surge::PhaseOf(a_v.state);
+			m.growing = a_s.spellGrowth;
+			gTarget = m.growing ? Surge::Growth(m.phase, a_v.charge / Heat::kFull, a_s.growthMax) : 1.0f;
+			gPower = Surge::Ease(gPower, gTarget, kEaseRate, a_dt);
+			// back from a timed sleep the bars moved a point or so meanwhile, a step the growth is written at anyway (SizeStep); and settled is
+			// back to exactly 1 when the bar is empty, so nothing is touched any more
+			if (std::exchange(gSnap, false) || std::abs(gPower - gTarget) < 0.002f) {
+				gPower = gTarget;
+			}
+			m.fired = m.phase == Surge::Phase::kSurge && gPhase != Surge::Phase::kSurge;
+			if (m.fired) {
+				gFocusFrom = gTime;
+			}
+			// Surge spent: the hands let off steam for a moment as the burnout starts
+			if (m.phase == Surge::Phase::kBurnout && gPhase == Surge::Phase::kSurge) {
+				gVentUntil = gTime + kVentSeconds;
+				gVentNext[0] = gVentNext[1] = gTime;
+			}
+			gPhase = m.phase;
+			m.pull = m.growing && a_s.surgeFocus && m.phase == Surge::Phase::kSurge ? Surge::FocusPull(gTime - gFocusFrom) : 1.0f;
+			const float wild = a_s.redZoneWild ? Surge::RedDepth(a_v.redZone, a_v.heat / Heat::kFull, a_v.redLine / Heat::kFull, a_s.wildness) : 0.0f;
+			gWild = m.phase == Surge::Phase::kSurge ? 0.0f : Surge::Ease(gWild, wild, kWildEaseRate, a_dt);  // Surge focuses it at once
+			if (wild == 0.0f && gWild < 0.01f) {
+				gWild = 0.0f;
+			}
+			m.ferocity = Surge::Ferocity(gPower);
+			// a misfire sputters the spells for a moment, burnout flicker or not
+			const float left = a_v.timerOf > 0.0f ? a_v.timer / a_v.timerOf : 0.0f;
+			const bool  misfire = a_v.misfire > 0.0f;
+			m.sputter = misfire || (a_s.burnoutFlicker && m.phase == Surge::Phase::kBurnout);
+			m.flicker = misfire ? a_v.misfire : left;
+			// the burnout dips the hand lights and brings them back - a hand-light change, so behind Light growth like the stages' growth (Hands.cpp)
+			m.dip = a_s.lightGrowth && m.phase == Surge::Phase::kBurnout ? Surge::BurnoutDip(left) : 1.0f;
+			// in first person the spell in hand grows at most to the menu's First-person spell size (Surge::HandSize)
+			const auto* camera = RE::PlayerCamera::GetSingleton();
+			m.firstPerson = camera && camera->IsInFirstPerson();
+			return m;
+		}
+
+		// Surge fires: motes rush into the hand, and the mod's biggest moment gets a light of its own that fades out
+		void FlareHand(const Moment& a_m, std::size_t a_hand, const RE::NiAVObject* a_art, const RE::MagicItem* a_held)
+		{
+			const auto sl = Crossfire::LookOfSpell(a_held);
+			if (a_art && PlayAt(a_m.player, a_hand, a_art, { .effect = kFlare, .look = Crossfire::Core::HandShape(sl.look), .scale = std::sqrt(gPower), .life = kFlareLife, .color = sl.color })) {
+				++gFlares;
+			}
+			if (const auto spot = HandLightSpot(a_m.player, a_hand); spot.node && Crossfire::LightAfterglow(spot.node, sl.color, 340.0f, 2.4f, 0.7f, spot.at)) {
+				++gFlashes;
+			}
+		}
+
+		// a spit of sparks when the red zone swells the hand's spell or blinks it out, once per step of it, as big as the spell
+		void SpitHand(const Moment& a_m, std::size_t a_hand, const RE::NiAVObject* a_art, const RE::MagicItem* a_held, bool a_beat)
+		{
+			const auto step = Surge::Step(gTime, 12.0);
+			if (step == gSparkTick[a_hand]) {
+				return;
+			}
+			gSparkTick[a_hand] = step;
+			if (!a_beat || gTime - gSparkAt[a_hand] < kSparkGap) {
+				return;
+			}
+			const auto sl = Crossfire::LookOfSpell(a_held);
+			if (PlayAt(a_m.player, a_hand, a_art, { .effect = kSparks, .look = Crossfire::Core::HandShape(sl.look), .scale = std::sqrt(gPower), .life = kSparkLife, .color = sl.color })) {
+				gSparkAt[a_hand] = gTime;
+				++gSparks;
+			}
+		}
+
+		// the burnout's steam: a puff now and then off a hand that holds a spell, left where it rose
+		void VentHand(const Moment& a_m, std::size_t a_hand, bool a_counted)
+		{
+			if (a_m.phase != Surge::Phase::kBurnout || gTime >= gVentUntil || gTime < gVentNext[a_hand]) {
+				return;
+			}
+			gVentNext[a_hand] = gTime + kVentGap;
+			const auto* at = a_counted ? HandNode(a_m.player, a_hand) : nullptr;
+			if (at && PlayAt(a_m.player, a_hand, at, { .effect = kVent, .life = kVentLife, .rides = false })) {
+				++gVents;
+			}
+		}
+
+		// one hand: its art's size, speed and showing, its light, and what it gives off. A hand whose spell does not count (a shout, a staff
+		// with their switch off) shows nothing of the bars. True: its spell shows
+		bool UpdateHand(const Moment& a_m, std::size_t a_hand, std::size_t& a_arts)
+		{
+			const auto  seed = static_cast<std::uint32_t>(0x51ED + a_hand * 0x9E37);
+			const auto  wild = Surge::WildAt(gTime, gWild, seed);
+			const bool  lit = a_m.Lit(seed);
+			const bool  shows = lit && wild.shows;
+			auto*       caster = a_m.player->GetActorRuntimeData().magicCasters[a_hand];
+			auto*       art = caster ? caster->castingArtData.attachedArt.get() : nullptr;
+			const auto* held = SpellOfHand(a_m.player, a_hand, caster);
+			const bool  counted = Counted(held);
+			gLight[a_hand] = counted ? Surge::LightWhen(lit) * Surge::WildLight(wild) * a_m.dip : 1.0f;
+			if (art && counted && (a_m.Active() || gNodes.contains(art))) {
+				GrowModel(art, Surge::HandSize(gPower * a_m.pull * wild.size, a_m.firstPerson, a_m.s.firstPersonGrowth), a_m.ferocity * wild.speed, shows);
+				++a_arts;
+			} else if (art && !counted && gNodes.contains(art)) {
+				GrowModel(art, 1.0f, 1.0f, true);
+			}
+			if (a_m.fired && a_m.s.focusFlare && counted) {
+				FlareHand(a_m, a_hand, art, held);
+			}
+			if (art && counted && a_m.s.redSparks && gWild > 0.0f) {
+				SpitHand(a_m, a_hand, art, held, wild.size > 1.0f || !wild.shows);
+			}
+			if (a_m.s.burnoutSteam) {
+				VentHand(a_m, a_hand, counted);
+			}
+			const RE::MagicItem* casting = caster ? caster->currentSpell : nullptr;
+			if (gCasting[a_hand] && !casting) {
+				if (const auto* ended = RE::TESForm::LookupByID<RE::MagicItem>(gCasting[a_hand]); Counted(ended)) {
+					CastEnded(a_m.player, a_hand, ended, a_m.v, a_m.s);
+				}
+			}
+			gCasting[a_hand] = casting ? casting->GetFormID() : 0;
+			return shows;
+		}
+
+		// the player's spells in flight, each pulsing on its own; a beam is never scaled. -> how many
+		std::size_t UpdateFlying(const Moment& a_m)
+		{
+			std::size_t n = 0;
+			for (const auto& proj : PlayerSpellsNow(a_m.player)) {
+				if (n >= kMostGrown) {
+					break;
+				}
+				if (auto* root = proj->Get3D()) {
+					const auto seed = SeedOf(proj.get());
+					const auto wild = Surge::WildAt(gTime, gWild, seed);
+					const bool beam = proj->GetFormType() == RE::FormType::ProjectileBeam;
+					GrowModel(root, beam ? 1.0f : gPower * a_m.pull * wild.size, a_m.ferocity * wild.speed, a_m.Lit(seed) && wild.shows);
+					++n;
+				}
+			}
+			return n;
+		}
+
+		// what the hooks' threads read until the next frame: whose spells are noted, and the size a new copy, explosion or hazard is made at
+		void TellHooks(const Moment& a_m, bool a_impacts)
+		{
+			const float size = gPower * a_m.pull;
+			gNoteHitArt = a_impacts;
+			gMyNative = a_m.player->GetHandle().native_handle();
+			// while anything can act on the player's spells in flight - growth, the red zone's wildness, the burnout's flicker or a misfire's sputter -
+			// they are known from their launch (a projectile launched just before would keep its size or never pulse otherwise)
+			gNoteSpells = a_m.growing || a_m.s.redZoneWild || a_m.s.burnoutFlicker || a_m.s.tuning.misfire;
+			// a new copy of a hand's art is made at the size the art has now (the red zone's beat is the pass's own, frame by frame)
+			gCopySize.store(a_m.growing ? Surge::HandSize(size, a_m.firstPerson, a_m.s.firstPersonGrowth) : 1.0f, std::memory_order_relaxed);
+			gSizeArt.store(a_m.growing && size != 1.0f, std::memory_order_relaxed);
+			gImpactNow = a_impacts ? Surge::ImpactSize(size, a_m.s.impactGrowth) : 1.0f;
+		}
+	}
+
 	void UpdateSurge(const MeterView& a_v, const Settings& a_s, float a_dt)
 	{
-		++gFrame;
-		gTime += std::isfinite(a_dt) ? std::clamp(a_dt, 0.0f, 0.25f) : 0.0f;
-		auto*       player = RE::PlayerCharacter::GetSingleton();
-		const auto  state = a_v.state;
-		const auto  phase = state == Heat::Meter::State::kSurge    ? Surge::Phase::kSurge :
-		                    state == Heat::Meter::State::kCooldown ? Surge::Phase::kBurnout :
-		                                                             Surge::Phase::kBuilding;
-		const float left = a_v.timerOf > 0.0f ? a_v.timer / a_v.timerOf : 0.0f;
-		const bool  growing = a_s.enabled && a_s.spellGrowth;
-		const float target = growing ? Surge::Growth(phase, a_v.charge / Heat::kFull, a_s.growthMax) : 1.0f;
-		gPower = Surge::Ease(gPower, target, kEaseRate, a_dt);
-		// back from a timed sleep: the bars moved a point or so meanwhile, a step the growth is written at anyway (SizeStep)
-		if (std::exchange(gSnap, false)) {
-			gPower = target;
-		}
-		gTarget = target;
-		if (std::abs(gPower - target) < 0.002f) {
-			gPower = target;  // settled: back to exactly 1 when the bar is empty, so nothing is touched any more
-		}
-		const bool fired = phase == Surge::Phase::kSurge && gPhase != Surge::Phase::kSurge;
-		if (fired) {
-			gFocusFrom = gTime;
+		auto* player = RE::PlayerCharacter::GetSingleton();
+		if (!player) {
+			return;  // the meters' pass runs this only while Crossfire is on, with a player; switched off, ReleaseSurge lets everything go
 		}
 		if (!gModelsRead && (a_s.focusFlare || a_s.redSparks || a_s.handEmbers || a_s.smoulder || a_s.burnoutSteam)) {
 			FindModels();
 		}
-		// Surge spent: the hands let off steam for a moment as the burnout starts
-		if (phase == Surge::Phase::kBurnout && gPhase == Surge::Phase::kSurge) {
-			gVentUntil = gTime + kVentSeconds;
-			gVentNext[0] = gVentNext[1] = gTime;
+		const auto  m = NextMoment(player, a_v, a_s, a_dt);
+		std::size_t arts = 0, projectiles = 0, out = 0;
+		const auto& casters = player->GetActorRuntimeData().magicCasters;
+		TakeCopies(casters[0], casters[1], gFrame, gNodes, a_dt);
+		for (std::size_t hand = 0; hand < 2; ++hand) {
+			out += UpdateHand(m, hand, arts) ? 0 : 1;
 		}
-		gPhase = phase;
-		const float pull = growing && a_s.surgeFocus && phase == Surge::Phase::kSurge ? Surge::FocusPull(gTime - gFocusFrom) : 1.0f;
-		const float wildTarget = a_s.enabled && a_s.redZoneWild ? Surge::RedDepth(a_v.redZone, a_v.heat / Heat::kFull, a_v.redLine / Heat::kFull, a_s.wildness) : 0.0f;
-		gWild = phase == Surge::Phase::kSurge ? 0.0f : Surge::Ease(gWild, wildTarget, kWildEaseRate, a_dt);  // Surge focuses it at once
-		if (wildTarget == 0.0f && gWild < 0.01f) {
-			gWild = 0.0f;
+		TakeHits(a_s);
+		Linger(player);
+		if (m.Active() || !gNodes.empty()) {
+			projectiles = UpdateFlying(m);
 		}
-		const float ferocity = Surge::Ferocity(gPower);
-		// a misfire sputters the spells for a moment, burnout flicker or not
-		const bool  misfire = a_s.enabled && a_v.misfire > 0.0f;
-		const bool  sputter = misfire || (a_s.enabled && a_s.burnoutFlicker && phase == Surge::Phase::kBurnout);
-		const float flicker = misfire ? a_v.misfire : left;
-		const bool  active = gPower != 1.0f || sputter || gWild > 0.0f || pull != 1.0f;
-		// the burnout dips the hand lights and brings them back - a hand-light change, so behind Light growth like the stages'
-		// growth (Hands.cpp)
-		const float dip = a_s.lightGrowth && phase == Surge::Phase::kBurnout ? Surge::BurnoutDip(left) : 1.0f;
-		std::size_t arts = 0, projectiles = 0, out = 0, impacts = 0, hits = 0;
-		// in first person the spell in hand grows at most to the menu's First-person spell size (Surge::HandSize)
-		const auto* camera = player ? RE::PlayerCamera::GetSingleton() : nullptr;
-		const bool  firstPerson = camera && camera->IsInFirstPerson();
-		if (player && a_s.enabled) {
-			{
-				const auto& casters = player->GetActorRuntimeData().magicCasters;
-				TakeCopies(casters[0], casters[1], gFrame, gNodes);
-			}
-			for (std::size_t hand = 0; hand < 2; ++hand) {
-				const auto seed = static_cast<std::uint32_t>(0x51ED + hand * 0x9E37);
-				const auto wild = Surge::WildAt(gTime, gWild, seed);
-				const bool lit = !sputter || Surge::Shows(gTime, flicker, seed);
-				const bool shows = lit && wild.shows;
-				gLight[hand] = Surge::LightWhen(lit) * Surge::WildLight(wild) * dip;
-				out += shows ? 0 : 1;
-				auto* caster = player->GetActorRuntimeData().magicCasters[hand];
-				auto* art = caster ? caster->castingArtData.attachedArt.get() : nullptr;
-				if (art && (active || gNodes.contains(art))) {
-					GrowModel(art, Surge::HandSize(gPower * pull * wild.size, firstPerson, a_s.firstPersonGrowth), ferocity * wild.speed, shows);
-					++arts;
-				}
-				if (fired && a_s.focusFlare) {
-					if (const auto* spell = SpellOfHand(player, hand, caster)) {
-						const auto sl = Crossfire::LookOfSpell(spell);
-						if (art && PlayAt(player, hand, art, kFlare, Crossfire::Core::HandShape(sl.look), std::sqrt(gPower), kFlareLife, sl.color)) {
-							++gFlares;
-						}
-						// the mod's biggest moment gets a light of its own: a flash in the spell's color that fades out
-						if (auto* node = HandLightNode(player, hand)) {
-							if (Crossfire::LightAfterglow(node, sl.color, 340.0f, 2.4f, 0.7f)) {
-								++gFlashes;
-							}
-						}
-					}
-				}
-				// a spit of sparks when the red zone swells the hand's spell or blinks it out, once per step of it
-				const auto step = Surge::Step(gTime, 12.0);
-				if (art && a_s.redSparks && gWild > 0.0f && step != gSparkTick[hand]) {
-					gSparkTick[hand] = step;
-					const auto sl = Crossfire::LookOfSpell(SpellOfHand(player, hand, caster));
-					// as big as the spell, by the flare's rule
-					if ((wild.size > 1.0f || !wild.shows) && gTime - gSparkAt[hand] >= kSparkGap &&
-						PlayAt(player, hand, art, kSparks, Crossfire::Core::HandShape(sl.look), std::sqrt(gPower), kSparkLife, sl.color)) {
-						gSparkAt[hand] = gTime;
-						++gSparks;
-					}
-				}
-				// the burnout's steam: a puff now and then off a hand that holds a spell, left where it rose
-				if (a_s.burnoutSteam && phase == Surge::Phase::kBurnout && gTime < gVentUntil && gTime >= gVentNext[hand]) {
-					gVentNext[hand] = gTime + kVentGap;
-					const auto* at = SpellOfHand(player, hand, caster) ? HandNode(player, hand) : nullptr;
-					if (at && PlayAt(player, hand, at, kVent, 0, 1.0f, kVentLife, std::nullopt, nullptr, false)) {
-						++gVents;
-					}
-				}
-				const RE::MagicItem* casting = caster ? caster->currentSpell : nullptr;
-				if (gCasting[hand] && !casting) {
-					if (const auto* ended = RE::TESForm::LookupByID<RE::MagicItem>(gCasting[hand])) {
-						CastEnded(player, hand, ended, a_v.heat, a_s);
-					}
-				}
-				gCasting[hand] = casting ? casting->GetFormID() : 0;
-			}
-			TakeHits(a_s);
-			Linger(player);
-			if (active || !gNodes.empty()) {
-				for (const auto& proj : PlayerSpellsNow(player)) {
-					if (projectiles >= 64) {
-						break;
-					}
-					auto* root = proj->Get3D();
-					if (!root) {
-						continue;
-					}
-					const auto seed = SeedOf(proj.get());
-					const auto wild = Surge::WildAt(gTime, gWild, seed);
-					const bool beam = proj->GetFormType() == RE::FormType::ProjectileBeam;
-					const bool shows = (!sputter || Surge::Shows(gTime, flicker, seed)) && wild.shows;
-					GrowModel(root, beam ? 1.0f : gPower * pull * wild.size, ferocity * wild.speed, shows);
-					++projectiles;
-				}
-			}
-			hits = SpeedHits(growing && a_s.impactsGrow ? ferocity : 1.0f);
-			// Enemy spells grow (his roadmap's NPC parity, off by default): each enemy mage's own Surge bar grows its spells
-			const auto& enemies = EnemiesGrowing();
-			PublishShooters(enemies);
-			if (!enemies.empty() || !gTheirSpells.empty()) {
-				arts += GrowEnemySpells(enemies, projectiles);
-			}
-		} else {
-			PublishShooters({});
-			gTheirSpells.clear();
-			gLight[0] = 1.0f;
-			gLight[1] = 1.0f;
-			gLingering.clear();
-			gCasting[0] = gCasting[1] = 0;
-			DropCopies();
-			std::scoped_lock lock(gHitLock);
-			gNotedHits.clear();  // hits noted while off are not acted on when it comes back on
+		const bool impactsOn = m.growing && a_s.impactsGrow;
+		const auto hits = SpeedHits(impactsOn ? m.ferocity : 1.0f, a_dt);
+		// Enemy spells grow (off by default): each enemy mage's own Surge bar grows its spells
+		const auto& enemies = EnemiesGrowing();
+		PublishShooters(enemies);
+		if (!enemies.empty() || !gTheirSpells.empty()) {
+			arts += GrowEnemySpells(enemies, projectiles);
 		}
 		Ride(player);
-		const bool impactsOn = player && growing && a_s.impactsGrow;
-		gNoteHitArt = impactsOn;
-		gMyNative = player ? player->GetHandle().native_handle() : 0;
-		// while anything can act on her spells in flight - growth, the red zone's wildness, the burnout's flicker or a misfire's sputter -
-		// they are known from their launch (a projectile launched just before would keep its size or never pulse otherwise); a
-		// switched-off mod, or none of those on, notes nothing
-		gNoteSpells = player && a_s.enabled && (growing || a_s.redZoneWild || a_s.burnoutFlicker || a_s.tuning.misfire);
-		// a new copy of a hand's art is made at the size the art has now (the red zone's beat is the pass's own, frame by frame)
-		gCopySize.store(player && a_s.enabled && growing ? Surge::HandSize(gPower * pull, firstPerson, a_s.firstPersonGrowth) : 1.0f, std::memory_order_relaxed);
-		gSizeArt.store(player && a_s.enabled && growing && gPower * pull != 1.0f, std::memory_order_relaxed);
 		if (!impactsOn) {
 			gSpawned.clear();  // switched off: what was grown goes back (PutBack, below)
 			ClearHitArt();
 		}
-		impacts = GrowSpawned(player, impactsOn);
-		gImpactNow = impactsOn ? Surge::ImpactSize(gPower * pull, a_s.impactGrowth) : 1.0f;
+		gImpacts = GrowSpawned(player, impactsOn, a_dt);
+		TellHooks(m, impactsOn);
 		PutBack();
 		gPowerNow = gPower;
 		gWildNow = gWild;
-		gPullNow = pull;
+		gPullNow = m.pull;
 		gArts = arts;
 		gProjectiles = projectiles;
 		gOut = out;
-		gImpacts = impacts;
 		gHits = hits;
 	}
 

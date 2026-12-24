@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "Heat.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -22,6 +24,13 @@ namespace Surge
 		kSurge,
 		kBurnout
 	};
+
+	// the bar's state as the spells show it
+	[[nodiscard]] constexpr Phase PhaseOf(Heat::Meter::State a_state) noexcept
+	{
+		using enum Heat::Meter::State;
+		return a_state == kSurge ? Phase::kSurge : (a_state == kCooldown ? Phase::kBurnout : Phase::kBuilding);
+	}
 
 	// smoothstep: 0 at 0, 1 at 1, no corner at either end
 	[[nodiscard]] constexpr float Smooth(float a_x) noexcept { return a_x * a_x * (3.0f - 2.0f * a_x); }
@@ -42,7 +51,7 @@ namespace Surge
 		}
 	}
 
-	// the spell in hand in first person: grown at most 1 + a_cap (his roadmap: a big spell never fills the screen); a size below 1
+	// the spell in hand in first person: grown at most 1 + a_cap (a big spell never fills the screen); a size below 1
 	// (a red-zone shrink) and third person are left as they are
 	[[nodiscard]] inline float HandSize(float a_size, bool a_firstPerson, float a_cap) noexcept
 	{
@@ -58,6 +67,16 @@ namespace Surge
 	{
 		const float p = std::isfinite(a_power) ? std::max(a_power, 1.0f) : 1.0f;
 		return 1.0f + (p - 1.0f) * (std::isfinite(a_share) ? std::clamp(a_share, 0.0f, 1.0f) : 0.0f);
+	}
+
+	// how strongly a cast or a hit leaves something behind (embers, an afterglow, a glow and a smoulder on who was hit): 0 at a_from on the
+	// Heat bar, 1 at its top. Surge is the hottest there is, whatever Heat it has already spent
+	[[nodiscard]] inline float Lingers(Phase a_phase, float a_heat01, float a_from01) noexcept
+	{
+		if (a_phase == Phase::kSurge) {
+			return 1.0f;
+		}
+		return a_from01 < 1.0f && std::isfinite(a_heat01) ? std::clamp((a_heat01 - a_from01) / (1.0f - a_from01), 0.0f, 1.0f) : 0.0f;
 	}
 
 	// how deep in the red zone the Heat is: 0 out of it, 0.35 at the red line rising to 1 at a full bar, times the

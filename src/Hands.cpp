@@ -34,6 +34,7 @@
 #	define NOMINMAX
 #endif
 #include "ClashShared.h"
+#include "Kept.h"
 #include "HandFactor.h"
 #include "LightWords.h"
 #include "Plugin.h"
@@ -46,7 +47,7 @@ namespace Plugin
 	namespace
 	{
 		constexpr const char*   kNodes[2]{ "NPC L MagicNode [LMag]", "NPC R MagicNode [RMag]" };
-		constexpr std::uint32_t kKeepFrames = 2;  // a light not seen for this many frames is put back
+		constexpr std::uint32_t kKeepFrames = 2;  // a light not met in this pass or the last is put back (which pass, not how long)
 		constexpr float         kOwnReach = 160.0f, kOwnFade = 0.9f;
 
 		struct Seen
@@ -81,11 +82,16 @@ namespace Plugin
 			float         factor{ -1.0f };
 		};
 
-		std::uint32_t                               gFrame = 1;
-		std::unordered_map<RE::NiPointLight*, Seen> gLights;
-		Own                                         gOwn[2];
-		std::atomic<std::size_t>                    gScaled{ 0 }, gFrozen{ 0 }, gOwnCount{ 0 }, gOwned{ 0 };
-		std::atomic<float>                          gFactor[2]{ 1.0f, 1.0f };
+		std::uint32_t gFrame = 1;
+		auto&         gLights = Kept::Make<std::unordered_map<RE::NiPointLight*, Seen>>();
+		auto&         gOwn = Kept::Make<std::array<Own, 2>>();
+		using Clock = std::chrono::steady_clock;
+		Clock::time_point        gLitAt[2]{};                                // when another mod's light last shone on each hand
+		Clock::time_point        gRefusedAt[2]{};                            // when the scene last refused our light there
+		constexpr auto           kDarkFor = std::chrono::milliseconds(500);  // a light that flickers is still a light on the hand
+		constexpr auto           kRefusedFor = std::chrono::seconds(2);
+		std::atomic<std::size_t> gScaled{ 0 }, gFrozen{ 0 }, gOwnCount{ 0 }, gOwned{ 0 };
+		std::atomic<float>       gFactor[2]{ 1.0f, 1.0f };
 
 		using LightWords::Scene;
 
@@ -147,6 +153,8 @@ namespace Plugin
 			}
 		}
 
+		bool gLeftAlone = false;  // set once at post-load: a mod that fades the hand lights and takes no factor
+
 		void Scale(RE::NiPointLight* a_light, float a_factor)
 		{
 			// nothing to scale (Light growth off, or the factor back at 1): a light we wrote is given back and forgotten, one we never
@@ -200,7 +208,7 @@ namespace Plugin
 		// ---- our own light (Hand glow)
 		void DropOwn(Own& a_own)
 		{
-			// by its NiLight (his 582): a light Open Shaders' Promote made a shadow caster leaves no caster behind
+			// by its NiLight: a light Open Shaders' Promote made a shadow caster leaves no caster behind
 			if (a_own.registered) {
 				SceneTakeOff::TakeOff(Scene(), a_own.registered);
 			}
@@ -210,39 +218,49 @@ namespace Plugin
 			a_own = {};
 		}
 
-		void KeepOwn(Own& a_own, RE::NiNode* a_node, Crossfire::Core::Rgb a_color, float a_factor)
+		// a light that can be seen: not hidden by its own mod, not dark, not a marker of a unit or less
+		[[nodiscard]] bool Shines(RE::NiPointLight* a_light)
 		{
-			if (!a_node) {
+			const auto& data = a_light->GetLightRuntimeData();
+			return !a_light->GetAppCulled() && data.fade > 0.01f && data.radius.x > 1.0f;
+		}
+
+		// false when the scene refused the light
+		bool KeepOwn(Own& a_own, const HandSpot& a_spot, Crossfire::Core::Rgb a_color, float a_factor)
+		{
+			auto* const node = a_spot.node;
+			if (!node) {
 				DropOwn(a_own);
-				return;
+				return true;
 			}
-			if (!a_own.light || a_own.node != a_node || a_own.light->parent != a_node) {
+			if (!a_own.light || a_own.node != node || a_own.light->parent != node) {
 				DropOwn(a_own);
 				auto*                           scene = Scene();
 				RE::NiPointer<RE::NiPointLight> light(LightWords::Clone());
 				if (!scene || !light) {
-					return;
+					return false;
 				}
 				light->name = LightWords::kHandGlow;
 				auto& data = light->GetLightRuntimeData();
 				data.radius = { kOwnReach, kOwnReach, LightWords::kSize };
 				light->SetLightAttenuation(kOwnReach);
-				a_node->AttachChild(light.get(), true);
+				light->local.translate = a_spot.at;
+				node->AttachChild(light.get(), true);
 				RE::NiUpdateData update{};
 				light->Update(update);
 				auto* registered = LightWords::Register(light.get(), false);
 				if (!registered) {
-					a_node->DetachChild(light.get());
-					return;
+					node->DetachChild(light.get());
+					return false;
 				}
 				a_own.light = std::move(light);
 				a_own.registered.reset(registered);
-				a_own.node = a_node;
+				a_own.node = node;
 			}
 			// its brightness and reach follow the stage directly (it is ours alone), written when they change (a new light starts at -1)
 			const std::uint32_t color = (static_cast<std::uint32_t>(a_color.r) << 16) | (static_cast<std::uint32_t>(a_color.g) << 8) | a_color.b;
 			if (a_own.color == color && a_own.factor == a_factor) {
-				return;
+				return true;
 			}
 			a_own.color = color;
 			a_own.factor = a_factor;
@@ -254,22 +272,25 @@ namespace Plugin
 			data.diffuse = top > 0.0f ? RE::NiColor{ a_color.r / top, a_color.g / top, a_color.b / top } : RE::NiColor{ 1.0f, 1.0f, 1.0f };
 			data.fade = fade;
 			SetReach(data, reach);
+			// the falloff goes with the reach, as on the clash light: without it the glow grew on paper and lit no further
+			a_own.light->SetLightAttenuation(reach);
 			if (LightWords::LightLimitFix()) {
 				LightWords::Write(a_own.light.get(), fade, reach);
 			}
+			return true;
 		}
 
 		// a hand's magic node in one skeleton (a_view 0 first person, 1 third), searched by name only when that skeleton is
-		// another, its node left it, or SKSE says her 3D was rebuilt (PlayerNodesChanged): a name search walks the whole skeleton
+		// another, its node left it, or SKSE says the player's 3D was rebuilt (PlayerNodesChanged): a name search walks the whole skeleton
 		struct FoundNode
 		{
 			RE::NiAVObject*           root{ nullptr };
 			RE::NiPointer<RE::NiNode> node;
 			std::uint32_t             rebuilt{ 0 };
-			// her casts when the last search ran: a node not found (a skeleton still being built) is searched again at her next cast
+			// the player's casts when the last search ran: a node not found (a skeleton still being built) is searched again at the next one
 			std::uint32_t asked{ 0 };
 		};
-		std::array<FoundNode, 4>   gFound{};  // per hand and skeleton; let go in ReleaseHands
+		auto&                      gFound = Kept::Make<std::array<FoundNode, 4>>();  // per hand and skeleton; let go in ReleaseHands
 		std::atomic<std::uint32_t> gRebuilt{ 1 };
 
 		RE::NiNode* MagicNodeOf(RE::PlayerCharacter* a_player, std::size_t a_hand, std::size_t a_view)
@@ -305,15 +326,18 @@ namespace Plugin
 			return nodes;
 		}
 
-		// where our own hand light hangs, in BOTH views: the third-person body's magic node of this hand. The caster's own node
-		// is the first-person one in first person, and a light under the first-person skeleton lights nothing in the world on ENB
-		// / Vanilla (measured). Hidden with that body in first person, the light still shines.
-		RE::NiNode* ThirdPersonMagicNode(RE::PlayerCharacter* a_player, std::size_t a_hand) { return MagicNodeOf(a_player, a_hand, 1); }
 	}
 
-	RE::NiNode* HandLightNode(RE::PlayerCharacter* a_player, std::size_t a_hand)
+	// in BOTH views on the third-person body: the caster's own node is the first-person one in first person, and a light under the
+	// first-person skeleton lights nothing in the world on ENB / Vanilla (measured). Hidden with that body in first person, the light
+	// still shines
+	HandSpot HandLightSpot(RE::PlayerCharacter* a_player, std::size_t a_hand)
 	{
-		return a_player && a_hand < 2 ? ThirdPersonMagicNode(a_player, a_hand) : nullptr;
+		const auto* magic = a_player && a_hand < 2 ? MagicNodeOf(a_player, a_hand, 1) : nullptr;
+		if (!magic || !magic->parent) {
+			return {};
+		}
+		return { magic->parent, magic->local.translate };
 	}
 
 	void PlayerNodesChanged() noexcept { gRebuilt.fetch_add(1, std::memory_order_relaxed); }
@@ -340,6 +364,62 @@ namespace Plugin
 		}
 	}
 
+	namespace
+	{
+		// one hand: every other mod's light on it scaled by the factor, and our own there where nothing else lights it
+		void LightHand(RE::PlayerCharacter* player, std::size_t hand, float factor, Heat::Stage a_stage, bool drawn, const Settings& a_s)
+		{
+			const auto nodes = NodesOf(player, hand);
+			const auto now = Clock::now();
+			for (auto* node : nodes) {
+				RE::BSVisit::TraverseScenegraphLights(node, [&](RE::NiPointLight* a_light) {
+					// ours (the glow, the cast's afterglow) neither count as another mod's light nor are scaled
+					if (a_light && a_light->name != LightWords::kHandGlow && a_light->name != LightWords::kClash) {
+						if (Shines(a_light)) {
+							gLitAt[hand] = now;
+						}
+						if (!gLeftAlone) {
+							Scale(a_light, factor);
+						}
+					}
+					return RE::BSVisit::BSVisitControl::kContinue;
+				});
+			}
+			// our own light: only where nothing else lights the hand
+			const auto* item = player->GetEquippedObject(hand == 0);
+			const auto* spell = item ? item->As<RE::MagicItem>() : nullptr;
+			const bool  lit = now - gLitAt[hand] <= kDarkFor;
+			// a scene that refused it is asked again after a rest, not with a new light every frame
+			const bool rests = now - gRefusedAt[hand] <= kRefusedFor;
+			const bool want = a_s.handGlow && drawn && spell && !lit && !rests && a_stage >= Heat::Stage::kWarm;
+			const auto color = want ? Crossfire::LookOfSpell(spell).color : Crossfire::Core::Rgb{ 255, 235, 204 };
+			if (!KeepOwn(gOwn[hand], want ? HandLightSpot(player, hand) : HandSpot{}, color,
+					Heat::LightFactor(std::max(a_s.lightPerStage, 0.15f), a_stage) * HandLightFactor(hand))) {
+				gRefusedAt[hand] = now;
+			}
+		}
+
+		// lights that left the hands go back as they were
+		void LetGoOfLeft()
+		{
+			std::size_t frozen = 0, owned = 0;
+			for (auto it = gLights.begin(); it != gLights.end();) {
+				if (gFrame - it->second.frame > kKeepFrames) {
+					Restore(it->second);
+					it = gLights.erase(it);
+				} else {
+					frozen += it->second.fade.frozen ? 1 : 0;
+					owned += it->second.owned ? 1 : 0;
+					++it;
+				}
+			}
+			gScaled = gLights.size() - owned;
+			gOwned = owned;
+			gFrozen = frozen;
+			gOwnCount = (gOwn[0].light ? 1u : 0u) + (gOwn[1].light ? 1u : 0u);
+		}
+	}
+
 	void UpdateHands(Heat::Stage a_left, Heat::Stage a_right, const Settings& a_s)
 	{
 		auto* player = RE::PlayerCharacter::GetSingleton();
@@ -351,7 +431,9 @@ namespace Plugin
 		const float factors[2]{ (a_s.lightGrowth ? Heat::LightFactor(a_s.lightPerStage, a_left) : 1.0f) * HandLightFactor(0),
 			(a_s.lightGrowth ? Heat::LightFactor(a_s.lightPerStage, a_right) : 1.0f) * HandLightFactor(1) };
 		// cold, with nothing dipped: no light to scale and no glow of our own wanted, so the hands are not walked at all
-		if (factors[0] == 1.0f && factors[1] == 1.0f && a_left < Heat::Stage::kWarm && a_right < Heat::Stage::kWarm) {
+		// ... nor with the glow switched off, whatever the stage
+		const bool glows = a_s.handGlow && (a_left >= Heat::Stage::kWarm || a_right >= Heat::Stage::kWarm);
+		if (factors[0] == 1.0f && factors[1] == 1.0f && !glows) {
 			if (!gLights.empty() || gOwn[0].light || gOwn[1].light) {
 				PutAllBack();
 			}
@@ -368,42 +450,9 @@ namespace Plugin
 			const float factor = factors[hand];
 			gFactor[hand] = factor;
 			HandOn(hand, factor);
-			const auto  nodes = NodesOf(player, hand);
-			std::size_t others = 0;
-			for (auto* node : nodes) {
-				RE::BSVisit::TraverseScenegraphLights(node, [&](RE::NiPointLight* a_light) {
-					// ours (the glow, the cast's afterglow) neither count as another mod's light nor are scaled
-					if (a_light && a_light->name != LightWords::kHandGlow && a_light->name != LightWords::kClash) {
-						Scale(a_light, factor);
-						++others;
-					}
-					return RE::BSVisit::BSVisitControl::kContinue;
-				});
-			}
-			// our own light: only where nothing else lights the hand
-			const auto* item = player->GetEquippedObject(hand == 0);
-			const auto* spell = item ? item->As<RE::MagicItem>() : nullptr;
-			const bool  want = a_s.handGlow && drawn && spell && others == 0 && stages[hand] >= Heat::Stage::kWarm;
-			const auto  color = want ? Crossfire::LookOfSpell(spell).color : Crossfire::Core::Rgb{ 255, 235, 204 };
-			KeepOwn(gOwn[hand], want ? ThirdPersonMagicNode(player, hand) : nullptr, color,
-				Heat::LightFactor(std::max(a_s.lightPerStage, 0.15f), stages[hand]) * HandLightFactor(hand));
+			LightHand(player, hand, factor, stages[hand], drawn, a_s);
 		}
-		// lights that left the hands go back as they were
-		std::size_t frozen = 0, owned = 0;
-		for (auto it = gLights.begin(); it != gLights.end();) {
-			if (gFrame - it->second.frame > kKeepFrames) {
-				Restore(it->second);
-				it = gLights.erase(it);
-			} else {
-				frozen += it->second.fade.frozen ? 1 : 0;
-				owned += it->second.owned ? 1 : 0;
-				++it;
-			}
-		}
-		gScaled = gLights.size() - owned;
-		gOwned = owned;
-		gFrozen = frozen;
-		gOwnCount = (gOwn[0].light ? 1u : 0u) + (gOwn[1].light ? 1u : 0u);
+		LetGoOfLeft();
 	}
 
 	bool HandsAtRest() { return gLights.empty() && !gOwn[0].light && !gOwn[1].light; }
@@ -421,6 +470,7 @@ namespace Plugin
 		};
 		static constexpr HandLightMod kMods[]{ { L"Illuminated.dll", "Illuminated" }, { L"RELightSpellLightingNG.dll", "RELight" } };
 		gOwnerCount = 0;
+		gLeftAlone = false;
 		for (const auto& [dll, name] : kMods) {
 			const auto module = ::GetModuleHandleW(dll);
 			if (!module) {
@@ -429,7 +479,10 @@ namespace Plugin
 			const auto setFactor = reinterpret_cast<SetFactorFn>(::GetProcAddress(module, "SetHandLightFactor"));
 			const auto owns = reinterpret_cast<OwnsFn>(::GetProcAddress(module, "OwnsHandLight"));
 			if (!setFactor || !owns) {
-				SKSE::log::info("{} is loaded without the hand-light factor (an older version): its hand lights are scaled here", name);
+				// it writes the fade of every light under a hand itself: a second scaler on the same light has the two reading each other's
+				// writes, and the light goes wrong for a second or more each time they meet
+				gLeftAlone = true;
+				SKSE::log::warn("{} is loaded in a version from before Crossfire: the hand lights do not grow with the Heat beside it. A newer version of it brings that back", name);
 				continue;
 			}
 			gOwners[gOwnerCount++] = { name, setFactor, owns, {} };

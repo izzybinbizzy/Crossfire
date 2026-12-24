@@ -2,8 +2,7 @@
 // Copyright (C) 2026 izzydoingit
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
-// The scorch and frost marks, as plain numbers (his 2026-10-07 lingering-effects design: "at Blazing+ also a scorch / frost
-// mark ... capped"; his answer 2026-10-18, checklist 28 (b): the marks hurt, behind a menu switch, on by default). Marks.cpp
+// The scorch, frost and shock marks an Overheating caster's spells leave, as plain numbers. Marks.cpp
 // finds the impacts and draws and hurts; this keeps the marks alive, capped, refreshed and ticking. Tested in tests/test_heat.cpp.
 
 #pragma once
@@ -12,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <vector>
 
 namespace Marks
@@ -25,7 +25,7 @@ namespace Marks
 	{
 		std::size_t max{ 6 };         // marks alive at once (the design's "at most 6")
 		float       life{ 8.0f };     // seconds a mark lasts
-		float       merge{ 60.0f };   // a new impact this close to a live mark of the same element refreshes it instead
+		float       merge{ 60.0f };   // a new impact this close to a live mark of the same element refreshes it instead (a mark of size 1)
 		float       radius{ 80.0f };  // how far a mark reaches (across, and up / down)
 		float       tick{ 0.5f };     // seconds between two hurts
 	};
@@ -74,6 +74,65 @@ namespace Marks
 		return a_perSecond * a_tick * (a_surge ? 1.5f : 1.0f) * (1.0f - resist / 100.0f);
 	}
 
+	// where a mark lies under an impact, by height: on the ground below it, or on the water over that ground - where frost and shock lie
+	// and fire goes out. None: no ground and no water within reach (a wall high up, a ceiling), or a fire in the water.
+	// a_from: where the look down began; a_ground, a_water: what was found under it, if anything
+	[[nodiscard]] inline std::optional<float> RestsAt(int a_element, float a_from, std::optional<float> a_ground, std::optional<float> a_water, float a_reach) noexcept
+	{
+		const auto real = [](std::optional<float> a_z) { return a_z && std::isfinite(*a_z) && std::abs(*a_z) < 1.0e6f; };
+		if (!std::isfinite(a_from)) {
+			return std::nullopt;
+		}
+		const bool ground = real(a_ground) && *a_ground <= a_from && a_from - *a_ground <= a_reach;
+		// water counts from where it stands over the ground under the impact; deep water has no ground within reach at all
+		const bool water = real(a_water) && a_from - *a_water <= a_reach && (!ground || *a_water > *a_ground);
+		if (water) {
+			if (a_element == 1) {
+				return std::nullopt;
+			}
+			// struck under water: on the bed, if there is one
+			return *a_water <= a_from ? a_water : (ground ? a_ground : std::nullopt);
+		}
+		return ground ? a_ground : std::nullopt;
+	}
+
+	// a hurt that came due: which mark's, and when on the pool's own clock
+	struct Due
+	{
+		std::uint32_t id{ 0 };
+		double        at{ 0.0 };
+	};
+
+	// one actor is hurt once a tick, however many marks lie over each other where they stand
+	class Once
+	{
+	public:
+		// a hurt for a_actor due at a_at: true, and counted, when their last one is a tick or more behind
+		[[nodiscard]] bool Take(std::uint32_t a_actor, double a_at, float a_tick)
+		{
+			std::erase_if(_last, [a_at](const Last& l) { return a_at - l.at > 5.0 || l.at - a_at > 5.0; });
+			const auto it = std::ranges::find(_last, a_actor, &Last::actor);
+			if (it == _last.end()) {
+				_last.push_back({ a_actor, a_at });
+				return true;
+			}
+			if (a_at - it->at < static_cast<double>(a_tick) * 0.98) {
+				return false;
+			}
+			it->at = a_at;
+			return true;
+		}
+		void Clear() noexcept { _last.clear(); }
+
+	private:
+		struct Last
+		{
+			std::uint32_t actor{ 0 };
+			double        at{ 0.0 };
+		};
+		std::vector<Last> _last;
+	};
+
 	class Pool
 	{
 	public:
@@ -90,7 +149,9 @@ namespace Marks
 			const float size = std::isfinite(a_size) ? std::clamp(a_size, 1.0f, 2.0f) : 1.0f;
 			for (auto& m : _marks) {
 				const float dx = m.at.x - a_at.x, dy = m.at.y - a_at.y, dz = m.at.z - a_at.z;
-				if (m.element == a_element && m.place == a_place && dx * dx + dy * dy + dz * dz <= a_r.merge * a_r.merge) {
+				// a big mark takes in what lands anywhere near it: six of a grown spell on one spot are one mark
+				const float merge = a_r.merge * (std::max)(m.size, size);
+				if (m.element == a_element && m.place == a_place && dx * dx + dy * dy + dz * dz <= merge * merge) {
 					m.age = 0.0f;
 					m.size = (std::max)(m.size, size);
 					out.id = m.id;
@@ -134,7 +195,7 @@ namespace Marks
 
 		// a_dt seconds on: the marks whose time is up end (their ids into a_ended), the ones whose hurt is due tick (into
 		// a_ticked). One tick per mark per call at most, so a long frame never hurts twice at once.
-		void Advance(float a_dt, const Rules& a_r, std::vector<std::uint32_t>& a_ended, std::vector<std::uint32_t>& a_ticked)
+		void Advance(float a_dt, const Rules& a_r, std::vector<std::uint32_t>& a_ended, std::vector<Due>& a_ticked)
 		{
 			const float dt = std::isfinite(a_dt) ? std::clamp(a_dt, 0.0f, 0.25f) : 0.0f;
 			const float tick = a_r.tick > 0.05f ? a_r.tick : 0.05f;
@@ -145,7 +206,7 @@ namespace Marks
 				it->age += dt;
 				it->tickIn -= dt;
 				if (due) {
-					a_ticked.push_back(it->id);
+					a_ticked.push_back({ it->id, _clock + std::max(it->tickIn + dt, 0.0f) });
 					it->tickIn = std::max(it->tickIn + tick, 0.0f);
 				}
 				if (it->age >= a_r.life) {
@@ -155,11 +216,12 @@ namespace Marks
 				}
 				++it;
 			}
+			_clock += dt;
 		}
 
 		// a whole span on (a slept pass hands its full span): aged in steps Advance takes whole, so a hurt due in it is neither
 		// skipped nor doubled; a span past a minute is cut there (a load or a pause, not play)
-		void AdvanceSpan(float a_span, const Rules& a_r, std::vector<std::uint32_t>& a_ended, std::vector<std::uint32_t>& a_ticked)
+		void AdvanceSpan(float a_span, const Rules& a_r, std::vector<std::uint32_t>& a_ended, std::vector<Due>& a_ticked)
 		{
 			float left = std::isfinite(a_span) ? std::clamp(a_span, 0.0f, 60.0f) : 0.0f;
 			// a step is at most one tick long: Advance gives a mark one tick per call, so a short tick still ticks each time due
@@ -182,5 +244,6 @@ namespace Marks
 	private:
 		std::vector<Mark> _marks;
 		std::uint32_t     _next{ 0 };
+		double            _clock{ 0.0 };  // seconds aged through, for when a hurt came due
 	};
 }

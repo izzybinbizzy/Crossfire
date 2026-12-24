@@ -3,9 +3,10 @@
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
 // The settings files (their lines: SettingsText.h), all in Data\SKSE\Plugins\, read once at data load:
-//   Crossfire.ini                              the menu's, written whenever the menu changes a setting - never when it
-//                                                     was there and could not be read whole (SettingsFile.h)
-//   Crossfire - Advanced Settings.ini          every number, read and laid out by the shared AdvancedSettings.h:
+//   Crossfire.ini                              the menu's, the clash pages' switches included; in no download. Written when it is
+//                                                     missing and whenever the menu changes a setting - never when it was there and
+//                                                     could not be read whole (SettingsFile.h)
+//   Crossfire - Advanced Settings.ini          every number, the clashes' included, read and laid out by the shared AdvancedSettings.h:
 //                                                     written only when it is missing, never by the menu
 //   Crossfire - Advanced Settings - Custom.ini the player's own lines, never written
 // The preset picked in the menu goes over the shipped defaults and under the player's lines (SettingsText::WithPreset).
@@ -26,26 +27,16 @@
 
 namespace Plugin
 {
-	bool WriteWhole(const std::filesystem::path& a_path, std::string_view a_text, std::ios::openmode a_mode)
-	{
-		// the shared writer: staged in a file of this process's and call's own, made exclusively, and moved over the old one only once
-		// closed whole - two saves, in one game or two, never write over each other's staging
-		const int cause = SettingsFile::WriteText(a_path, a_text, (a_mode & std::ios::binary) == 0);
-		if (cause != 0) {
-			SKSE::log::warn("settings: {} could not be written ({})", Crossfire::Core::PathText(a_path.filename()), SettingsFile::Cause(cause));
-		}
-		return cause == 0;
-	}
-
 	namespace
 	{
-		// the advanced files as last read: one value per knob (the shipped file's, the Custom file's over them) and which knobs
+		// the advanced files as last read: one value per line (SettingsText::Lines) (the shipped file's, the Custom file's over them) and which knobs
 		// the Custom file sets - a preset picked later goes over them the way it does at the start
 		struct AdvancedFiles
 		{
-			std::vector<float> values{ AdvancedSettings::Defaults(SettingsText::kAdvancedKnobs) };
-			std::vector<bool>  custom = std::vector<bool>(SettingsText::kKnobCount, false);
+			std::vector<float> values{ AdvancedSettings::Defaults(SettingsText::Lines()) };
+			std::vector<bool>  custom = std::vector<bool>(SettingsText::kLineCount, false);
 			bool               failed{ false };
+			bool               damaged{ false };
 			bool               keptOld{ false };  // a reload could not read a file: the numbers in use before stay
 		};
 
@@ -53,6 +44,8 @@ namespace Plugin
 		Settings      gSettings;
 		AdvancedFiles gFiles;     // under gLock
 		std::mutex    gSaveLock;  // one save at a time: the menu and the key capture may both save
+		std::mutex    gVisuals;   // one Visual preset at a time: its switches here and the clashes' go together
+		std::string   gMenuText;  // main thread, at data load: the menu's file as read, for the clashes' half of it
 		// counts the changes to gSettings (each under gLock), so a thread's own copy (ConfigNow) is made again only after one
 		std::atomic<std::uint64_t> gGen{ 1 };
 		// the menu's file was there and could not be read whole: the defaults run this session and no save writes over it
@@ -73,8 +66,16 @@ namespace Plugin
 		// and a preset picked after it from one picked before
 		std::vector<std::uint64_t> gKnobEdits = std::vector<std::uint64_t>(SettingsText::kKnobCount, 0);
 
-		// written beside the file, then moved over it: a crash or a full disk mid-write leaves the old settings, never half a file
-		bool WriteFile(const char* a_path, const std::string& a_text) { return WriteWhole(a_path, a_text, std::ios::out); }
+		// written beside the file, then moved over it (SettingsFile::WriteText): a crash or a full disk mid-write leaves the old settings, never
+		// half a file. False, and logged, when it could not be
+		bool WriteFile(const char* a_path, const std::string& a_text)
+		{
+			const int cause = SettingsFile::WriteText(a_path, a_text, true);
+			if (cause != 0) {
+				SKSE::log::warn("settings: {} could not be written ({})", a_path, SettingsFile::Cause(cause));
+			}
+			return cause == 0;
+		}
 
 		// the menu's file into a_s, its problems logged: how many keys it gave (no file, or one that could not be read: -1)
 		int ReadMenuFile(Settings& a_s)
@@ -96,6 +97,7 @@ namespace Plugin
 			if (file.state == SettingsFile::State::kAbsent) {
 				return -1;
 			}
+			gMenuText = file.text;
 			std::istringstream lines(file.text);
 			const auto         read = SettingsText::Read(lines, a_s);
 			for (const auto& p : read.problems) {
@@ -110,7 +112,7 @@ namespace Plugin
 		AdvancedFiles ReadAdvancedFiles(bool a_reload = false)
 		{
 			bool       wrote = false;
-			const auto r = AdvancedSettings::Load(SettingsText::kAdvancedFolder, SettingsText::kAdvancedTitle, SettingsText::kAdvancedKnobs, wrote,
+			const auto r = AdvancedSettings::Load(SettingsText::kAdvancedFolder, SettingsText::kAdvancedTitle, SettingsText::Lines(), wrote,
 				SettingsText::kResetNote, a_reload, true);
 			for (const auto& w : r.warnings) {
 				SKSE::log::warn("advanced settings: {}", w);
@@ -118,6 +120,7 @@ namespace Plugin
 			AdvancedFiles files;
 			files.values = r.values;
 			files.failed = r.failed;
+			files.damaged = r.damaged;
 			// the Custom file's text exactly as the shared reader took it (one read: its values and what it sets agree); one it could
 			// not read is already in its warnings
 			if (r.customRead) {
@@ -133,9 +136,17 @@ namespace Plugin
 				}
 			}
 			SKSE::log::info("advanced settings: {} of {} value(s) read from {}{}; the Custom file sets {}", r.read - std::min(r.read, fromCustom),
-				SettingsText::kKnobCount, AdvancedSettings::MainPath(SettingsText::kAdvancedFolder, SettingsText::kAdvancedTitle).filename().string(),
+				SettingsText::kLineCount, AdvancedSettings::MainPath(SettingsText::kAdvancedFolder, SettingsText::kAdvancedTitle).filename().string(),
 				wrote ? " - it was missing and was written whole" : "", fromCustom);
 			return files;
+		}
+
+		// every line's value as it is in use: these settings' own numbers (the preset's over the files'), then the clashes'
+		std::vector<float> InUse(const Settings& a_s, const std::vector<float>& a_files)
+		{
+			auto out = SettingsText::KnobValues(a_s);
+			out.insert(out.end(), a_files.begin() + static_cast<std::ptrdiff_t>(std::min(out.size(), a_files.size())), a_files.end());
+			return out;
 		}
 	}
 
@@ -152,8 +163,6 @@ namespace Plugin
 		a_gen = gGen.load(std::memory_order_relaxed);
 		return gSettings;
 	}
-
-	std::uint64_t SettingsGen() noexcept { return gGen.load(std::memory_order_acquire); }
 
 	const Settings& ConfigNow(std::uint64_t& a_gen)
 	{
@@ -179,6 +188,7 @@ namespace Plugin
 		std::lock_guard lock(gLock);
 		gSettings = a_settings;
 		gGen.fetch_add(1, std::memory_order_release);
+		Crossfire::ModSwitched(gSettings.enabled);
 		WakeMeters();
 	}
 
@@ -203,6 +213,7 @@ namespace Plugin
 			}
 		}
 		gGen.fetch_add(1, std::memory_order_release);
+		Crossfire::ModSwitched(gSettings.enabled);
 		// woken only once the new settings are published: a pass woken earlier could read the old ones and go back to sleep
 		WakeMeters();
 		return taken;
@@ -214,57 +225,25 @@ namespace Plugin
 		SettingsText::ApplyPreset(gSettings, a_preset, gFiles.values, gFiles.custom);
 		gPicks = ++gOps;
 		gGen.fetch_add(1, std::memory_order_release);
+		Crossfire::ModSwitched(gSettings.enabled);
 		WakeMeters();
 	}
 
 	void ApplyVisualPreset(bool a_performance, bool a_save)
 	{
-		static std::mutex   order;  // one preset pick at a time: its plugin switches and its clash switches go together
-		std::scoped_lock    one(order);
+		std::scoped_lock    one(gVisuals);
 		std::array<bool, 6> clash{};
 		{
 			std::lock_guard lock(gLock);
 			SettingsText::ApplyVisuals(gSettings, a_performance);
-			if (a_save) {
-				gSettings.visualsToFinish = a_performance ? 2 : 1;
-			}
 			gGen.fetch_add(1, std::memory_order_release);
 			clash = SettingsText::ClashVisuals(gSettings, a_performance);
 		}
 		WakeMeters();
-		// this file first, saying the other is still to come; not saved, the other keeps what it held too: never half a preset on the disk
+		Crossfire::SetVisuals(clash);
 		if (a_save) {
 			SaveSettings();
 		}
-		Crossfire::SetVisuals(clash, a_save && !SaveFailed() && !MenuFileUnread());
-	}
-
-	void ClashFileSaved()
-	{
-		// the line could not be taken off the disk (Crossfire.ini held): any save of that file drops it, and each one of the clashes'
-		// tries again - left there, it would put the preset back over a later change at the next start
-		static std::atomic<bool> left{ false };
-		{
-			std::lock_guard lock(gLock);
-			if (gSettings.visualsToFinish == 0 && !left) {
-				return;
-			}
-			gSettings.visualsToFinish = 0;
-			gGen.fetch_add(1, std::memory_order_release);
-		}
-		SaveSettings();
-		left = SaveFailed();
-	}
-
-	void FinishVisualPreset()
-	{
-		const auto s = Config();
-		// (a menu file no save may write over keeps its line: finished then, it would be finished again at every start)
-		if (s.visualsToFinish == 0 || MenuFileUnread()) {
-			return;
-		}
-		SKSE::log::info("settings: the Visual preset {} was saved in one of its two files only: the clashes' half follows", s.visualsToFinish == 2 ? "Performance" : "Full");
-		Crossfire::SetVisuals(SettingsText::ClashVisuals(s, s.visualsToFinish == 2), true);
 	}
 
 	void LoadSettings()
@@ -279,9 +258,13 @@ namespace Plugin
 			gFiles = files;
 		}
 		SetConfig(s);
-		SKSE::log::info("advanced settings: {}", AdvancedSettings::Changed(SettingsText::kAdvancedKnobs, SettingsText::KnobValues(s)));
+		SKSE::log::info("advanced settings: {}", AdvancedSettings::Changed(SettingsText::Lines(), InUse(s, files.values)));
 		const auto& t = s.tuning;
-		const auto  preset = SettingsText::PresetOf(s);
+		// the stages' lines as the numbers give them, and as they are used: each over the one before it
+		if (const auto at = Heat::ThresholdsOf(t); at[0] != t.at[0] || at[1] != t.at[1] || at[2] != t.at[2]) {
+			SKSE::log::warn("settings: WarmAt {}, HotAt {} and OverheatingAt {} do not rise; {}, {} and {} are used", t.at[0], t.at[1], t.at[2], at[0], at[1], at[2]);
+		}
+		const auto preset = SettingsText::PresetOf(s);
 		SKSE::log::info(
 			"settings: {} line(s) from {}; enabled {}, preset {} (picked {}), surge {} (key {}), heat gate {} ({} {}-{}), misfire {}, backlash {}, "
 			"charge {}%, heat up {}% down {}%, burst {} s, cooldown {} s, slow magicka {} ({}%), weaker spells {} ({}%), damage bonus {}, boost {}, "
@@ -310,45 +293,51 @@ namespace Plugin
 			editsBefore = gKnobEdits;
 			return SettingsText::KnobValues(gSettings);
 		}();
-		const auto      files = ReadAdvancedFiles(true);
-		std::lock_guard lock(gLock);
+		const auto       files = ReadAdvancedFiles(true);
+		std::unique_lock lock(gLock);
 		// a file that could not be read whole keeps the values the game runs on now and the snapshot presets build on; the
 		// menu's warning still says so
 		if (files.failed) {
 			gFiles.failed = true;
 			gFiles.keptOld = true;
+			lock.unlock();  // no log write while the main thread may wait for the settings
 			SKSE::log::warn("advanced settings: read again, a file could not be read whole; the values in use are kept");
 			return false;
 		}
-		auto       values = SettingsText::WithPreset(files.values, files.custom, static_cast<std::size_t>(gSettings.preset));
-		const auto now = SettingsText::KnobValues(gSettings);
-		// a preset picked during the read changed knobs too: those are the preset's (worked out again above on the new files), and
-		// only a knob the pick alone does not explain is a direct edit kept over the file's
-		const bool picked = gPicks != beforePicks;
-		const auto byPick =
-			picked ? SettingsText::WithPreset(gFiles.values, gFiles.custom, static_cast<std::size_t>(gSettings.preset)) : decltype(values){};
-		// only a knob a preset sets is the pick's (every preset names the same keys); SoundVolume and the other knobs no preset names
-		// stay a direct edit
-		const auto presetSets = [](std::size_t a_i) {
-			return std::ranges::any_of(SettingsText::kPresets[0].values, [a_i](const auto& a_kv) { return SettingsText::KnobIndex(a_kv.first) == a_i; });
+		const SettingsText::Reload read{
+			.now = SettingsText::KnobValues(gSettings),
+			.before = before,
+			.edits = gKnobEdits,
+			.editsBefore = editsBefore,
+			.pick = gPicks,
+			.pickBefore = beforePicks,
 		};
-		for (std::size_t i = 0; i < values.size() && i < now.size() && i < before.size(); ++i) {
-			const bool fromPick = picked && i < byPick.size() && presetSets(i) && now[i] == byPick[i];
-			// edited straight during the read: kept even when the edit came back to the value the read began with
-			const bool edited = i < gKnobEdits.size() && i < editsBefore.size() && gKnobEdits[i] != editsBefore[i];
-			// ... unless a preset that sets this knob was picked after the edit: the pick replaced it, and its value is worked out
-			// again on the new files
-			const bool editStands = edited && !(picked && presetSets(i) && gPicks > gKnobEdits[i]);
-			if (editStands || (now[i] != before[i] && !fromPick)) {
-				values[i] = now[i];
-			}
-		}
-		SettingsText::SetKnobs(gSettings, values);
+		const auto preset = static_cast<std::size_t>(gSettings.preset);
+		SettingsText::SetKnobs(gSettings, SettingsText::AfterReload(read, SettingsText::WithPreset(files.values, files.custom, preset),
+											  SettingsText::WithPreset(gFiles.values, gFiles.custom, preset)));
 		gFiles = files;
 		gGen.fetch_add(1, std::memory_order_release);
+		Crossfire::ModSwitched(gSettings.enabled);
 		WakeMeters();
-		SKSE::log::info("advanced settings: read again; {}", AdvancedSettings::Changed(SettingsText::kAdvancedKnobs, SettingsText::KnobValues(gSettings)));
+		const auto said = AdvancedSettings::Changed(SettingsText::Lines(), InUse(gSettings, gFiles.values));
+		lock.unlock();
+		SKSE::log::info("advanced settings: read again; {}", said);
 		return true;
+	}
+
+	std::vector<float> ClashNumbers()
+	{
+		std::lock_guard lock(gLock);
+		const auto      from = std::min(SettingsText::kKnobCount, gFiles.values.size());
+		return { gFiles.values.begin() + static_cast<std::ptrdiff_t>(from), gFiles.values.end() };
+	}
+
+	std::string MenuFileText() { return std::exchange(gMenuText, {}); }
+
+	bool MenuFileMissing()
+	{
+		std::scoped_lock save(gSaveLock);
+		return gMenuNew;
 	}
 
 	bool MenuFileUnread() noexcept { return gMenuUnread.load(std::memory_order_relaxed); }
@@ -359,21 +348,60 @@ namespace Plugin
 		return gFiles.failed;
 	}
 
+	bool AdvancedFilesDamaged()
+	{
+		std::lock_guard lock(gLock);
+		return gFiles.damaged;
+	}
+
 	bool AdvancedFilesKeptOld()
 	{
 		std::lock_guard lock(gLock);
 		return gFiles.failed && gFiles.keptOld;
 	}
 
+	namespace
+	{
+		std::atomic<std::int64_t> gSaveOwed{ 0 };  // when a change still to be saved was made, in milliseconds; 0: none
+
+		std::int64_t Now() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+	}
+
+	void SaveSoon() noexcept
+	{
+		gSaveOwed.store(std::max<std::int64_t>(Now(), 1), std::memory_order_relaxed);
+		WakeMeters();
+	}
+
+	bool SaveIfOwed()
+	{
+		const auto at = gSaveOwed.load(std::memory_order_relaxed);
+		if (at == 0) {
+			return false;
+		}
+		if (Now() - at < 1000) {
+			return true;
+		}
+		SaveSettings();
+		return false;
+	}
+
 	// the menu's file only: the numbers are the Advanced Settings file's and the player's Custom file's, never written here.
 	// A menu file that was there and could not be read is never written over: the player's lines in it stay for the next start
 	void SaveSettings()
 	{
+		gSaveOwed.store(0, std::memory_order_relaxed);
 		if (gMenuUnread.load(std::memory_order_relaxed)) {
 			static std::atomic<bool> told{ false };
 			if (!told.exchange(true)) {
 				SKSE::log::warn("settings: not saved - {} could not be read whole at the start, so it is left as it is", SettingsText::kMenuFile);
 			}
+			return;
+		}
+		// data load broke off before the clash pages' half was read: a save now would write its defaults over the player's switches
+		if (!Crossfire::SettingsLoaded()) {
+			gSaveFailed.store(true, std::memory_order_relaxed);
+			SKSE::log::warn("settings: not saved - they were not read to the end at the start");
 			return;
 		}
 		std::scoped_lock save(gSaveLock);
@@ -385,6 +413,7 @@ namespace Plugin
 		const auto         s = Config();
 		std::ostringstream menu;
 		SettingsText::WriteMenu(menu, s);
+		menu << Crossfire::Core::WriteMenu(Crossfire::MenuCopy());
 		if (!gMenuNew) {
 			gSaveFailed.store(!WriteFile(SettingsText::kMenuFile, menu.str()), std::memory_order_relaxed);
 			return;

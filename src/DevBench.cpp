@@ -2,15 +2,11 @@
 // Copyright (C) 2026 izzydoingit
 // GPL-3.0-or-later; see LICENSE.txt and the notice at the top of main.cpp.
 //
-// DevBench, when it is in the load order: `inspect kind=crossfire` returns the Debug page as JSON - the player's
-// two bars, the stage, what the gate says, Surge or cooldown and its seconds left, the misfires, the last school, the
-// bonus and magicka regeneration now, the hand lights being scaled, the key, the preset and the settings - and `menu
-// action=invoke name=crossfire` sets the Surge bar (set=charge value=0..100) or the Heat bar (set=heat), forces a
-// stage (set=stage value=0 Cold .. 3 Overheating, 4 Surge), starts Surge (set=surge), presses or holds the
-// Surge key (set=key, set=hold value=0|1), picks a preset (set=preset value=0..2) or a visual preset (set=visuals value=0
-// Full, 1 Performance), reads the advanced files again (set=reload), or sets any setting (set=setting key=<ini key> value=<n>).
-// DevBench never saves; a later change made in the menu saves the settings as they are then. Nothing here runs unless DevBench
-// asks.
+// DevBench, when it is in the load order: `inspect kind=crossfire` returns the Debug page as JSON; the tool crossfire.control carries
+// one order out (a bar, a stage, the Surge key, a preset, a setting) and answers with the state after it; the beats of the Surge cycle
+// go out as the events crossfire.ready, .surge, .burnout and .misfire. `menu action=invoke name=crossfire` takes the same orders in
+// `set` and answers only that they were taken. DevBench never saves; a later change made in the menu saves the settings as they are
+// then. Nothing here runs unless DevBench is there.
 
 #include "ClashShared.h"
 #include "Plugin.h"
@@ -19,6 +15,9 @@
 #include "DevBenchGlue.h"
 
 #include <nlohmann/json.hpp>
+
+#include <chrono>
+#include <thread>
 
 namespace Plugin
 {
@@ -33,15 +32,14 @@ namespace Plugin
 		constexpr const char* kMenu =
 			R"({"description":"Crossfire - set=charge value=0..100 sets the player's Surge bar; set=heat value=0..100 sets the Heat bar; set=stage value=0..4 forces Cold, Warm, Hot, Overheating (the heat) or Surge; set=surge starts Surge, gate or not; set=key presses the Surge key; set=hold value=0|1 holds it down or lets it go (the focus gate); set=preset value=0..2 picks Milk Drinker, Dragonborn or Aedra; set=visuals value=0|1 picks the Full or Performance visual preset (the Advanced Settings file's [Performance Preset] lines say what Performance turns off, the clashes' designs, light and particle lights included); set=reload reads the advanced files again; set=setting key=<key of either settings file> value=<whole number> sets any setting. Not saved from here.","inputSchema":{"type":"object","properties":{"set":{"type":"string"},"key":{"type":"string"},"value":{"type":"number"}}}})";
 
+		constexpr const char* kControl =
+			R"json({"description":"Crossfire's bars and settings; every reply is the state after the order, as inspect kind=crossfire gives it, with ok and, after an order, passRan (false: the game is paused, and the order is taken at its next frame). action=state reads it; charge or heat value=0..100 sets a bar; stage value=0..4 forces Cold, Warm, Hot, Overheating or Surge; surge starts Surge; key presses the Surge key; hold value=0|1 holds it or lets it go; preset value=0..2 picks Milk Drinker, Dragonborn or Aedra; visuals value=0|1 picks Full or Performance; reload reads the rules and the advanced files again; setting key=<key> value=<whole number> sets any setting. Nothing is saved from here. Events: crossfire.surge, crossfire.burnout, crossfire.misfire, crossfire.ready.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["state","charge","heat","stage","surge","key","hold","preset","visuals","reload","setting"]},"key":{"type":"string"},"value":{"type":"number"}},"required":["action"]}})json";
+
 		using json = nlohmann::json;
 
-		std::string Dump(const json& a_j) { return a_j.dump(-1, ' ', false, json::error_handler_t::replace); }
-
-		void InspectNow(void*, const char*, void* a_sink, DevBenchAPI::WriteFn a_write)
+		// the Debug page as JSON
+		json StateNow()
 		{
-			if (!a_write) {
-				return;
-			}
 			const auto v = PlayerView();
 			const auto h = HandsNow();
 			json       out;
@@ -93,7 +91,7 @@ namespace Plugin
 				}
 			}
 			out["cost"] = { { "mainUsAvg", fc.usAvg }, { "mainUsMax", fc.usMax }, { "passes", std::move(passes) } };
-			static constexpr const char* kTrueHud[]{ "missing", "off", "taken", "ours" };
+			static constexpr const char* kTrueHud[]{ "missing", "too old", "off", "taken", "ours" };
 			out["trueHud"] = kTrueHud[static_cast<int>(TrueHudNow())];
 			out["overcharge"] = { { "power", ov.power }, { "arts", ov.arts }, { "projectiles", ov.projectiles }, { "handsOut", ov.out }, { "wild", ov.wild },
 				{ "pull", ov.pull }, { "impacts", ov.impacts }, { "hits", ov.hits }, { "explosions", ov.explosions }, { "hazards", ov.hazards },
@@ -104,7 +102,7 @@ namespace Plugin
 				settings[k.name] = k.get(s);
 			}
 			out["settings"] = std::move(settings);
-			a_write(a_sink, Dump(out).c_str());
+			return out;
 		}
 
 		// one field of DevBench's arguments, as text ("" when it is missing or not a string or number)
@@ -144,10 +142,9 @@ namespace Plugin
 			return -1;
 		}
 
-		void MenuNow(void*, const char* a_args, void* a_sink, DevBenchAPI::WriteFn a_write)
+		// one order carried out: null when it was taken, else why not
+		json Act(const json& args, const std::string& set)
 		{
-			const auto args = json::parse(a_args ? a_args : "", nullptr, false);
-			const auto set = Field(args, "set");
 			bool       ok = true;
 			bool       bench = false;  // a bench value: refused only while Crossfire is off
 			float      number = 0.0f;
@@ -169,7 +166,11 @@ namespace Plugin
 				bench = true;
 				ok = BenchForceStage(Heat::Stage::kSurge);
 			} else if (set == "key") {
-				PressSurgeKey();
+				bench = true;
+				ok = ConfigNow().enabled;
+				if (ok) {
+					PressSurgeKey();
+				}
 			} else if (set == "hold" && haveNumber) {
 				bench = true;
 				ok = BenchHoldSurgeKey(number != 0.0f);
@@ -179,19 +180,57 @@ namespace Plugin
 				// exactly 0 or 1 as JSON gave it: a whole number or the text "0" / "1" - never a decimal the parser rounded (0.99999999999999999)
 				ApplyVisualPreset(VisualPick(args) == 1);
 			} else if (set == "reload") {
-				ok = ReloadAdvanced();
+				ok = Crossfire::ReloadFiles();
 			} else if (set == "setting") {
 				int value = 0;
 				ok = SettingsText::ReadInt(text, value) && ApplySetting(Field(args, "key"), value);
 			} else {
 				ok = false;
 			}
-			if (a_write && !ok && bench) {
-				a_write(a_sink, R"({"queued":false,"error":"Crossfire is switched off: the bars take no value until it is on"})");
-			} else if (a_write) {
-				a_write(a_sink, ok ? R"({"queued":true})" :
-									 R"j({"queued":false,"error":"set is charge or heat (value), stage (value 0-4), surge, key, hold (value 0 or 1), preset (value 0-2), visuals (value 0 or 1), reload or setting (key, value)"})j");
+			if (ok) {
+				return nullptr;
 			}
+			return bench ? "Crossfire is switched off: the bars take no value until it is on" :
+			               "the order is charge or heat (value), stage (value 0-4), surge, key, hold (value 0 or 1), preset (value 0-2), visuals (value 0 or 1), reload or setting (key, value)";
+		}
+
+		void InspectNow(void*, const char*, void* a_sink, DevBenchAPI::WriteFn a_write) { DevBenchGlue::Reply(a_sink, a_write, StateNow()); }
+
+		// menu invoke: the order in `set`, answered with whether it was taken
+		void MenuNow(void*, const char* a_args, void* a_sink, DevBenchAPI::WriteFn a_write)
+		{
+			const auto args = json::parse(a_args ? a_args : "", nullptr, false);
+			const auto why = Act(args, Field(args, "set"));
+			DevBenchGlue::Reply(a_sink, a_write, why.is_null() ? json{ { "queued", true } } : json{ { "queued", false }, { "error", why } });
+		}
+
+		// the tool crossfire.control: the order in `action`, answered with the state after it (action=state reads it alone). The bars take a
+		// value at their next pass, so the state is read once that pass has run
+		void ControlNow(void*, const char* a_args, void* a_sink, DevBenchAPI::WriteFn a_write)
+		{
+			const auto args = json::parse(a_args ? a_args : "", nullptr, false);
+			const auto action = Field(args, "action");
+			const bool order = action != "state";
+			if (order) {
+				if (const auto why = Act(args, action); !why.is_null()) {
+					DevBenchGlue::Reply(a_sink, a_write, DevBenchGlue::Refusal(why.get<std::string>()));
+					return;
+				}
+			}
+			// a pass from here on has the order in it, and one is asked for: the order's own may have run already and gone back to sleep
+			const auto frames = MeterFrames();
+			if (order) {
+				WakeMeters();
+			}
+			for (int i = 0; order && i < 40 && MeterFrames() == frames; ++i) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(25));  // DevBench's own listener thread; a paused game runs no pass
+			}
+			auto out = StateNow();
+			out["ok"] = true;
+			if (order) {
+				out["passRan"] = MeterFrames() != frames;
+			}
+			DevBenchGlue::Reply(a_sink, a_write, out);
 		}
 
 		// DevBench calls these across the DLL boundary: nothing may be thrown back through it
@@ -216,6 +255,24 @@ namespace Plugin
 				}
 			}
 		}
+
+		void Control(void* a_ctx, const char* a_args, void* a_sink, DevBenchAPI::WriteFn a_write) noexcept
+		{
+			try {
+				ControlNow(a_ctx, a_args, a_sink, a_write);
+			} catch (...) {
+				if (a_write) {
+					a_write(a_sink, R"({"ok":false,"error":"Crossfire could not handle that"})");
+				}
+			}
+		}
+	}
+
+	void MeterEvent(const char* a_topic, const MeterView& a_v) noexcept
+	{
+		DevBenchGlue::Emit(a_topic, [&a_v] {
+			return json{ { "charge", a_v.charge }, { "heat", a_v.heat }, { "stage", std::string(Heat::StageName(a_v.stage)) }, { "misfires", a_v.misfires } };
+		});
 	}
 
 	void OfferToDevBench()
@@ -225,7 +282,8 @@ namespace Plugin
 			return;  // DevBench is not in this load order, or too old; nothing depends on it
 		}
 		devbench->RegisterToolExtension("inspect", kKey, kInspect, Inspect, nullptr);
+		devbench->RegisterTool("crossfire.control", kControl, Control, nullptr);
 		devbench->RegisterMenuHandler(kKey, kMenu, Menu, nullptr);
-		SKSE::log::info("DevBench: inspect kind={} and menu invoke name={} registered", kKey, kKey);
+		SKSE::log::info("DevBench: inspect kind={}, the tool crossfire.control and menu invoke name={} registered", kKey, kKey);
 	}
 }

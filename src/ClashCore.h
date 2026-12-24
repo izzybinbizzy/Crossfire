@@ -70,6 +70,11 @@ namespace Crossfire::Core
 	// the launch lock: the way from `a_from` to `a_aim` when that lies within `a_cone` radians of `a_dir` and `a_range` units
 	[[nodiscard]] std::optional<Vec3> LockDirection(Vec3 a_from, Vec3 a_dir, Vec3 a_aim, float a_cone, float a_range) noexcept;
 
+	// a spread of bolts turned as one fan: the middle of their ways (unit), and one way turned by the turn that takes `a_from` to `a_to`,
+	// so each bolt keeps its own place beside the others
+	[[nodiscard]] Vec3 MiddleOf(std::span<const Vec3> a_dirs) noexcept;  // a zero vector for none, or for ways that cancel out
+	[[nodiscard]] Vec3 TurnWith(Vec3 a_dir, Vec3 a_from, Vec3 a_to) noexcept;
+
 	// A flying at B and B at A, nearly head on (each within `a_cone` radians of the line between them) and closer than
 	// `a_range`: A's new way, turned toward B by at most `a_maxTurn` radians
 	[[nodiscard]] std::optional<Vec3> SteerInto(Vec3 a_posA, Vec3 a_dirA, Vec3 a_posB, Vec3 a_dirB, float a_range, float a_cone,
@@ -134,6 +139,10 @@ namespace Crossfire::Core
 	};
 	[[nodiscard]] Box Bounds(const Body& a_body) noexcept;
 
+	// a projectile that went this far in this many seconds lies still (an arrow in a wall, a lobbed spell on the ground): under 30 units a
+	// second, whatever the frame rate
+	[[nodiscard]] bool LiesStill(float a_moved, float a_seconds) noexcept;
+
 	// two flying spheres, both with reach, moving within acos(a_cos) of straight at each other, `b` ahead of `a`
 	[[nodiscard]] bool     HeadOn(const Body& a, const Body& b, float a_cos) noexcept;
 	inline constexpr float kHeadOnReach = 40.0f;  // units each flying bolt adds at HeadOnCatch 100 %
@@ -163,6 +172,26 @@ namespace Crossfire::Core
 	template <class F>
 	void FindContacts(std::span<const Body> a_bodies, F&& a_mayInteract, std::size_t a_max, std::vector<Contact>& a_out, float a_headOnCos = 2.0f);
 
+	// two bodies something could come of: not two that nothing destroys, unless both may lock or both are one-shot bolts
+	[[nodiscard]] constexpr bool MayMeet(const Body& a, const Body& b) noexcept
+	{
+		return !a.immune || !b.immune || (a.lockable && b.lockable) || (a.bolt && b.bolt);
+	}
+	// whether any two of them could ever meet, by the same questions FindContacts asks and wherever they are: with none, the pass may
+	// rest though things fly (one caster's two hands, a wall and its caster's own spray, friends side by side)
+	template <class F>
+	[[nodiscard]] bool AnyMayMeet(std::span<const Body> a_bodies, F&& a_mayInteract)
+	{
+		for (std::size_t i = 0; i < a_bodies.size(); ++i) {
+			for (std::size_t j = i + 1; j < a_bodies.size(); ++j) {
+				if (MayMeet(a_bodies[i], a_bodies[j]) && a_mayInteract(i, j)) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
 	// ------------------------------------------------------------------ what a touch does
 	enum class Action : std::uint8_t
 	{
@@ -190,11 +219,17 @@ namespace Crossfire::Core
 		bool  killA{ false }, killB{ false };
 		float strengthA{ 0.0f }, strengthB{ 0.0f };  // what each has left (unchanged unless weakened)
 	};
+	// one side of a clash. Immune: a beam or a wall, which no clash destroys or weakens
+	struct Contender
+	{
+		Element element{};
+		float   strength{ 0.0f };
+		bool    immune{ false };
+	};
 
 	// The clash: when one side is at least `a_ratio` times the other it destroys it and goes on, less the loser's
 	// strength when `a_weaken`; otherwise both go. An immune side is never destroyed or weakened; it can still destroy.
-	[[nodiscard]] Outcome Resolve(const Table& a_table, float a_ratio, bool a_weaken, Element ea, float sa, bool immuneA,
-		Element eb, float sb, bool immuneB) noexcept;
+	[[nodiscard]] Outcome Resolve(const Table& a_table, float a_ratio, bool a_weaken, Contender a, Contender b) noexcept;
 
 	// ------------------------------------------------------------------ strength
 	enum class Kind : std::uint8_t
@@ -220,6 +255,10 @@ namespace Crossfire::Core
 	// arrow's damage. Never below 0.01 and always finite.
 	[[nodiscard]] float BaseStrength(Kind a_kind, float a_cost, float a_power, float a_damage, const Tuning& a_tuning) noexcept;
 
+	// a held stream's whole strength, all of its spell's cost: what sizes a struggle's design. BaseStrength counts a spray as one
+	// particle of it (StreamShare), which is right for a clash and made nearly every lock's design the least size
+	[[nodiscard]] float StreamStrength(float a_cost, float a_power, const Tuning& a_tuning) noexcept;
+
 	// how big a cone is once it has gone `a_travelled` units
 	[[nodiscard]] float ConeRadius(float a_initial, float a_travelled, float a_tangent) noexcept;
 
@@ -227,7 +266,8 @@ namespace Crossfire::Core
 	struct Config;
 
 	// a projectile's size for Crossfire: its own collision radius scaled, plus the aim assist, within the limits
-	[[nodiscard]] float Radius(float a_own, const Config& a_config) noexcept;
+	// a_grows: a shout's cone, which keeps growing as it goes: not held at MaxRadius
+	[[nodiscard]] float Radius(float a_own, const Config& a_config, bool a_grows = false) noexcept;
 
 	// along a wall spell facing `a_heading` (radians): horizontal, unit, square to the way it faces
 	[[nodiscard]] Vec3 BarrierAcross(float a_heading) noexcept;
@@ -248,6 +288,7 @@ namespace Crossfire::Core
 		std::uint32_t a{ 0 }, b{ 0 };  // handles; 0 is nobody
 		bool          playerA{ false }, playerB{ false };
 		bool          actorA{ false }, actorB{ false };
+		bool          allyA{ false }, allyB{ false };  // no enemy of the player's when it was fired, and its caster gone since
 	};
 	template <class F>
 	[[nodiscard]] bool MayInteract(const Shooters& a_s, int a_who, bool a_ignoreAllies, F&& a_hostile)
@@ -261,7 +302,7 @@ namespace Crossfire::Core
 		if (a_ignoreAllies && a_s.actorA && a_s.actorB) {
 			return a_hostile();
 		}
-		return true;
+		return !(a_ignoreAllies && ((a_s.allyA && a_s.playerB) || (a_s.allyB && a_s.playerA)));
 	}
 
 	// what a weakened projectile's power (and an arrow's damage) is multiplied by
@@ -311,7 +352,7 @@ namespace Crossfire::Core
 	[[nodiscard]] Rgb LookTint(Look a_look) noexcept;
 	// a clash's design against the stronger spell's strength: a Firebolt's 41 is 1, a Fireball's 133 a third bigger
 	[[nodiscard]] float DesignSize(float a_strength) noexcept;
-	// the ground clash (his 1106): what the surface a spell strikes is made of, by the game's material id (MaterialIDs.h)
+	// the ground clash: what the surface a spell strikes is made of, by the game's material id (MaterialIDs.h)
 	enum class Surface : std::uint8_t
 	{
 		kPlain,
@@ -362,7 +403,7 @@ namespace Crossfire::Core
 		std::optional<Rgb>                light;  // the effect's light
 	};
 	// The game's and the overhauls' element tags, then words in the names and model path, then its element, then the
-	// hue of its light - the order the census of his spells was sorted by.
+	// hue of its light - the order a census of the overhauls' spells was sorted by.
 	[[nodiscard]] Look             LookOf(const LookFacts& a_facts) noexcept;
 	[[nodiscard]] std::string_view FileOf(std::string_view a_path) noexcept;  // the part after the last \ or /
 
@@ -445,7 +486,6 @@ namespace Crossfire::Core
 		bool   player{ false };
 		bool   npc{ false };  // a person (ActorTypeNPC); an actor that is neither this, a dragon nor the player is a creature
 		bool   dragon{ false };
-		bool   busy{ false };  // already in another struggle
 	};
 	// May these two lock? The same answer either way round. `a_action` is the reaction table's for the pair: a contest
 	// locks, and opposites that would cancel lock when `opposites` is on; Pass, Wins and Loses never do.
@@ -517,8 +557,6 @@ namespace Crossfire::Core
 		bool a_rallyB = false, bool a_overA = false, bool a_overB = false) noexcept;
 	// the share of the way from the meeting point to a caster's hands the lock moves in a second at a lead of 1
 	[[nodiscard]] float PushRate(const StruggleConfig& a_config) noexcept;
-	// seconds from the lock to the breakthrough at this lead and pace (kBreathPace with a breath, else 1); 1e6 for never
-	[[nodiscard]] float SecondsToWin(float a_lead, float a_pace, const StruggleConfig& a_config) noexcept;
 
 	enum class Phase : std::uint8_t
 	{
@@ -583,12 +621,20 @@ namespace Crossfire::Core
 		bool          rallyA{ false }, rallyB{ false };  // a rally began
 	};
 
-	// A new struggle for two shooters whose streams met at `a_meet`. The sides are stored in handle order (a < b), with
+	// how two streams met, seen from the first shooter to the second
+	struct Meeting
+	{
+		Action reaction{};
+		Vec3   point, muzzleA, muzzleB;
+		float  reachA{ 0.0f }, reachB{ 0.0f };
+		bool   bothBeams{ false };  // two beams touch wherever they cross, which says nothing about who reached further
+		bool   breath{ false };     // either is a breath
+		bool   dragon{ false };     // either caster is a dragon
+	};
+	// A new struggle for two shooters whose streams met. The sides are stored in handle order (a < b), with
 	// their muzzles, reaches and the reaction turned round to match. The lock chance (the dragon one when either side is
 	// a dragon) is rolled once from `a_seed`: a miss gives kDeclined.
-	[[nodiscard]] Struggle Begin(std::uint32_t a_shooterA, std::uint32_t a_shooterB, Action a_reaction, Vec3 a_meet, Vec3 a_muzzleA,
-		Vec3 a_muzzleB, float a_reachA, float a_reachB, bool a_bothBeams, bool a_breath, bool a_dragon, std::uint64_t a_seed,
-		const StruggleConfig& a_config) noexcept;
+	[[nodiscard]] Struggle Begin(std::uint32_t a_shooterA, std::uint32_t a_shooterB, Meeting a_meeting, std::uint64_t a_seed, const StruggleConfig& a_config) noexcept;
 	// where the streams come from now and how far each reaches; nothing usable (not finite, the muzzles less than a unit
 	// apart) keeps the last
 	void Place(Struggle& a_struggle, Vec3 a_muzzleA, Vec3 a_muzzleB, float a_reachA, float a_reachB) noexcept;
@@ -601,7 +647,7 @@ namespace Crossfire::Core
 	// the magicka a side pays over `a_dt` for being pushed back `a_towardMe` (0..1) of the way, on top of its spell's
 	[[nodiscard]] float MagickaDrain(float a_towardMe, float a_cost, float a_dt, const StruggleConfig& a_config) noexcept;
 
-	// Surge Breakpoint (his pick for the struggle, 2026-10-24): a caster who releases Surge during a lock shoves the
+	// Surge Breakpoint: a caster who releases Surge during a lock shoves the
 	// meeting point toward the other's hands, harder when released on the bar's pulse, and pushes harder for the burst.
 	// on the beat: within kOnBeat of a pulse of the meeting point, which pulses every kKnotBeat seconds of the lock
 	[[nodiscard]] bool OnTheBeat(float a_age) noexcept;
@@ -620,6 +666,9 @@ namespace Crossfire::Core
 	// Is a projectile of a stream going from one caster to another still on its way there? A spray fans out, so the
 	// tube widens with the distance; `a_length` is the distance between the casters.
 	[[nodiscard]] bool InCorridor(AxisPoint a_point, float a_length, float a_radius) noexcept;
+	// does someone standing at `a_body` (a point at the chest) stand in a stream from `a_from` along `a_dir` before it has gone `a_reach`?
+	// Narrower than the tube a stream is judged by: only who the flames wash over, and wider the further out they have fanned
+	[[nodiscard]] bool StandsInStream(Vec3 a_body, Vec3 a_from, Vec3 a_dir, float a_reach) noexcept;
 	// does a beam from `a_from` along `a_dir` come at `a_target`, within the same widening tube?
 	[[nodiscard]] bool BeamAims(Vec3 a_from, Vec3 a_dir, Vec3 a_target, float a_radius) noexcept;
 	// where on the way from A's muzzle to B's the streams met, 0.15..0.85 (0.5 when the muzzles are one point)
@@ -639,9 +688,6 @@ namespace Crossfire::Core
 		bool  valid{ false };
 	};
 	[[nodiscard]] Front FrontOf(const Struggle& a_struggle) noexcept;
-	// Has a projectile of one side's stream got past the meeting point? Measured from that side's own muzzle, inside its
-	// tube: A's beyond the front, B's short of it. What is past is snuffed, so both streams end at the front.
-	[[nodiscard]] bool PastFront(const Front& a_front, bool a_sideA, Vec3 a_point, float a_radius) noexcept;
 	// how long a locked beam from `a_origin` along `a_dir` may be to end at the front: to the plane through the meeting
 	// point square to the axis, and a little into it, 32..a_full. A beam more than about 78 degrees off the axis is left whole.
 	[[nodiscard]] float BeamCut(const Front& a_front, Vec3 a_origin, Vec3 a_dir, float a_full) noexcept;
@@ -653,6 +699,9 @@ namespace Crossfire::Core
 	[[nodiscard]] float OverwhelmHit(float a_magnitude, float a_lead, float a_resist, const StruggleConfig& a_config) noexcept;
 	// the camera shake for something `a_distance` from the player, 0..1; it fades out by 3000 units
 	[[nodiscard]] float ShakeStrength(float a_base, float a_distance, const StruggleConfig& a_config) noexcept;
+	// where a blow comes from, as the game's stagger takes it: 0 straight ahead, a quarter for the right, a half for behind, turning on to
+	// just under 1. a_heading: which way the one staggered faces (radians, clockwise from north)
+	[[nodiscard]] float StaggerDirection(Vec3 a_at, float a_heading, Vec3 a_from) noexcept;
 	[[nodiscard]] float StaggerFor(float a_lead, const StruggleConfig& a_config) noexcept;  // the loser's stagger
 
 	// The struggles going on, by pair of shooters. A shooter is in at most one live struggle (kLocked or kBroken); the
@@ -686,7 +735,10 @@ namespace Crossfire::Core
 		std::string   editorID;
 		friend bool   operator==(const FormRef&, const FormRef&) = default;
 	};
+	// "0x012345~Plugin.esp" or an editor ID, the spelling of every file of ours (Po3TweaksText::ParseKey)
 	[[nodiscard]] bool ParseFormRef(std::string_view a_text, FormRef& a_out);
+	// the forms of one line: split at commas and ended by a ; or # note, neither inside a plugin's name (0x801~Fire, Ice; and #1.esp)
+	[[nodiscard]] std::vector<std::string_view> FormItems(std::string_view a_list);
 
 	// Spell struggles. Its own struct in Config, so what was there keeps its place.
 	struct StruggleConfig
@@ -739,7 +791,7 @@ namespace Crossfire::Core
 		// [Show]
 		bool  lockBursts{ true };
 		float cameraShake{ 0.4f };
-		bool  bar{ true };         // the struggle bar (Surge Breakpoint's look, his yes - checklist 318)
+		bool  bar{ true };         // the struggle bar
 		float barHeight{ 82.0f };  // percent of the way down the screen
 		float barScale{ 1.0f };
 		float barOpacity{ 0.9f };
@@ -777,7 +829,7 @@ namespace Crossfire::Core
 		bool  designs{ true };                // a clash's own designed effect, on top of its burst
 		bool  designsBySize{ true };          // ... sized by the stronger spell's strength (DesignSize)
 		bool  pairsLead{ false };             // under a pair design the two spells' own bursts step back, smaller and dimmer
-		bool  groundBursts{ true };           // the player's spell striking the ground or a wall bursts there, at any Heat (his 1106)
+		bool  groundBursts{ true };           // the player's spell striking the ground or a wall bursts there, at any Heat
 		bool  groundSurfaces{ true };         // ... and the surface answers (stone, snow, water, wood)
 		bool  groundSurge{ true };            // ... bigger in Surge
 		float clashLight{ 100.0f };           // percent: the real light a clash's design casts (0 = none)
@@ -813,16 +865,34 @@ namespace Crossfire::Core
 		Config();
 	};
 
-	// Reads an ini's text into `a_config` - only what the text sets; a line it cannot use is skipped and said in
-	// `a_warnings` (with its line number). Out-of-range numbers are clamped (and said). Never throws on bad text.
-	void ParseIni(std::string_view a_text, Config& a_config, std::vector<std::string>& a_warnings);
+	// The rules file's text, or a patch's, into `a_config`: its [Elements], [Reactions] and [Exclude]. A line it cannot use is skipped and
+	// said in `a_warnings` (with its line number); any other section is said and passed over. Never throws on bad text.
+	void ParseRules(std::string_view a_text, Config& a_config, std::vector<std::string>& a_warnings);
 
-	// every setting the file holds with its value now (an on / off one as 0 / 1), in the file's order
+	// every setting with its value now (an on / off one as 0 / 1)
 	[[nodiscard]] std::vector<std::pair<std::string_view, float>> SettingValues(const Config& a_config);
 
-	// the settings file the menu writes: [General] .. [Debug], every value, nothing from the rules. Every key is unique
-	// across the sections, since RangeOf finds a setting by its key alone.
-	[[nodiscard]] std::string WriteSettings(const Config& a_config);
+	// the numbers no menu shows: each a line of Crossfire - Advanced Settings.ini, in this order
+	struct Number
+	{
+		std::string_view section, key, note;
+		float            def{ 0.0f }, lo{ 0.0f }, hi{ 0.0f };
+		bool             whole{ false }, common{ false };
+	};
+	inline constexpr std::size_t                      kNumbers = 59;
+	[[nodiscard]] const std::array<Number, kNumbers>& Numbers();
+	[[nodiscard]] std::vector<float>                  NumbersOf(const Config& a_config);
+	void                                              SetNumbers(Config& a_config, std::span<const float> a_values);
+
+	// the switches and sliders of the two clash pages: [Clashes] and [Struggles] in the menu's file, after its [Settings]
+	[[nodiscard]] std::string WriteMenu(const Config& a_config);
+	// ... read back over a_config; false when the text holds neither section
+	bool ReadMenu(std::string_view a_text, Config& a_config, std::vector<std::string>& a_warnings);
+	// each of them that a_edited changed from a_before goes into a_to: a change made elsewhere meanwhile stays
+	void TakeMenu(Config& a_to, const Config& a_edited, const Config& a_before);
+
+	// how big the struggle bar is drawn on a screen a_lines high: a_scale at 1080 lines, the same share of the screen on any other
+	[[nodiscard]] float BarSize(float a_scale, float a_lines) noexcept;
 
 	// settings that can be changed from the menu are clamped to these
 	struct Range
@@ -833,7 +903,6 @@ namespace Crossfire::Core
 }
 
 // ------------------------------------------------------------------ template definitions
-#include <numeric>
 
 namespace Crossfire::Core
 {
@@ -870,7 +939,7 @@ namespace Crossfire::Core
 				}
 				const Body& x = a_bodies[i];
 				const Body& y = a_bodies[j];
-				if (x.immune && y.immune && !(x.lockable && y.lockable) && !(x.bolt && y.bolt)) {
+				if (!MayMeet(x, y)) {
 					continue;
 				}
 				const std::size_t lo = std::min(i, j), hi = std::max(i, j);

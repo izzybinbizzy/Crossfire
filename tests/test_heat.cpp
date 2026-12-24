@@ -8,6 +8,7 @@
 #include "HandFactor.h"
 #include "SettingsText.h"
 #include "AdvancedSettingsChecks.h"
+#include "../src/ClashCore.cpp"  // the clashes' lines of the settings files
 #include "Po3TweaksChecks.h"
 #include "SettingsFileChecks.h"
 #include "ShaderTextChecks.h"
@@ -268,7 +269,7 @@ namespace
 		a.SetHeat(82.0f);
 		CHECK(a.PressKey(narrow) == Release::kMisfire);
 
-		// two held spells of different schools at once (his roadmap's concentration check): no switch loss frame after frame -
+		// two held spells of different schools at once: no switch loss frame after frame -
 		// the shared bar fills as each hand's hold adds; a new hold of another school, or a cast of one, costs the switch once
 		{
 			Tuning h;
@@ -311,7 +312,7 @@ namespace
 			CHECK(one.Charge(h) < cast);
 		}
 
-		// a spell the ward stops (his roadmap's ward interaction): its points feed the bar at WardFeed and add no Heat; nothing
+		// a spell the ward stops: its points feed the bar at WardFeed and add no Heat; nothing
 		// when switched off, at 0, for no number or a negative one; never past full
 		{
 			Tuning w;
@@ -687,6 +688,18 @@ namespace
 		CHECK(started > 0 && misfired > 0);  // the random sessions reached both
 	}
 
+	// a misfire that sheds more Heat than there is leaves none, never less than none
+	void MisfireFloor()
+	{
+		Tuning t;
+		t.mode = SurgeMode::kKey;
+		t.misfireDrop = 100.0f;
+		Meter m;
+		m.SetCharge(t, 100.0f);
+		m.SetHeat(95.0f);
+		CHECK(m.PressKey(t) == Release::kMisfire && m.HeatNow() == 0.0f && m.Misfires() == 1 && m.StageNow(t) == Stage::kCold);
+	}
+
 	void Counting()
 	{
 		using K = SpellFacts::Kind;
@@ -707,9 +720,23 @@ namespace
 
 	void SlowMagicka()
 	{
-		// natural regeneration (a small rise) is slowed; a potion (a rise beyond what regeneration gives) is not
+		// what the game gives: 100 magicka at 3 percent a second, half as fast again by an enchantment, a third of it in a fight
+		CHECK(Near(NaturalRegen(100.0f, 3.0f, 100.0f, 1.0f, 1.0f), 3.0f) && Near(NaturalRegen(200.0f, 3.0f, 150.0f, 1.0f, 0.5f), 4.5f) && Near(NaturalRegen(100.0f, 3.0f, 100.0f, 0.33f, 1.0f), 0.99f));
+		CHECK(Near(NaturalRegen(100.0f, -3.0f, 100.0f, 1.0f, 1.0f), 0.0f) && Near(NaturalRegen(std::nanf(""), 3.0f, 100.0f, 1.0f, 1.0f), 0.0f));
+		// a potion that restores over time, beside regeneration: all of its share stays, frame by frame
+		{
+			float       magicka = 10.0f;
+			const float natural = NaturalRegen(100.0f, 3.0f, 100.0f, 1.0f, kFrame);
+			for (int i = 0; i < 600; ++i) {
+				const float before = magicka;
+				magicka += natural + 5.0f * kFrame;
+				magicka -= TakeBack(before, magicka, natural, 0.4f);
+			}
+			CHECK(Near(magicka, 10.0f + 50.0f + 12.0f, 0.05f));  // the potion's 50 whole, 40 percent of regeneration's 30
+		}
+		// natural regeneration is slowed; what comes over it is not
 		CHECK(Near(TakeBack(50.0f, 51.0f, 2.0f, 0.4f), 0.6f));
-		CHECK(Near(TakeBack(50.0f, 90.0f, 2.0f, 0.4f), 0.0f));
+		CHECK(Near(TakeBack(50.0f, 90.0f, 2.0f, 0.4f), 1.2f));  // a potion of 38 with two of regeneration: the two are slowed
 		CHECK(Near(TakeBack(50.0f, 49.0f, 2.0f, 0.4f), 0.0f));  // spent magicka is never touched
 		CHECK(Near(TakeBack(50.0f, 51.0f, 2.0f, 1.0f), 0.0f));  // no penalty: nothing taken
 		CHECK(Near(TakeBack(50.0f, 51.0f, 2.0f, 0.0f), 1.0f));  // 0%: all of it
@@ -771,7 +798,7 @@ namespace
 		CHECK(h.Changed(0.35f) && h.Changed(std::numeric_limits<float>::quiet_NaN()) && h.sent == 1.0f);
 		CHECK(!h.Changed(std::numeric_limits<float>::infinity()));
 
-		// on inverse-square lighting the cutoff a hand light takes (AU20): at the factor 1 it stays; at any factor the light's reach,
+		// on inverse-square lighting the cutoff a hand light takes: at the factor 1 it stays; at any factor the light's reach,
 		// as the shader works it out (reach^2 = K x 4 fade / cutoff - offset x size^2), is exactly that factor times its own - for a
 		// small light and a large one, a dim and a bright one, the hand cooling below 1 too
 		CHECK(Near(HandFactor::ReachCutoffFactor(1.0f, 1.0f, 1.2f, 0.2f, 1.414f), 1.0f));
@@ -877,16 +904,36 @@ namespace
 		CHECK(r.taken == static_cast<int>(std::size(SettingsText::kMenuKeys)));
 		CHECK(menu.str().find("ChargeSpeed") == std::string::npos && menu.str().find("[Settings]\nEnabled=0\nPreset=2\n") != std::string::npos);
 		CHECK(advanced.find("Enabled") == std::string::npos && advanced.find("\n[Heat]\n") != std::string::npos);
-		// a Visual preset whose other file is still to be saved: one line more, read back, and none when there is nothing to finish
+		// the menu's file as it is written whole, the clash pages' sections behind the settings': each reader takes its own half and says
+		// nothing of the other's
 		{
-			auto half = s;
-			half.visualsToFinish = 2;
-			std::stringstream out;
-			SettingsText::WriteMenu(out, half);
-			CHECK(out.str() == menu.str() + "VisualPresetToFinish=2\n");
-			Settings   again;
-			const auto read = SettingsText::Read(out, again);
-			CHECK(again.visualsToFinish == 2 && read.problems.empty() && !SettingsText::Apply(again, "VisualPresetToFinish", 1));
+			Crossfire::Core::Config clash;
+			clash.enabled = false;
+			clash.struggle.rally = false;
+			const auto               whole = menu.str() + Crossfire::Core::WriteMenu(clash);
+			std::istringstream       in(whole);
+			Settings                 again;
+			const auto               read = SettingsText::Read(in, again);
+			Crossfire::Core::Config  clashBack;
+			std::vector<std::string> said;
+			CHECK(Crossfire::Core::ReadMenu(whole, clashBack, said) && said.empty() && !clashBack.enabled && !clashBack.struggle.rally);
+			CHECK(read.problems.empty() && read.taken == r.taken && again.enabled == s.enabled && again.preset == 2);
+		}
+		// the words people write, the last of two lines, a value held at its range's end said, a number put here told where it belongs
+		{
+			std::istringstream in("[Settings]\nEnabled=off\nMisfire=TRUE\nMisfire=no\nBoost=yes\nPreset=yes\nPreset=9\nHeatUp=120\nVisualPick=3\n");
+			Settings           again;
+			const auto         read = SettingsText::Read(in, again);
+			CHECK(!again.enabled && !again.tuning.misfire && again.boost == Heat::Boost::kAll && again.preset == 2);
+			CHECK(read.problems.size() == 4 && read.problems[0] == "Preset=yes: not a whole number; the default stays" && read.problems[1] == "Preset=9: not a value it takes; 2 is used");
+			CHECK(read.problems[2].find("Advanced Settings.ini") != std::string::npos);
+			std::string flood = "[Settings]\n";
+			for (int i = 0; i < 500; ++i) {
+				flood += std::string(300, 'x') + "=1\n";
+			}
+			std::istringstream many(flood);
+			const auto         capped = SettingsText::Read(many, again);
+			CHECK(capped.problems.size() == IniText::kMostProblems + 1 && capped.problems[0].size() < 100);
 		}
 		CHECK(advanced.find("; How fast Heat climbs, in percent. The Difficulty preset sets it unless a file changes it.\nHeatUp ") != std::string::npos);
 		CHECK(advanced.find("HeatUp          = 130   ; default 100 - range 25 to 300\n") != std::string::npos);  // each line explained
@@ -923,7 +970,65 @@ namespace
 			CHECK(round == Settings{});
 		}
 		AdvancedSettingsChecks::Run(Check);
-		AdvancedSettingsChecks::Table(Check, SettingsText::kAdvancedKnobs);
+		// every line of the file, the clashes' numbers with it: notes, ranges and defaults hold, and no key stands in two sections (a key
+		// under a wrong section is still found)
+		AdvancedSettingsChecks::Table(Check, SettingsText::Lines());
+		{
+			std::set<std::string> once;
+			bool                  known = true;
+			for (const auto& k : SettingsText::Lines()) {
+				once.insert(AdvancedSettings::Detail::Lower(k.key));
+				known = known && AdvancedLayout::Rank(k.section) < AdvancedLayout::kOrder.size();
+			}
+			CHECK(known && once.size() == SettingsText::kLineCount);
+			// a preset's number under the player's own line, a clash number beside them: each file's lines land where they belong
+			auto       values = AdvancedSettings::Defaults(SettingsText::Lines());
+			const auto custom = SettingsText::CustomOver("[Heat]\nHeatUp=150\n[Struggle]\nPushTime=9.5\n[Clashes]\nWeakenDamage=off\n", values);
+			CHECK(values.size() == SettingsText::kLineCount && custom[SettingsText::KnobIndex("HeatUp")] && std::ranges::count(custom, true) == 3);
+			Crossfire::Core::Config clash;
+			Crossfire::Core::SetNumbers(clash, std::span<const float>(values).subspan(SettingsText::kKnobCount));
+			CHECK(clash.struggle.pushTime == 9.5f && !clash.weakenDamage && clash.maxDistance == Crossfire::Core::Config{}.maxDistance);
+			Settings aedra;
+			SettingsText::SetKnobs(aedra, SettingsText::WithPreset(values, custom, 2));
+			CHECK(aedra.tuning.heatUp == 1.5f && aedra.tuning.heatDown == 0.8f);
+		}
+
+		// the advanced files read again while the game runs: what is changed during the read stays, a preset picked after it goes over it
+		{
+			const auto band = SettingsText::KnobIndex("BandLow"), volume = SettingsText::KnobIndex("SoundVolume");
+			const bool known = band < SettingsText::kKnobCount && volume < SettingsText::kKnobCount;
+			CHECK(known);
+			if (known) {
+				const std::vector<float>         was(SettingsText::kKnobCount, 1.0f), fresh(SettingsText::kKnobCount, 2.0f), picked(SettingsText::kKnobCount, 3.0f);
+				const std::vector<std::uint64_t> none(SettingsText::kKnobCount, 0);
+				const auto                       after = [&](const SettingsText::Reload& a_r) { return SettingsText::AfterReload(a_r, fresh, picked); };
+				SettingsText::Reload             reload{ .now = was, .before = was, .edits = none, .editsBefore = none, .pick = 5, .pickBefore = 5 };
+				CHECK(after(reload) == fresh);  // nothing touched: the files' values
+				reload.now[band] = 7.0f;
+				reload.edits[band] = 6;
+				CHECK(after(reload)[band] == 7.0f && after(reload)[volume] == 2.0f);  // edited: it stays, the rest is the files'
+				reload.now[band] = 1.0f;
+				CHECK(after(reload)[band] == 1.0f);  // edited back to where it began: still the player's
+				reload.pick = 7;
+				reload.now[band] = 3.0f;
+				CHECK(after(reload)[band] == 2.0f);  // a preset picked after the edit: worked out again on the new files
+				reload.pick = 6;
+				reload.edits[band] = 7;
+				reload.now[band] = 8.0f;
+				CHECK(after(reload)[band] == 8.0f);  // edited after the pick: it stays
+				reload.now[band] = 3.0f;
+				CHECK(after(reload)[band] == 3.0f);  // ... also when it is the very value the pick gave
+				reload.edits[volume] = 6;
+				reload.pick = 9;
+				reload.now[volume] = 3.0f;
+				CHECK(after(reload)[volume] == 3.0f);  // no preset names it: a pick never takes the edit away
+				reload = { .now = was, .before = was, .edits = none, .editsBefore = none, .pick = 5, .pickBefore = 5 };
+				reload.now[volume] = 9.0f;
+				CHECK(after(reload)[volume] == 9.0f);  // changed with no edit counted: it stays
+				reload.now.resize(1);
+				CHECK(after(reload) == fresh);  // lists of different lengths: never read past an end
+			}
+		}
 
 		// the order a number is settled in (the master's ruling, framework section 8): the shipped default, the preset picked,
 		// the player's own line - one in the Custom file (even at the default's value) or one changed in the shipped file
@@ -942,14 +1047,11 @@ namespace
 				const auto aedra = SettingsText::WithPreset(files, custom, 2);
 				CHECK(aedra[band] == 40.0f && aedra[charge] == 100.0f && aedra[red] == 80.0f && aedra[marks] == 6.0f);
 				CHECK(SettingsText::WithPreset(files, custom, 99) == files);  // no such preset: the files as they are
-				std::istringstream customFile("[Heat]\nRedLine = 70\n[Surge]\nChargeSpeed = 9999\nNope = 1\nBandLow = many\n");
-				const auto         set = SettingsText::CustomSet(customFile);
-				CHECK(set[red] && set[charge] && !set[band] && std::ranges::count(set, true) == 2);
 				// the values and the set from one read: the same knobs set, their numbers laid over the files, the rest untouched
 				const std::string_view sameFile = "[Heat]\nRedLine = 70\n[Surge]\nChargeSpeed = 9999\nNope = 1\nBandLow = many\n";
 				auto                   over = files;
 				const auto             setOver = SettingsText::CustomOver(sameFile, over);
-				CHECK(setOver == set);
+				CHECK(setOver[red] && setOver[charge] && !setOver[band] && std::ranges::count(setOver, true) == 2);
 				CHECK(over[red] == 70.0f && over[band] == files[band] && over[marks] == files[marks] && over[charge] != files[charge]);
 				// a preset picked in the game goes over the files as last read the same way
 				Settings picked;
@@ -969,7 +1071,7 @@ namespace
 		CHECK(e.surgeKey == 0);
 		CHECK(e.preset == Settings{}.preset);
 		CHECK(e.handGlow);
-		CHECK(re.problems.size() == 3 && re.taken == 3);
+		CHECK(re.problems.size() == 6 && re.taken == 3);  // three skipped, three held at the end of their range
 		CHECK(std::ranges::count_if(re.problems, [](const std::string& p) { return p.starts_with("ChargeSpeed: a number of Crossfire - Advanced Settings.ini"); }) == 1);
 
 		// the menu's keys count in [Settings] (any case) alone; every other section - another mod's, a number's - is left alone
@@ -1039,7 +1141,7 @@ namespace
 		CHECK(!SettingsText::VisualsOf(vis, std::array<bool, 6>{ true, false, false, false, false, false }).has_value());  // one turned back on: Custom
 		SettingsText::ApplyVisuals(vis, false);
 		CHECK(SettingsText::ClashVisuals(vis, false) == kAllOn && SettingsText::VisualsOf(vis, kAllOn) == std::optional<int>{ 0 });
-		CHECK(SettingsText::Apply(vis, "PerformanceClashLight", 0) && SettingsText::Apply(vis, "PerformanceMarks", 1));  // his own pick
+		CHECK(SettingsText::Apply(vis, "PerformanceClashLight", 0) && SettingsText::Apply(vis, "PerformanceMarks", 1));
 		SettingsText::ApplyVisuals(vis, true);
 		CHECK(!vis.marks && !vis.focusFlare && vis.handGlow);
 		const std::array<bool, 6> lightKept{ false, true, false, false, false, false };
@@ -1048,8 +1150,27 @@ namespace
 		CHECK(SettingsText::KeyName(34) == "G");
 		CHECK(SettingsText::KeyName(2) == "1");
 		CHECK(SettingsText::KeyName(11) == "0");
-		CHECK(SettingsText::KeyName(256) == "Mouse button 1");
-		CHECK(SettingsText::KeyName(270) == "Gamepad button 5");
+		CHECK(SettingsText::KeyName(256) == "Left Mouse Button" && SettingsText::KeyName(259) == "Mouse button 4" && SettingsText::KeyName(76) == "Num 5" && SettingsText::KeyName(43) == "\\");
+		CHECK(SettingsText::KeyName(270) == "Start" && SettingsText::KeyName(276) == "A Button" && SettingsText::KeyName(281) == "Right Trigger");
+		{
+			// every pad code has its name and its way back to the game's own id; every name is there once
+			std::set<std::string> once;
+			for (const auto& k : SettingsText::kKeyNames) {
+				once.insert(k.name);
+			}
+			CHECK(once.size() == std::size(SettingsText::kKeyNames));
+			for (int code = 266; code <= 281; ++code) {
+				CHECK(SettingsText::GamepadCode(SettingsText::GamepadId(code)) == code && !SettingsText::KeyName(code).starts_with("Gamepad"));
+			}
+			CHECK(SettingsText::GamepadId(265) == 0 && SettingsText::GamepadId(282) == 0 && SettingsText::GamepadId(34) == 0);
+			// what makes a preset custom, by its name in the files
+			Settings custom;
+			CHECK(SettingsText::FirstOff(custom) == nullptr);
+			custom.tuning.burst = 9.0f;
+			CHECK(std::string_view(SettingsText::FirstOff(custom)) == "BurstSeconds");
+			custom.preset = 0;
+			CHECK(std::string_view(SettingsText::FirstOff(custom)) == "Gate");
+		}
 		CHECK(SettingsText::KeyName(0) == "none");
 
 		// gamepad buttons in SKSE's numbering: the XInput masks (0x0400 and 0x0800 are not buttons), then the triggers' ids
@@ -1065,34 +1186,18 @@ namespace
 		CHECK(SettingsText::GamepadCode(0x0003) == -1);
 		static_assert(SettingsText::GamepadCode(0x2000) == 277);  // B, worked out at compile time
 
-		// the two settings files that ship are exactly what the plugin writes for the built-in defaults (made with
-		// test_heat --write-menu, and with ADVANCED_DEFAULTS_WRITE set for the Advanced Settings file), and read back to them
+		// the Advanced Settings file that ships is exactly what the plugin writes for the built-in defaults (made with ADVANCED_DEFAULTS_WRITE
+		// set), and reads back to them; the menu's file is the player's and ships in no download
 		std::string here = __FILE__;
 		here = here.substr(0, here.find_last_of("/\\") + 1);
-		const auto shippedText = [&here](const char* a_name) {
-			std::ifstream     in(here + "../package/SKSE/Plugins/" + a_name, std::ios::binary);
-			std::stringstream text;
-			text << in.rdbuf();
-			auto s = text.str();
-			std::erase(s, '\r');  // a Windows checkout may turn the line ends into CRLF; the plugin reads either
-			return std::pair{ in.good() || in.eof(), s };
-		};
-		const auto [menuOk, shippedMenu] = shippedText("Crossfire.ini");
-		std::stringstream defaultMenu;
-		SettingsText::WriteMenu(defaultMenu, Settings{});
-		CHECK(menuOk && shippedMenu == defaultMenu.str());
-		AdvancedSettingsChecks::Shipped(Check, here + "../package/SKSE/Plugins", SettingsText::kAdvancedTitle, SettingsText::kAdvancedKnobs,
-			SettingsText::kResetNote, true);
-		std::stringstream shippedMenuIn(shippedMenu);
-		Settings          fromFile;
-		fromFile.enabled = false;
-		const auto    rs = SettingsText::Read(shippedMenuIn, fromFile);
+		AdvancedSettingsChecks::Shipped(Check, here + "../package/SKSE/Plugins", SettingsText::kAdvancedTitle, SettingsText::Lines(), SettingsText::kResetNote, true);
+		CHECK(!std::filesystem::exists(here + "../package/SKSE/Plugins/Crossfire.ini") && !std::filesystem::exists(here + "../package/SKSE/Plugins/Crossfire Clashes.ini"));
 		std::ifstream shippedAdvanced(AdvancedSettings::MainPath(here + "../package/SKSE/Plugins", SettingsText::kAdvancedTitle), std::ios::binary);
-		const auto    rShipped = AdvancedSettings::Read(shippedAdvanced, SettingsText::kAdvancedKnobs);
-		SettingsText::SetKnobs(fromFile, SettingsText::WithPreset(rShipped.values, std::vector<bool>(SettingsText::kKnobCount, false), static_cast<std::size_t>(fromFile.preset)));
+		const auto    rShipped = AdvancedSettings::Read(shippedAdvanced, SettingsText::Lines());
+		CHECK(rShipped.complete && rShipped.warnings.empty() && rShipped.values == AdvancedSettings::Defaults(SettingsText::Lines()));
+		Settings fromFile;
+		SettingsText::SetKnobs(fromFile, SettingsText::WithPreset(rShipped.values, std::vector<bool>(SettingsText::kLineCount, false), static_cast<std::size_t>(fromFile.preset)));
 		CHECK(fromFile == Settings{});
-		CHECK(rs.problems.empty() && rShipped.complete && rShipped.warnings.empty());
-		CHECK(rs.taken == static_cast<int>(std::size(SettingsText::kMenuKeys)));
 	}
 
 	// ------------------------------------------------------------------ the overcharge on the spells (Surge.h)
@@ -1100,10 +1205,35 @@ namespace
 	{
 		using Surge::Phase;
 		// the burnout dip: down at the start, whole again at the end, rising the whole way
-		// the 1 % steps a grown model is kept at (OV-a): the same step writes nothing again
+		// the 1 % steps a grown model is kept at: the same step writes nothing again
 		CHECK(Surge::SizeStep(1.0f) == 100 && Surge::SizeStep(1.004f) == 100 && Surge::SizeStep(1.006f) == 101);
 		CHECK(Surge::SizeStep(2.0f) == 200 && Surge::SizeStep(0.0f) == 0 && Surge::SizeStep(-1.0f) == 0);
 		CHECK(Surge::SizeStep(std::nanf("")) == -1 && Surge::SizeStep(1e30f) == 10000);
+		// what lingers: from its stage up by the Heat, and through all of Surge at its strongest, its Heat spent or not
+		CHECK(Near(Surge::Lingers(Phase::kBuilding, 0.25f, 0.25f), 0.0f) && Near(Surge::Lingers(Phase::kBuilding, 0.625f, 0.25f), 0.5f) && Near(Surge::Lingers(Phase::kBuilding, 1.0f, 0.25f), 1.0f));
+		CHECK(Near(Surge::Lingers(Phase::kSurge, 0.0f, 0.5f), 1.0f) && Near(Surge::Lingers(Phase::kBurnout, 0.0f, 0.5f), 0.0f));
+		CHECK(Near(Surge::Lingers(Phase::kBuilding, 1.0f, 1.0f), 0.0f) && Near(Surge::Lingers(Phase::kBuilding, std::nanf(""), 0.5f), 0.0f));
+		// the Heat bar's four pieces are its stages, at the lines as shipped and as a player moved them
+		{
+			Heat::Tuning lines;
+			CHECK(Near(Heat::StageShare(25.0f, lines), 0.25f) && Near(Heat::StageShare(50.0f, lines), 0.5f) && Near(Heat::StageShare(75.0f, lines), 0.75f) && Near(Heat::StageShare(60.0f, lines), 0.6f));
+			lines.at[0] = 10.0f;
+			lines.at[1] = 60.0f;
+			lines.at[2] = 90.0f;
+			CHECK(Near(Heat::StageShare(5.0f, lines), 0.125f) && Near(Heat::StageShare(10.0f, lines), 0.25f) && Near(Heat::StageShare(35.0f, lines), 0.375f) && Near(Heat::StageShare(95.0f, lines), 0.875f));
+			CHECK(Near(Heat::StageShare(0.0f, lines), 0.0f) && Near(Heat::StageShare(100.0f, lines), 1.0f) && Near(Heat::StageShare(1e9f, lines), 1.0f) && Near(Heat::StageShare(std::nanf(""), lines), 0.0f));
+			lines.at[0] = lines.at[1] = lines.at[2] = 50.0f;  // lines on each other: still a share, never a number that is none
+			float last = 0.0f;
+			for (float h = 0.0f; h <= 100.0f; h += 0.5f) {
+				const float share = Heat::StageShare(h, lines);
+				CHECK(std::isfinite(share) && share >= last && share <= 1.0f);
+				last = share;
+			}
+			// a bonus that is no number is none
+			Heat::Tuning broken;
+			broken.surgeBonus = broken.bonusPerStage = std::nanf("");
+			CHECK(Heat::StageBonus(broken, Heat::Stage::kSurge) == 1.0f && Heat::StageBonus(broken, Heat::Stage::kHot) == 1.0f);
+		}
 		CHECK(Near(Surge::BurnoutDip(1.0f), Surge::kDipFloor));
 		CHECK(Near(Surge::BurnoutDip(0.0f), 1.0f));
 		CHECK(Near(Surge::BurnoutDip(0.5f), (1.0f + Surge::kDipFloor) / 2.0f));
@@ -1155,7 +1285,7 @@ namespace
 		// an explosion or hazard keeps its share of the growth it was made at, never smaller than the game made it
 		CHECK(Near(Surge::ImpactSize(2.0f, 0.75f), 1.75f) && Near(Surge::ImpactSize(2.0f, 9.0f), 2.0f));
 		CHECK(Near(Surge::ImpactSize(0.5f, 1.0f), 1.0f) && Near(Surge::ImpactSize(std::nanf(""), std::nanf("")), 1.0f));
-		// the first-person cap (his roadmap): only in first person, only a growth past it; a shrink and third person untouched
+		// the first-person cap: only in first person, only a growth past it; a shrink and third person untouched
 		CHECK(Near(Surge::HandSize(1.75f, true, 0.5f), 1.5f) && Near(Surge::HandSize(1.75f, false, 0.5f), 1.75f));
 		CHECK(Near(Surge::HandSize(1.2f, true, 0.5f), 1.2f) && Near(Surge::HandSize(0.6f, true, 0.0f), 0.6f) && Near(Surge::HandSize(2.5f, true, 0.0f), 1.0f));
 		CHECK(Near(Surge::HandSize(3.0f, true, 2.0f), 3.0f) && Near(Surge::HandSize(2.5f, true, std::nanf("")), 1.0f) && Near(Surge::HandSize(2.0f, true, 9.0f), 2.0f));
@@ -1242,15 +1372,17 @@ namespace
 	{
 		Marks::Rules               r;  // 6 alive, 8 s, merge 60, radius 80, tick 0.5
 		Marks::Pool                pool;
-		std::vector<std::uint32_t> ended, ticked;
+		std::vector<std::uint32_t> ended;
+		std::vector<Marks::Due>    ticked;
 
-		// MK3: a mark's next change is its next hurt, then its end; with none, the largest float
+		// a mark's next change is its next hurt, then its end; with none, the largest float
 		{
 			Marks::Pool timed;
 			CHECK(timed.SecondsToNext(r) == std::numeric_limits<float>::max());
 			timed.Add({ 0, 0, 0 }, 1, r);
 			CHECK(Near(timed.SecondsToNext(r), 0.5f));
-			std::vector<std::uint32_t> e, t;
+			std::vector<std::uint32_t> e;
+			std::vector<Marks::Due>    t;
 			timed.Advance(0.2f, r, e, t);
 			CHECK(Near(timed.SecondsToNext(r), 0.3f));
 			// a life of 7.75 s: its last hurt (7.5 s) does not fall on its end, where float rounding alone would decide it
@@ -1269,7 +1401,8 @@ namespace
 					if (a_sleep && slept < wait) {
 						continue;
 					}
-					std::vector<std::uint32_t> en, ti;
+					std::vector<std::uint32_t> en;
+					std::vector<Marks::Due>    ti;
 					p.AdvanceSpan(slept, life, en, ti);
 					++wakes;
 					a_hurts += static_cast<int>(ti.size());
@@ -1296,10 +1429,12 @@ namespace
 			}
 			// a span holding two hurts ticks twice, one step at a time
 			Marks::Pool                twice;
-			std::vector<std::uint32_t> en, ti;
+			std::vector<std::uint32_t> en;
+			std::vector<Marks::Due>    ti;
 			twice.Add({ 0, 0, 0 }, 1, r);
 			twice.AdvanceSpan(1.1f, r, en, ti);
 			CHECK(ti.size() == 2 && en.empty() && !twice.All().empty() && Near(twice.All()[0].age, 1.1f));
+			CHECK(ti.size() == 2 && Near(static_cast<float>(ti[0].at), 0.5f) && Near(static_cast<float>(ti[1].at), 1.0f));  // when each came due, not when it was seen
 		}
 
 		// a new mark, then an impact close by of the same element refreshes it; another element or far away is a new mark
@@ -1378,7 +1513,8 @@ namespace
 		CHECK(std::ranges::find(ended, t.id) != ended.end());
 		CHECK(ticks >= 15 && ticks <= 16);  // 8 s at one tick each 0.5 s
 		CHECK(!close);
-		std::vector<std::uint32_t> e2, t2;
+		std::vector<std::uint32_t> e2;
+		std::vector<Marks::Due>    t2;
 		Marks::Pool                longFrame;
 		longFrame.Add({ 0, 0, 0 }, 1, r);
 		longFrame.Advance(5.0f, r, e2, t2);  // a long frame counts as 0.25 s, one tick at most
@@ -1402,6 +1538,58 @@ namespace
 		CHECK(gone.size() == 1 && placed.All().empty());
 
 		// the reach: across and up / down
+		// six big bolts within a big mark's own ground are one mark; the same six of size 1 there are not
+		{
+			Marks::Pool grown, many;
+			for (int i = 0; i < 6; ++i) {
+				grown.Add({ 100.0f * static_cast<float>(i % 2), 0, 0 }, 1, r, 0, 2.0f);
+				many.Add({ 100.0f * static_cast<float>(i % 2), 0, 0 }, 1, r);
+			}
+			CHECK(grown.All().size() == 1 && many.All().size() == 2);
+		}
+		// marks lying over each other hurt one who stands in them once a tick, not once each
+		{
+			Marks::Pool p;
+			Marks::Once once;
+			for (int i = 0; i < 6; ++i) {  // one a tenth of a second, too far apart to be one
+				p.Add({ 61.0f * static_cast<float>(i % 3), 61.0f * static_cast<float>(i / 3), 0 }, 1, r);
+				std::vector<std::uint32_t> over;
+				std::vector<Marks::Due>    dues;
+				p.Advance(0.1f, r, over, dues);
+			}
+			CHECK(p.All().size() == 6);
+			int due = 0, hurt = 0;
+			for (int i = 0; i < 240; ++i) {  // four seconds
+				std::vector<std::uint32_t> over;
+				std::vector<Marks::Due>    dues;
+				p.Advance(1.0f / 60.0f, r, over, dues);
+				for (const auto& d : dues) {
+					++due;
+					hurt += once.Take(7, d.at, r.tick) ? 1 : 0;
+				}
+			}
+			CHECK(due >= 46 && due <= 49);
+			CHECK(hurt >= 7 && hurt <= 9);  // four seconds at a hurt each half second
+			CHECK(once.Take(8, 0.0, r.tick) && !once.Take(8, 0.4, r.tick) && once.Take(9, 0.4, r.tick) && once.Take(8, 0.5, r.tick));
+		}
+		// where a mark lies: the ground, the water over it, or nowhere
+		{
+			using Marks::RestsAt;
+			constexpr float reach = 120.0f;
+			const auto      absent = std::optional<float>{};
+			CHECK(RestsAt(1, 100, 20.0f, absent, reach) == 20.0f && RestsAt(2, 100, 20.0f, absent, reach) == 20.0f);
+			CHECK(!RestsAt(1, 256, 0.0f, absent, reach));    // a wall two bodies up
+			CHECK(!RestsAt(1, 400, absent, absent, reach));  // a ceiling, nothing within reach
+			CHECK(!RestsAt(1, 100, absent, 60.0f, reach));   // a lake: fire goes out, frost and shock lie on it
+			CHECK(RestsAt(2, 100, absent, 60.0f, reach) == 60.0f && RestsAt(3, 100, 10.0f, 60.0f, reach) == 60.0f);
+			CHECK(!RestsAt(1, 100, 10.0f, 60.0f, reach));
+			CHECK(RestsAt(1, 100, 80.0f, 60.0f, reach) == 80.0f);                                         // water under the ground struck: a bridge, a shore
+			CHECK(RestsAt(2, 50, 10.0f, 60.0f, reach) == 10.0f && !RestsAt(1, 50, 10.0f, 60.0f, reach));  // under water, on the bed
+			CHECK(!RestsAt(2, 50, absent, 60.0f, reach) && !RestsAt(2, 50, 60.0f, absent, reach));
+			CHECK(RestsAt(1, 100, 20.0f, std::numeric_limits<float>::max(), reach) == 20.0f);  // the game's "no water" heights
+			CHECK(RestsAt(1, 100, 20.0f, -std::numeric_limits<float>::max(), reach) == 20.0f);
+			CHECK(!RestsAt(1, std::nanf(""), 20.0f, absent, reach) && !RestsAt(1, 100, std::nanf(""), absent, reach));
+		}
 		CHECK(Marks::Inside({ 0, 0, 0 }, { 50, 50, 10 }, 80.0f));
 		CHECK(!Marks::Inside({ 0, 0, 0 }, { 70, 70, 0 }, 80.0f));  // 99 across
 		CHECK(!Marks::Inside({ 0, 0, 0 }, { 0, 0, 120 }, 80.0f));  // on a ledge above
@@ -1428,7 +1616,7 @@ namespace
 	}
 
 	// Advance over a span lands where fine frame-by-frame ticks do: across Surge's end, the cooldown's, the grace and an automatic
-	// start (ME1: the bars read on demand)
+	// start (the bars read on demand)
 	void Advancing()
 	{
 		std::mt19937 rng(20261201);
@@ -1465,7 +1653,7 @@ namespace
 			worst += same ? 0 : 1;
 		}
 		std::printf("  Advance against 1 ms ticks: 300 spans, %d apart\n", worst);
-		// a sleeping pass (Meters.cpp, ME1): it wakes after SecondsToNextChange and Advances over it - the bars land where 1 ms
+		// a sleeping pass (Meters.cpp): it wakes after SecondsToNextChange and Advances over it - the bars land where 1 ms
 		// ticks land, each sleep moves them at most about a point, and building always has a next change while anything is left
 		{
 			Tuning tt;
@@ -1511,7 +1699,7 @@ namespace
 		m.Advance(t, -3.0f);
 		CHECK(m.Idle());
 
-		// the grace ends inside a span (CodeRabbit 4914779386): Advance lands as 1 ms ticks do - the drain that began at the grace's
+		// the grace ends inside a span: Advance lands as 1 ms ticks do - the drain that began at the grace's
 		// end comes before a gate the cooling opens later (no Surge), and a gate the cooling opens before it lets Surge go
 		for (const auto& [heat, cool, surge] : { std::tuple{ 99.0f, 0.05f, false }, std::tuple{ 90.0f, 0.25f, true } }) {
 			Tuning g;
@@ -1529,7 +1717,7 @@ namespace
 			CHECK(whole.Now() == fine.Now() && (whole.Now() == Meter::State::kSurge) == surge && Near(whole.Charge(g), fine.Charge(g), 0.05f));
 		}
 
-		// AU11: a pass woken after 0.8 s asleep - the bars cool through 0.8 s less this frame, a held spell gets this frame alone
+		// a pass woken after 0.8 s asleep - the bars cool through 0.8 s less this frame, a held spell gets this frame alone
 		const auto w = SplitWake(0.8f + kFrame, kFrame);
 		CHECK(Near(w.slept, 0.8f, 1e-5f) && Near(w.frame, kFrame, 1e-7f));
 		const auto bad = SplitWake(std::nanf(""), std::nanf(""));
@@ -1537,7 +1725,7 @@ namespace
 		CHECK(SplitWake(0.1f, 0.5f).slept == 0.0f && SplitWake(0.1f, 0.5f).frame == 0.25f);  // a hitch: the frame clamped, nothing slept
 		CHECK(SplitWake(1000.0f, kFrame).slept == 60.0f);
 
-		// AU56: the ward feed - the first read only marks, a later spend feeds the difference, a new ward's lower value only re-marks
+		// the ward feed - the first read only marks, a later spend feeds the difference, a new ward's lower value only re-marks
 		CHECK(WardSpent(-1.0f, 30.0f).feed == 0.0f && WardSpent(-1.0f, 30.0f).mark == 30.0f);
 		CHECK(WardSpent(30.0f, 45.0f).feed == 15.0f && WardSpent(30.0f, 45.0f).mark == 45.0f);
 		CHECK(WardSpent(45.0f, 10.0f).feed == 0.0f && WardSpent(45.0f, 10.0f).mark == 10.0f);
@@ -1588,23 +1776,8 @@ namespace
 	}
 }
 
-int main(int argc, char** argv)
+int main()
 {
-	// the menu's settings file the package ships, as the plugin writes it for the built-in defaults: test_heat --write-menu
-	// <file> (binary, so the line ends are the plugin's own on every system). The Advanced Settings file: the shared check
-	// writes it, with ADVANCED_DEFAULTS_WRITE set (AdvancedSettingsChecks::Shipped)
-	if (argc > 2 && std::string_view(argv[1]) == "--write-menu") {
-		std::ofstream out(argv[2], std::ios::binary | std::ios::trunc);
-		Plugin::SettingsText::WriteMenu(out, Plugin::Settings{});
-		// closed before it is judged: the last buffered bytes are written (and can fail) only at the close
-		out.close();
-		return out ? 0 : 1;
-	}
-	// the old way to write the Advanced Settings file is gone: refused, never run as the tests with the file left unwritten
-	if (argc > 1 && std::string_view(argv[1]) == "--write-advanced") {
-		std::fprintf(stderr, "--write-advanced is gone: run the tests with ADVANCED_DEFAULTS_WRITE=1 to write the Advanced Settings file\n");
-		return 2;
-	}
 	Gains();
 	HeatBar();
 	Gates();
@@ -1623,8 +1796,10 @@ int main(int argc, char** argv)
 	CHECK(TranslationText::Usable("100% sure", "100 % sicher", TranslationText::Shown::kText));
 	CHECK(TranslationText::Usable("Ready", "Bereit"));
 	// a menu name stays one level whatever slashes and backslashes its translation brings
-	CHECK(TranslationText::MenuName("Clashes", "A/B") == "A\\/B" && TranslationText::MenuName("Clashes", "A\\/B") == "A\\\\\\/B");
+	CHECK(TranslationText::MenuName("Clashes", "A/B") == "A\\/B" && TranslationText::MenuName("Clashes", "A\\B") == "A\\B" && TranslationText::MenuName("Clashes", "A\\/B") == "A\\\\/B");
+	CHECK(TranslationText::MenuName("Items/Spells", "A/B") == "A/B" && TranslationText::MenuName("Items/Spells", "A\\\\/B") == "Items/Spells" && TranslationText::MenuName("Items/Spells", "/B") == "Items/Spells" && TranslationText::MenuName("Items/Spells", "A/") == "Items/Spells");
 	Counting();
+	MisfireFloor();
 	SlowMagicka();
 	HandLights();
 	SettingsFiles();

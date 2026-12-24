@@ -12,6 +12,7 @@
 #pragma once
 
 #include "HandFactor.h"
+#include "Kept.h"
 
 #include <cstring>
 
@@ -25,8 +26,7 @@ namespace LightWords
 	// the light's color is what it is drawn at, as Light Placer marks its own (LIGHT_FLAGS::Linear, powerof3): without it Open Shaders'
 	// Linear Lighting takes the color for a gamma one and deepens it
 	inline constexpr std::uint32_t kLinear = 1u << 11;
-	inline constexpr float         kK = HandFactor::kIslK;  // cutoff = 4 K fade / (reach^2 + K/2 size^2): HandFactor::CutoffFor
-	inline constexpr float         kSize = 1.414f;          // the light's size, carried in its radius' z
+	inline constexpr float         kSize = 1.414f;  // the light's size, carried in its radius' z
 
 	// read once at data load by Lighting.cpp (the shared GameLighting.h), before any light of ours is made
 	inline std::atomic<bool> gCommunityShaders{ false };
@@ -49,7 +49,7 @@ namespace LightWords
 		a_light->GetLightRuntimeData().ambient.blue = 0.0f;
 	}
 
-	// another mod's light (the hand scaling, AU20): whether it is drawn inverse square - a shader draws it so and its own flag
+	// another mod's light (the hand scaling): whether it is drawn inverse square - a shader draws it so and its own flag
 	// word says so; without that the words are its ambient color and are never read - and its cutoff, read and written as bytes
 	[[nodiscard]] inline std::array<std::uint32_t, 2> Words(RE::NiLight* a_light) noexcept
 	{
@@ -59,11 +59,6 @@ namespace LightWords
 	}
 	[[nodiscard]] inline bool  InverseSquare(RE::NiLight* a_light) noexcept { return InverseSquareDrawn() && (Words(a_light)[0] & kInverseSquare) != 0; }
 	[[nodiscard]] inline float Cutoff(RE::NiLight* a_light) noexcept { return std::bit_cast<float>(Words(a_light)[1]); }
-	inline void                SetCutoff(RE::NiLight* a_light, float a_cutoff) noexcept
-	{
-		const auto word = std::bit_cast<std::uint32_t>(std::clamp(a_cutoff, 0.01f, 0.99f));
-		std::memcpy(reinterpret_cast<std::byte*>(&a_light->GetLightRuntimeData()) + sizeof(std::uint32_t), &word, sizeof(word));
-	}
 
 	// a cutoff given back as the light had it before ours (another mod's 0.005 stays 0.005): the word exactly, never clamped
 	inline void RestoreCutoff(RE::NiLight* a_light, float a_cutoff) noexcept
@@ -82,11 +77,13 @@ namespace LightWords
 
 	[[nodiscard]] inline RE::ShadowSceneNode* Scene() { return RE::BSShaderManager::State::GetSingleton().shadowSceneNode[0]; }
 
-	// ReLight's master-and-clone (ReLight by Truman, github.com/TrumanGIT/ReLight, GPL-3.0-or-later, with his permission): a light
+	// ReLight's master-and-clone (ReLight by Truman, github.com/TrumanGIT/ReLight, GPL-3.0-or-later, with its author's permission): a light
 	// made fresh and attached at once crashes, a clone of one made earlier does not. Main thread only
+	inline auto&                           gMaster = Kept::Make<RE::NiPointer<RE::NiPointLight>>();
+	inline void                            ForgetMaster() noexcept { gMaster.reset(); }  // the main menu: made again at the next light
 	[[nodiscard]] inline RE::NiPointLight* Clone()
 	{
-		static RE::NiPointer<RE::NiPointLight> master;
+		auto& master = gMaster;
 		if (!master) {
 			const RE::NiPointer<RE::NiPointLight> fresh(RE::NiPointLight::Create());
 			const RE::NiPointer<RE::NiObject>     made(fresh ? fresh->Clone() : nullptr);  // owned: freed if it is not a light

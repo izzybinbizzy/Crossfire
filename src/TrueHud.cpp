@@ -36,10 +36,11 @@ namespace Plugin
 	{
 		using TRUEHUD_API::APIResult;
 
-		// another mod may give the special bar up later and TrueHUD sends no word of it: asked again at her next cast, never on a clock
+		// another mod may give the special bar up later and TrueHUD sends no word of it: asked again at the player's next cast, never on a clock
 		constexpr std::uint32_t kAskAtOnce = 0xFFFFFFFF;
 
 		TRUEHUD_API::IVTrueHUD2* gApi = nullptr;
+		bool                     gOld = false;  // main thread: it is there without interface 2
 		bool                     gOwned = false, gWasReady = false;
 		std::uint32_t            gAskedAtCast = kAskAtOnce;
 		bool                     gTakenLogged = false;  // said once, not at every cast
@@ -118,13 +119,15 @@ namespace Plugin
 	void FindTrueHud()
 	{
 		gApi = static_cast<TRUEHUD_API::IVTrueHUD2*>(TRUEHUD_API::RequestPluginAPI(TRUEHUD_API::InterfaceVersion::V2));
-		SKSE::log::info("TrueHUD: {}", gApi ? "found" : "not installed - the bars show only as Reticle Arcs arcs, when that is on");
+		gOld = !gApi && ::GetModuleHandleW(L"TrueHUD.dll");
+		SKSE::log::info("TrueHUD: {}", gApi ? "found" : gOld ? "installed, but too old for add-on bars - update it for the Surge bar" :
+															   "not installed - the bars show only as Reticle Arcs arcs, when that is on");
 	}
 
 	void UpdateTrueHud(const MeterView& a_v, const Settings& a_s)
 	{
 		if (!gApi) {
-			gState = static_cast<int>(TrueHudState::kMissing);
+			gState = static_cast<int>(gOld ? TrueHudState::kOld : TrueHudState::kMissing);
 			return;
 		}
 		const bool want = a_s.enabled && a_s.bar;

@@ -35,7 +35,7 @@ namespace AdvancedLayout
 	{
 		std::string_view name, note;
 	};
-	inline constexpr std::array<Section, 22> kOrder{ {
+	inline constexpr std::array<Section, 30> kOrder{ {
 		{ "General", "Who gets lights and how far from the player." },
 		{ "Brightness and Reach", "How bright the lights are and how far each reaches, beyond the menu's sliders." },
 		{ "Color", "How strong and true the light colors are." },
@@ -58,6 +58,14 @@ namespace AdvancedLayout
 		{ "Hand and Hit Lights", "How the hand lights grow and how bright a hit's afterglow is." },
 		{ "Spell Growth", "How much spells grow with the Surge bar and act wild when hot." },
 		{ "Scorch, Frost and Shock Marks", "The marks Overheating fire, frost and shock spells leave on the ground." },
+		{ "Clashes", "How strong each spell and arrow counts when two meet in the air." },
+		{ "Hits", "How near two of them must come to meet." },
+		{ "Struggle", "When two streams lock together, and how long the push lasts." },
+		{ "Power", "What decides who pushes harder in a spell struggle." },
+		{ "Aftermath", "What a breakthrough does to the one who lost." },
+		{ "Show", "The camera and the bar during a spell struggle." },
+		{ "Effects", "How big the bursts are, and how many may play." },
+		{ "Auto lock", "How bolts find their target and turn into spells coming at them." },
 		{ "Performance Preset", "Which effects the menu's Performance visual preset turns off: 1 off." },
 	} };
 

@@ -96,6 +96,19 @@ namespace AdvancedSettings
 			return out;
 		}
 
+		// a word for on or off as the number it stands for ("1", "0"); anything else as it is
+		[[nodiscard]] inline std::string_view Switch(std::string_view a_v)
+		{
+			if (a_v.size() > 5) {
+				return a_v;
+			}
+			const auto word = Lower(a_v);
+			if (word == "true" || word == "yes" || word == "on") {
+				return "1";
+			}
+			return word == "false" || word == "no" || word == "off" ? std::string_view("0") : a_v;
+		}
+
 		// a float as the number the file writes it as: 0.1f is 0.1, not 0.10000000149; a whole one is written in full
 		[[nodiscard]] inline double AsWritten(float a_v, bool a_whole) noexcept
 		{
@@ -256,7 +269,8 @@ namespace AdvancedSettings
 	}
 
 	// the file's values over a_base (one per knob): sections and keys in any case, a UTF-8 mark, blank lines and notes (; or #, a whole line
-	// or after a value) passed over; a key written twice keeps its first value. A key under another section (an older file, a section
+	// or after a value) passed over; a key written twice keeps its last value, as in every settings file of ours; a value that is 0 or 1 is also
+	// read as true / false, yes / no or on / off. A key under another section (an older file, a section
 	// renamed or misspelled) is read where it belongs when no other section has that key, and named; a key that is no setting is named
 	// with the setting it is most likely a misspelling of
 	// a_judged: the text as SettingsFile judged it (Judge, or Whole for a file read whole) - read once, never judged again
@@ -289,7 +303,7 @@ namespace AdvancedSettings
 			r.damaged = true;
 		}
 		std::vector<bool> seen(a_knobs.size(), false);
-		std::vector<bool> taken(a_knobs.size(), false);  // a number was read: a later line of the same key changes nothing
+		std::vector<bool> taken(a_knobs.size(), false);  // a number was read: a later line of the same key goes over it, and counts once
 		std::string       section, shownSection;
 		// past kMostWarnings lines one more says the rest are not named, so a file of nonsense cannot grow the list without end; once
 		// full, no warning is even made (room)
@@ -364,16 +378,18 @@ namespace AdvancedSettings
 			const auto& k = a_knobs[i];
 			if (taken[i]) {
 				if (room()) {
-					warn(std::format("[{}] {} is written twice; the first stays", k.section, k.key));
+					warn(std::format("[{}] {} is written twice; the last stays", k.section, k.key));
 				}
 				r.complete = false;
-				continue;
 			}
 			seen[i] = true;
 			// one leading + before a digit or a point is the number itself ("+0.5" is 0.5); from_chars takes no + of its own
 			std::string_view number = value;
 			if (number.size() > 1 && number.front() == '+' && (std::isdigit(static_cast<unsigned char>(number[1])) != 0 || number[1] == '.')) {
 				number.remove_prefix(1);
+			}
+			if (k.whole && k.lo == 0.0f && k.hi == 1.0f) {
+				number = Detail::Switch(number);
 			}
 			// read in double, so the range is judged on the number as written: in float 32.000001 is 32
 			double wide = 0.0;
@@ -421,10 +437,12 @@ namespace AdvancedSettings
 				}
 				r.clamped.resize(a_knobs.size(), false);
 				r.clamped[i] = true;
+			} else if (i < r.clamped.size()) {
+				r.clamped[i] = false;  // an earlier line of the same key was; this one is what holds
 			}
 			r.values[i] = v;
+			r.read += taken[i] ? 0 : 1;
 			taken[i] = true;
-			++r.read;
 		}
 		for (std::size_t i = 0; i < seen.size(); ++i) {
 			if (!seen[i]) {

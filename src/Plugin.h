@@ -13,11 +13,12 @@
 
 namespace Plugin
 {
+	// ------------------------------------------------------------------ Lighting.cpp: which lighting the game draws with
+	void ReadLighting();  // main thread, at data load (the shared GameLighting.h)
+
 	// ------------------------------------------------------------------ Settings.cpp: the settings (SettingsText.h)
 	// The one shared copy lives in Settings.cpp behind a lock: the menu (render thread), DevBench (its own thread) and the
 	// key capture (the input thread) change it while the main thread reads it every frame, so everyone works on a copy.
-	// main thread, at data load: which lighting the game draws with (Lighting.cpp, the shared GameLighting.h)
-	void                   ReadLighting();
 	[[nodiscard]] Settings Config();
 	// ... and the change count of that very copy (a_gen): an input judged by it carries the count, so a switch-off tells it apart
 	[[nodiscard]] Settings Config(std::uint64_t& a_gen);
@@ -25,26 +26,31 @@ namespace Plugin
 	// many times a second; good until this thread's next call
 	[[nodiscard]] const Settings& ConfigNow();
 	[[nodiscard]] const Settings& ConfigNow(std::uint64_t& a_gen);  // ... and the copy's own change count
-	// any thread: how many times the settings have changed - an input taken under later settings than a pass read is not the pass's
-	[[nodiscard]] std::uint64_t SettingsGen() noexcept;
-	void                        SetConfig(const Settings& a_settings);
-	bool                        ApplySetting(std::string_view a_key, int a_value);
-	void                        ApplyPreset(std::size_t a_preset);  // SettingsText::kPresets
-	// Full or Performance (kVisuals) and the clashes' six, as one operation (a pick on the menu and one on DevBench never interleave);
-	// a_save: both files saved (the menu's pick; DevBench's is not), Crossfire.ini first with a line saying the clashes' file is to follow
+	void                          SetConfig(const Settings& a_settings);
+	bool                          ApplySetting(std::string_view a_key, int a_value);
+	void                          ApplyPreset(std::size_t a_preset);  // SettingsText::kPresets
+	// any thread: Full or Performance (kVisuals), these settings' switches and the clashes' six as one operation; a_save: written too
 	void ApplyVisualPreset(bool a_performance, bool a_save = false);
-	void ClashFileSaved();      // any thread: Crossfire Clashes.ini was written - that line goes again
-	void FinishVisualPreset();  // main thread, at data load after both loads: a pick a stop cut in half is finished
 	void LoadSettings();
-	bool ReloadAdvanced();  // the Advanced Settings file and the Custom file read again (a hand edit while the game runs)
-	void SaveSettings();
+	// any thread: the Advanced Settings file and the Custom file read again; Crossfire::ReloadFiles is what the menu and DevBench call
+	bool                             ReloadAdvanced();
+	[[nodiscard]] std::vector<float> ClashNumbers();  // any thread: the clashes' numbers as those files give them (Core::Numbers)
+	void                             SaveSettings();  // any thread: Crossfire.ini, both the menu's settings and the clash pages' switches
+	// any thread: a slider is being dragged. It is saved as it is let go; a page closed with the slider still held never hears that, so
+	// the meters' pass saves it a second after the last change
+	void               SaveSoon() noexcept;
+	[[nodiscard]] bool SaveIfOwed();  // main thread, from that pass: true while one is still owed (the pass stays awake for it)
+	// main thread, at data load: Crossfire.ini's text as it was read, for the clashes' half, and whether it was missing
+	[[nodiscard]] std::string MenuFileText();
+	[[nodiscard]] bool        MenuFileMissing();
 	// Crossfire.ini was there at the start and could not be read whole: nothing is saved over it. A damaged file's values that
 	// could still be read are used (the rest stay at their defaults) - the menu says saves are held, not that the file was ignored
 	[[nodiscard]] bool MenuFileUnread() noexcept;
 	// the Advanced Settings file or its Custom file could not be read at the last read (the start, or the menu's button)
 	[[nodiscard]] bool AdvancedFilesUnread();
+	[[nodiscard]] bool AdvancedFilesDamaged();  // read, with bytes in it that are no UTF-8
 	[[nodiscard]] bool AdvancedFilesKeptOld();  // ... and it was a reload while the game ran: the numbers in use before stay
-	// the last save of Crossfire.ini failed (Crossfire.log says why)
+	// the last save of Crossfire.ini failed
 	[[nodiscard]] bool SaveFailed() noexcept;
 
 	// ------------------------------------------------------------------ Spells.cpp: what a spell is to the meter
@@ -58,7 +64,10 @@ namespace Plugin
 	[[nodiscard]] SpellInfo Read(const RE::MagicItem* a_item);
 	// the item's costliest effect (the game's own "which school is this"), else its first; null for none (the clashes read it too)
 	[[nodiscard]] const RE::EffectSetting* MainEffect(const RE::MagicItem* a_item);
-	void                                   NewReadFrame();  // main thread, each frame: Read's kept answers are from this frame on read afresh
+	// what counts, one rule for the bars, the bonus and everything drawn from them (Heat::BuildsHeat): a spell does; a staff or a scroll,
+	// healing and wards behind their switches; a shout, a power and anything else never
+	[[nodiscard]] bool Counted(const RE::MagicItem* a_item);  // any thread
+	void               NewReadFrame();                        // main thread, each frame: Read's kept answers are from this frame on read afresh
 	// whether this effect's magnitude is boosted, by the Boost setting (damage only, or every hostile effect)
 	[[nodiscard]] bool Boosted(const RE::EffectSetting* a_effect, Heat::Boost a_boost);
 
@@ -82,19 +91,19 @@ namespace Plugin
 		kMetersRunning = 2,
 		kClashesWoken = 4,
 		kClashesRunning = 8,
-		// the meters' pass asleep until a set time: nothing moves frame by frame (ME1)
+		// the meters' pass asleep until a set time: nothing moves frame by frame
 		kMetersTimed = 16
 	};
 	inline std::atomic<std::uint32_t> gArmed{ kMetersWoken | kClashesWoken };
 	[[nodiscard]] bool                MarksOpen() noexcept;                                // any thread: Overheating or Surge with marks on - the impact hooks note only then
-	[[nodiscard]] bool                NotingHitArt() noexcept;                             // any thread: her hit art is watched - the art hook notes only then
-	[[nodiscard]] bool                NotingSpells() noexcept;                             // any thread: her spells grow - the Load3D hook notes her projectiles only then
+	[[nodiscard]] bool                NotingHitArt() noexcept;                             // any thread: the player's hit art is watched - the art hook notes only then
+	[[nodiscard]] bool                NotingSpells() noexcept;                             // any thread: the player's spells grow - the Load3D hook notes their projectiles only then
 	void                              NoteProjectileLoaded(RE::Projectile* a_projectile);  // any thread: a projectile's 3D loaded (main.cpp)
-	// any thread: her hands' casting art is grown - the art copy hook sizes a new copy only then
+	// any thread: the player's hands' casting art is grown - the art copy hook sizes a new copy only then
 	[[nodiscard]] bool SizingHandArt() noexcept;
-	// any thread: an art object's model was copied (main.cpp's Clone3D hook); a copy of her hands' art is sized before it shows
+	// any thread: an art object's model was copied (main.cpp's Clone3D hook); a copy of the art in their hands is sized before it shows
 	void                        NoteArtCopy(const RE::BGSArtObject* a_art, RE::TESObjectREFR* a_ref, RE::NiAVObject* a_copy);
-	void                        PlayerBeganCast() noexcept;         // any thread: her hand began or fired a spell
+	void                        PlayerBeganCast() noexcept;         // any thread: the player's hand began or fired a spell
 	[[nodiscard]] std::uint32_t PlayerCastsNow() noexcept;          // any thread: how many so far (a retry waits for the next one, never for a clock)
 	[[nodiscard]] std::uint32_t MeterFrames() noexcept;             // any thread: the frames the pass has run (DevBench: none on a cold mod)
 	void                        NoteActorLeft(RE::FormID a_actor);  // any thread: an actor left combat or died (wakes the pass, which asks every enemy meter)
@@ -105,13 +114,10 @@ namespace Plugin
 	void                    NoteFrameCost(float a_us);  // main thread: the meters' and the clashes' time this frame
 	[[nodiscard]] FrameCost FrameCostNow();
 	[[nodiscard]] float     Multiplier(RE::Actor* a_caster, const RE::MagicItem* a_item, const RE::EffectSetting* a_effect);  // any thread
-	// a_text staged in a file of its own, then moved in whole (a crash mid-write cannot leave half a file); false and logged on failure
-	bool WriteWhole(const std::filesystem::path& a_path, std::string_view a_text, std::ios::openmode a_mode);
 	// the meters reset and every light, art and mark of ours let go; a_keepAfter: casts taken under settings newer than that stay
 	void ReleaseAll(std::uint64_t a_keepAfter = UINT64_MAX);
-	void ResetAll(std::uint64_t a_keepAfter = UINT64_MAX);  // a game is loading (every cast dropped)
-	void PressSurgeKey();                                   // any thread: the key went down (acted on next frame, if the game is not in a menu)
-	void HoldSurgeKey(bool a_down);                         // any thread: the key held or let go (the focus gate)
+	void PressSurgeKey();            // any thread: the key went down (acted on next frame, if the game is not in a menu)
+	void HoldSurgeKey(bool a_down);  // any thread: the key held or let go (the focus gate)
 	// the bench (DevBench, the Debug page): the player's bars, on the next frame; false while Crossfire is off (nothing is taken then,
 	// as with the key, so nothing plays at the switch-on)
 	bool BenchHoldSurgeKey(bool a_down);  // DevBench holds the key or lets it go (kept apart from the real key); a let-go is always taken
@@ -146,6 +152,7 @@ namespace Plugin
 	enum class TrueHudState : std::uint8_t
 	{
 		kMissing,  // TrueHUD is not installed
+		kOld,      // it is, without the interface our bar needs
 		kOff,      // the switch is off
 		kTaken,    // another mod holds the special bar
 		kOurs
@@ -190,7 +197,7 @@ namespace Plugin
 		std::uint32_t effectModels{ 0 };                      // of our 9 effect models, how many were found
 		std::uint32_t embers{ 0 }, afterglows{ 0 };           // the lingering effects played since the game was loaded: hand embers,
 		std::uint32_t hitGlows{ 0 }, smoulders{ 0 };          // hand afterglows, hit afterglows, smoulders
-		// copies of the hands' casting art sized as the game made them (OV-b)
+		// copies of the hands' casting art sized as the game made them
 		std::uint32_t copiesSized{ 0 };
 		std::uint32_t flashes{ 0 };  // the flashes of light Surge fired with, since the game was loaded
 		std::uint32_t vents{ 0 };    // the puffs of steam off the hands as a burnout started, since the game was loaded
@@ -239,10 +246,16 @@ namespace Plugin
 	[[nodiscard]] bool HandsQuiet();                                                                      // main thread: only Illuminated's / RELight's lights there, none of our own
 	void               FindHandLightOwners();                                                             // data load: Illuminated's and RELight's hand-light factor exports
 	void               RenewHandGlow();                                                                   // main thread: a loading screen ended; our own lights are hung anew next frame
-	// main thread: where a light of ours on a hand hangs in both views - the third-person body's magic node (a light under the
-	// first-person skeleton lights nothing in the world on ENB / Vanilla)
-	[[nodiscard]] RE::NiNode* HandLightNode(RE::PlayerCharacter* a_player, std::size_t a_hand);
-	void                      PlayerNodesChanged() noexcept;  // any thread: SKSE says the player's 3D was rebuilt (the magic nodes are found again)
+	// main thread: where a light of ours on a hand hangs, in both views on the third-person body (a light under the first-person skeleton
+	// lights nothing in the world on ENB / Vanilla). Beside the magic node, never under it: the game's own casting light takes the first light under that node for its own and writes the
+	// spell's values into it. The node to hang on is the magic node's parent, `at` the magic node's own place in it
+	struct HandSpot
+	{
+		RE::NiNode*  node{ nullptr };
+		RE::NiPoint3 at{};
+	};
+	[[nodiscard]] HandSpot HandLightSpot(RE::PlayerCharacter* a_player, std::size_t a_hand);
+	void                   PlayerNodesChanged() noexcept;  // any thread: SKSE says the player's 3D was rebuilt (the magic nodes are found again)
 	struct HandsView
 	{
 		std::size_t scaled{ 0 }, frozen{ 0 }, own{ 0 };
@@ -252,7 +265,8 @@ namespace Plugin
 	[[nodiscard]] HandsView HandsNow();
 
 	// ------------------------------------------------------------------ main.cpp: the Surge key, captured from the menu
-	void               CaptureKey(bool a_on);
+	void CaptureKey(bool a_on);
+	// asked by the page each time it is drawn, which is what keeps the wait alive: it ends a moment after the page is gone (KeyCapture.h)
 	[[nodiscard]] bool CapturingKey();
 
 	// ------------------------------------------------------------------ Arcs.cpp: the heat meter as a Reticle Arcs bar
@@ -263,8 +277,12 @@ namespace Plugin
 	void               UpdateArcColors(const MeterView& a_v, const Settings& a_s);  // main thread, from the meters' pass: the Heat's color, and the switch
 
 	// ------------------------------------------------------------------ Menu.cpp
-	void RegisterMenu();
+	// the log is written (PluginLog.h): the switches that add lines to it are shown only then
+	[[nodiscard]] inline bool LogOpen() { return spdlog::get_level() != spdlog::level::off; }
+	void                      RegisterMenu();       // the Settings page and Crossfire's section
+	void                      RegisterDebugPage();  // the last page, after the clashes' two
 
 	// ------------------------------------------------------------------ DevBench.cpp
 	void OfferToDevBench();
+	void MeterEvent(const char* a_topic, const MeterView& a_v) noexcept;  // main thread: "crossfire.surge", ".burnout", ".misfire", ".ready"; nothing without DevBench
 }

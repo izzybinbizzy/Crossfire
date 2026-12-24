@@ -15,8 +15,7 @@ namespace Plugin
 {
 	namespace
 	{
-		// read off Skyrim.esm (the Fable update plan's sound list): UISkillsGlowSD, MAGCloakInSD, MAGFailSD, MAGCloakOutSD,
-		// MAGWardTestDeflectSD
+		// Skyrim.esm's UISkillsGlowSD, MAGCloakInSD, MAGFailSD, MAGCloakOutSD and MAGWardTestDeflectSD
 		constexpr std::array<RE::FormID, static_cast<std::size_t>(Cue::kTotal)>  kSounds{ 0x0006CC5C, 0x0003EDD4, 0x0003D0D3, 0x0003F25A, 0x0003D11B };
 		constexpr std::array<const char*, static_cast<std::size_t>(Cue::kTotal)> kNames{ "ready", "fire", "misfire", "burnout", "shove" };
 
@@ -74,7 +73,7 @@ namespace Plugin
 				return;
 			}
 			handle.SetVolume(std::clamp(s.soundVolume, 0.0f, 1.0f));
-			// played where the player stands: a cue lasts a moment, and no node of hers is handed to the audio thread to outlive a rebuild
+			// played where the player stands: a cue lasts a moment, and no node of the player's is handed to the audio thread to outlive a rebuild
 			if (auto* player = RE::PlayerCharacter::GetSingleton()) {
 				handle.SetPosition(player->GetPosition());
 			}
